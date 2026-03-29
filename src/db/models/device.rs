@@ -33,6 +33,13 @@ pub struct Device {
 
     pub refresh_token: String,
     pub twofactor_remember: Option<String>,
+
+    /// Device private key encrypted with the device key (trusted-device / TDE).
+    pub encrypted_private_key: Option<String>,
+    /// Device public key encrypted with the user key.
+    pub encrypted_public_key: Option<String>,
+    /// User symmetric key encrypted with the device public key.
+    pub encrypted_user_key: Option<String>,
 }
 
 /// Local methods
@@ -53,6 +60,10 @@ impl Device {
             push_token: None,
             refresh_token: Self::generate_refresh_token(),
             twofactor_remember: None,
+
+            encrypted_private_key: None,
+            encrypted_public_key: None,
+            encrypted_user_key: None,
         }
     }
 
@@ -71,6 +82,13 @@ impl Device {
         format_date(&self.updated_at)
     }
 
+    /// Matches upstream `DeviceExtensions.IsTrusted` / device list responses.
+    pub fn is_trusted(&self) -> bool {
+        self.encrypted_user_key.as_ref().is_some_and(|s| !s.is_empty())
+            && self.encrypted_public_key.as_ref().is_some_and(|s| !s.is_empty())
+            && self.encrypted_private_key.as_ref().is_some_and(|s| !s.is_empty())
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "id": self.uuid,
@@ -79,9 +97,18 @@ impl Device {
             "identifier": self.uuid,
             "creationDate": format_date(&self.created_at),
             "lastActivityDate": self.last_activity_date(),
-            "isTrusted": false,
+            "isTrusted": self.is_trusted(),
+            "encryptedUserKey": Self::enc_string_json(self.encrypted_user_key.as_ref()),
+            "encryptedPublicKey": Self::enc_string_json(self.encrypted_public_key.as_ref()),
             "object":"device"
         })
+    }
+
+    fn enc_string_json(v: Option<&String>) -> Value {
+        match v {
+            Some(s) if !s.is_empty() => Value::String(s.clone()),
+            _ => Value::Null,
+        }
     }
 
     pub fn refresh_twofactor_remember(&mut self) -> String {
@@ -135,9 +162,9 @@ impl DeviceWithAuthRequest {
             "creationDate": format_date(&self.device.created_at),
             "lastActivityDate": self.device.last_activity_date(),
             "devicePendingAuthRequest": auth_request,
-            "isTrusted": false,
-            "encryptedPublicKey": null,
-            "encryptedUserKey": null,
+            "isTrusted": self.device.is_trusted(),
+            "encryptedPublicKey": Device::enc_string_json(self.device.encrypted_public_key.as_ref()),
+            "encryptedUserKey": Device::enc_string_json(self.device.encrypted_user_key.as_ref()),
             "object": "device",
         })
     }
