@@ -1,5 +1,6 @@
 use std::{collections::HashMap, env, sync::LazyLock};
 
+use num_traits::FromPrimitive;
 use reqwest::Method;
 use rocket::{
     Catcher, Route,
@@ -25,7 +26,8 @@ use crate::{
         ACTIVE_DB_TYPE, DbConn, DbConnType, backup_sqlite, get_sql_server_version,
         models::{
             Attachment, Cipher, Collection, Device, Event, EventType, Group, Invitation, Membership, MembershipId,
-            MembershipType, Organization, OrganizationId, SsoUser, TwoFactor, User, UserId, custom_roles_enabled,
+            MembershipType, OrgPolicy, OrgPolicyType, Organization, OrganizationId, SsoUser, TwoFactor, User, UserId,
+            custom_roles_enabled,
         },
     },
     error::{Error, MapResult},
@@ -66,6 +68,7 @@ pub fn routes() -> Vec<Route> {
         test_smtp,
         users_overview,
         organizations_overview,
+        update_organization_policy,
         delete_organization,
         diagnostics,
         get_diagnostics_config,
@@ -636,6 +639,10 @@ async fn update_revision_users(_token: AdminToken, conn: DbConn) -> EmptyResult 
     User::update_all_revisions(&conn).await
 }
 
+/// The policies the web vault has no editor for, as Bitwarden's is not open source
+const ADMIN_POLICIES: [OrgPolicyType; 2] =
+    [OrgPolicyType::MaximumVaultTimeout, OrgPolicyType::DisablePersonalVaultExport];
+
 #[get("/organizations/overview")]
 async fn organizations_overview(_token: AdminToken, conn: DbConn) -> ApiResult<Html<String>> {
     let organizations = Organization::get_all(&conn).await;
@@ -649,11 +656,63 @@ async fn organizations_overview(_token: AdminToken, conn: DbConn) -> ApiResult<H
         org["event_count"] = json!(Event::count_by_org(&o.uuid, &conn).await);
         org["attachment_count"] = json!(Attachment::count_by_org(&o.uuid, &conn).await);
         org["attachment_size"] = json!(get_display_size(Attachment::size_by_org(&o.uuid, &conn).await));
+        let policies: Vec<Value> = OrgPolicy::find_by_org(&o.uuid, &conn)
+            .await
+            .iter()
+            .filter(|policy| ADMIN_POLICIES.iter().any(|policy_type| policy.has_type(*policy_type)))
+            .map(OrgPolicy::to_json)
+            .collect();
+        // As a string, which the dialog parses
+        org["policies"] = json!(json!(policies).to_string());
         organizations_json.push(org);
     }
 
     let text = AdminTemplateData::new("admin/organizations", json!(organizations_json)).render()?;
     Ok(Html(text))
+}
+
+#[derive(Deserialize)]
+struct PolicyData {
+    enabled: bool,
+    data: Option<Value>,
+}
+
+#[post("/organizations/<org_id>/policies/<pol_type>", format = "application/json", data = "<data>")]
+async fn update_organization_policy(
+    org_id: OrganizationId,
+    pol_type: i32,
+    data: Json<PolicyData>,
+    token: AdminToken,
+    conn: DbConn,
+) -> EmptyResult {
+    let Some(policy_type) = OrgPolicyType::from_i32(pol_type).filter(|t| ADMIN_POLICIES.contains(t)) else {
+        err!("Invalid or unsupported policy type")
+    };
+    if Organization::find_by_uuid(&org_id, &conn).await.is_none() {
+        err_code!("Organization doesn't exist", Status::NotFound.code);
+    }
+    let data = data.into_inner();
+    OrgPolicy::check_dependencies(&org_id, policy_type, data.enabled, &conn).await?;
+
+    let mut policy = OrgPolicy::find_by_org_and_type(&org_id, policy_type, &conn)
+        .await
+        .unwrap_or_else(|| OrgPolicy::new(org_id.clone(), policy_type, false, String::new()));
+    policy.enabled = data.enabled;
+    policy.data = serde_json::to_string(&data.data)?;
+    policy.save(&conn).await?;
+
+    log_event(
+        EventType::PolicyUpdated,
+        policy.uuid.as_ref(),
+        &org_id,
+        &ACTING_ADMIN_USER.into(),
+        14, // Use UnknownBrowser type
+        &token.ip.ip,
+        &conn,
+    )
+    .await;
+
+    Ok(())
 }
 
 #[post("/organizations/<org_id>/delete", format = "application/json")]

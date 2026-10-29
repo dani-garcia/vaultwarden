@@ -44,6 +44,7 @@
                             <span class="d-block"><strong>Events:</strong> {{event_count}}</span>
                         </td>
                         <td class="text-end px-1 small">
+                            <button type="button" class="btn btn-sm btn-link p-0 border-0 float-right" data-bs-toggle="modal" data-bs-target="#orgPoliciesDialog" data-vw-org-uuid="{{id}}" data-vw-org-name="{{name}}" data-vw-org-policies="{{policies}}">Policies</button><br>
                             <button type="button" class="btn btn-sm btn-link p-0 border-0 float-right" vw-delete-organization data-vw-org-uuid="{{id}}" data-vw-org-name="{{name}}" data-vw-billing-email="{{billingEmail}}">Delete Organization</button><br>
                         </td>
                     </tr>
@@ -54,6 +55,69 @@
 
         <div class="mt-3 clearfix">
             <button type="button" class="btn btn-sm btn-primary float-end" id="reload">Reload organizations</button>
+        </div>
+    </div>
+
+    <div id="orgPoliciesDialog" class="modal fade" tabindex="-1" role="dialog" aria-hidden="true">
+        <div class="modal-dialog modal-lg">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <div>
+                        <h5 class="modal-title">Policies</h5>
+                        <div class="small text-body-secondary" id="orgPoliciesDialogOrgName"></div>
+                    </div>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <form class="border rounded p-3 mb-3" id="sessionTimeoutForm">
+                        <h6>Session timeout</h6>
+                        <p class="small text-body-secondary">
+                            Set a maximum session timeout for all members except owners.
+                            The Single organization policy must be turned on before activating this policy.
+                        </p>
+                        <label class="form-check form-switch mb-3">
+                            <input type="checkbox" class="form-check-input" role="switch" name="enabled"> Enable policy
+                        </label>
+                        <div class="row g-3 mb-3">
+                            <label class="col-md-6">Maximum allowed timeout
+                                <select class="form-select mt-2" name="type" required>
+                                    <option value="immediately">Immediately</option>
+                                    <option value="custom">Custom</option>
+                                    <option value="onSystemLock">On system lock</option>
+                                    <option value="onAppRestart">On app restart</option>
+                                    <option value="never">Never</option>
+                                </select>
+                            </label>
+                            <label class="col-md-6">Session timeout action
+                                <select class="form-select mt-2" name="action">
+                                    <option value="">User preference</option>
+                                    <option value="lock">Lock</option>
+                                    <option value="logOut">Log out</option>
+                                </select>
+                            </label>
+                        </div>
+                        <fieldset class="row g-3 mb-3" name="custom">
+                            <label class="col-sm-6">Hours
+                                <input type="number" class="form-control mt-2" name="hours" min="0" required>
+                            </label>
+                            <label class="col-sm-6">Minutes
+                                <input type="number" class="form-control mt-2" name="minutes" max="59" required>
+                            </label>
+                        </fieldset>
+                        <button type="submit" class="btn btn-primary">Save</button>
+                    </form>
+                    <form class="border rounded p-3" id="removeExportForm">
+                        <h6>Remove export</h6>
+                        <p class="small text-body-secondary">
+                            Do not allow members to export their vault data. This policy won't be enforced for owners and admins.
+                        </p>
+                        <label class="form-check form-switch mb-3">
+                            <input type="checkbox" class="form-check-input" role="switch" name="enabled"> Enable policy
+                        </label>
+                        <button type="submit" class="btn btn-primary">Save</button>
+                    </form>
+                </div>
+            </div>
         </div>
     </div>
 </main>

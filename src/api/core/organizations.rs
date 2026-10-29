@@ -2685,25 +2685,7 @@ async fn put_policy(
     let current_policy = OrgPolicy::find_by_org_and_type(&org_id, pol_type_enum, &conn).await;
     let is_currently_enabled = current_policy.as_ref().is_some_and(|policy| policy.enabled);
 
-    // Fill Assist depends on Single Organization. Match Bitwarden's dependency checks by only checking when the
-    // policy changes state.
-    if pol_type_enum == OrgPolicyType::FillAssist && data.enabled && !is_currently_enabled {
-        let single_org_policy_enabled =
-            OrgPolicy::find_by_org_and_type(&org_id, OrgPolicyType::SingleOrg, &conn).await.is_some_and(|p| p.enabled);
-
-        if !single_org_policy_enabled {
-            err!("Turn on the Single organization policy because it is required for the Activate fill assist policy.")
-        }
-    }
-
-    if pol_type_enum == OrgPolicyType::SingleOrg && !data.enabled && is_currently_enabled {
-        let fill_assist_policy_enabled =
-            OrgPolicy::find_by_org_and_type(&org_id, OrgPolicyType::FillAssist, &conn).await.is_some_and(|p| p.enabled);
-
-        if fill_assist_policy_enabled {
-            err!("Turn off the Activate fill assist policy because it requires the Single organization policy.")
-        }
-    }
+    OrgPolicy::check_dependencies(&org_id, pol_type_enum, data.enabled, &conn).await?;
 
     // Bitwarden only allows the Reset Password policy when Single Org policy is enabled
     // Vaultwarden encouraged to use multiple orgs instead of groups because groups were not available in the past

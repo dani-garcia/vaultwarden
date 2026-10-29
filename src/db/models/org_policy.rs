@@ -15,7 +15,7 @@ use crate::{
     util::format_date,
 };
 
-use super::{Membership, MembershipId, MembershipStatus, MembershipType, OrganizationId, TwoFactor, UserId};
+use super::{Membership, MembershipId, MembershipStatus, MembershipType, OrganizationId, TwoFactor, User, UserId};
 
 mod send_controls;
 
@@ -43,8 +43,8 @@ pub enum OrgPolicyType {
     DisableSend = 6,
     SendOptions = 7,
     ResetPassword = 8,
-    // MaximumVaultTimeout = 9, // Not supported (Not AGPLv3 Licensed)
-    // DisablePersonalVaultExport = 10, // Not supported (Not AGPLv3 Licensed)
+    MaximumVaultTimeout = 9,
+    DisablePersonalVaultExport = 10,
     // ActivateAutofill = 11,
     // AutomaticAppLogIn = 12,
     // FreeFamiliesSponsorshipPolicy = 13,
@@ -58,6 +58,12 @@ pub enum OrgPolicyType {
     SendControls = 21,
     FillAssist = 22,
     AutotypeGaPolicy = 23,
+}
+
+impl OrgPolicyType {
+    /// The policies that require Single organization, with the names Bitwarden shows for them
+    const REQUIRE_SINGLE_ORG: [(Self, &str); 2] =
+        [(Self::MaximumVaultTimeout, "Session timeout"), (Self::FillAssist, "Activate fill assist")];
 }
 
 // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Core/AdminConsole/Models/Data/Organizations/Policies/SendOptionsPolicyData.cs#L5
@@ -158,7 +164,10 @@ impl OrgPolicy {
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
         self.revision_date = Utc::now().naive_utc();
 
-        db_run! { conn:
+        let mut members = Membership::find_by_org(&self.org_uuid, conn).await;
+        members.retain(|m| m.has_status(MembershipStatus::Confirmed));
+
+        let saved: EmptyResult = db_run! { conn:
             sqlite, mysql {
                 match diesel::replace_into(org_policies::table)
                     .values(&*self)
@@ -196,7 +205,11 @@ impl OrgPolicy {
                     .execute(conn)
                     .map_res("Error saving org_policy")
             }
-        }
+        };
+        saved?;
+
+        // Like Bitwarden's `Policy_Create` and `Policy_Update`, as the clients don't sync without a new revision
+        User::try_update_uuid_revisions(members.into_iter().map(|m| m.user_uuid).collect(), conn).await
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
@@ -409,6 +422,42 @@ impl OrgPolicy {
             return policy.enabled;
         }
         false
+    }
+
+    /// Refuses to turn on a policy without the one it requires, and to turn off the one that others require. Like
+    /// Bitwarden, this only checks a policy that changes its state.
+    /// https://github.com/bitwarden/server/blob/5b1d1c0b525148636da443e514928ce1cbb47e48/src/Core/AdminConsole/OrganizationFeatures/Policies/Implementations/SavePolicyCommand.cs#L101-L168
+    pub async fn check_dependencies(
+        org_uuid: &OrganizationId,
+        policy_type: OrgPolicyType,
+        enable: bool,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        let policies = Self::find_by_org(org_uuid, conn).await;
+        let is_enabled = |policy_type| policies.iter().any(|p| p.has_type(policy_type) && p.enabled);
+        if enable == is_enabled(policy_type) {
+            return Ok(());
+        }
+
+        let mut dependents = OrgPolicyType::REQUIRE_SINGLE_ORG.into_iter();
+        if enable {
+            if let Some((_, name)) = dependents.find(|(dependent, _)| *dependent == policy_type)
+                && !is_enabled(OrgPolicyType::SingleOrg)
+            {
+                err!(format!("Turn on the Single organization policy because it is required for the {name} policy."))
+            }
+        } else if policy_type == OrgPolicyType::SingleOrg {
+            let enabled: Vec<&str> =
+                dependents.filter(|(dependent, _)| is_enabled(*dependent)).map(|(_, name)| name).collect();
+            match enabled[..] {
+                [] => {}
+                [name] => {
+                    err!(format!("Turn off the {name} policy because it requires the Single organization policy."))
+                }
+                _ => err!("Turn off all of the policies that require the Single organization policy."),
+            }
+        }
+        Ok(())
     }
 }
 
