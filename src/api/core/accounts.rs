@@ -2578,7 +2578,7 @@ async fn put_auth_request(
         auth_request.response_device_id = Some(data.device_identifier.clone());
         auth_request.save(&conn).await?;
 
-        ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid).await;
+        ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid);
         nt.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, &headers.device, &conn).await;
 
         log_user_event(
