@@ -215,11 +215,27 @@ div:has(> app-change-email) {
   @extend %vw-hide;
 }
 {{/unless}}
-/* Custom footer from the web/footer.hbs template */
+/* Custom footer from the web/footer.hbs template.
+   The web vault layouts fill the whole viewport, so shrink them by the footer height to avoid page scrolling. */
+$vw-footer-height: 2rem;
+body:has(> #vw-footer) {
+  .tw-h-screen {
+    height: calc(100vh - #{$vw-footer-height});
+  }
+  .tw-min-h-screen,
+  .tw-min-h-\[100vh\] {
+    min-height: calc(100vh - #{$vw-footer-height});
+  }
+}
 #vw-footer {
-  padding: 1rem;
+  height: $vw-footer-height;
+  line-height: $vw-footer-height;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 0 1rem;
   text-align: center;
-  font-size: 0.875rem;
+  font-size: 0.75rem;
   color: rgb(var(--color-text-muted));
   a {
     color: rgb(var(--color-primary-600));
