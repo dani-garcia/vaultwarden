@@ -1940,6 +1940,7 @@ where
     reg!("admin/diagnostics");
 
     reg!("404");
+    reg!("web/footer");
 
     reg!(@withfallback "scss/vaultwarden.scss");
     reg!("scss/user.vaultwarden.scss");

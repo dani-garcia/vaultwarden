@@ -148,8 +148,27 @@ fn vaultwarden_css() -> EtagCached<String> {
 }
 
 #[get("/")]
-async fn web_index() -> Cached<Option<NamedFile>> {
-    Cached::short(NamedFile::open(Path::new(&CONFIG.web_vault_folder()).join("index.html")).await.ok(), false)
+async fn web_index() -> Cached<Option<Html<String>>> {
+    let index = tokio::fs::read_to_string(Path::new(&CONFIG.web_vault_folder()).join("index.html")).await.ok();
+    Cached::short(index.map(|html| Html(insert_footer(html, &render_footer()))), false)
+}
+
+/// Renders the optional `web/footer` template, which is empty unless overridden by the admin.
+/// A broken user template must not take down the web vault, so errors only log a warning.
+fn render_footer() -> String {
+    CONFIG.render_template("web/footer", &json!({})).unwrap_or_else(|e| {
+        warn!("Rendering web/footer.hbs failed. {e}");
+        String::new()
+    })
+}
+
+fn insert_footer(mut html: String, footer: &str) -> String {
+    if !footer.trim().is_empty()
+        && let Some(pos) = html.rfind("</body>")
+    {
+        html.insert_str(pos, &format!(r#"<div id="vw-footer">{footer}</div>"#));
+    }
+    html
 }
 
 // Make sure that `/index.html` redirect to actual domain path.
@@ -329,5 +348,20 @@ pub fn static_files(filename: &str) -> Result<EtagCached<&'static [u8]>, Error> 
         Ok(EtagCached::new(file.bytes, file.content_type.clone(), &file.etag))
     } else {
         err!(format!("Static file not found: {}", filename.escape_debug()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::insert_footer;
+
+    #[test]
+    fn test_insert_footer() {
+        let html = "<html><body><app-root></app-root></body></html>".to_owned();
+        assert_eq!(insert_footer(html.clone(), " \n"), html);
+        assert_eq!(
+            insert_footer(html, "<a href=\"/imprint\">Imprint</a>"),
+            r#"<html><body><app-root></app-root><div id="vw-footer"><a href="/imprint">Imprint</a></div></body></html>"#
+        );
     }
 }

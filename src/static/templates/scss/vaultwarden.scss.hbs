@@ -215,6 +215,16 @@ div:has(> app-change-email) {
   @extend %vw-hide;
 }
 {{/unless}}
+/* Custom footer from the web/footer.hbs template */
+#vw-footer {
+  padding: 1rem;
+  text-align: center;
+  font-size: 0.875rem;
+  color: rgb(var(--color-text-muted));
+  a {
+    color: rgb(var(--color-primary-600));
+  }
+}
 /**** End Dynamic Vaultwarden Changes ****/
 /**** Include a special user stylesheet for custom changes ****/
 {{#if load_user_scss}}
