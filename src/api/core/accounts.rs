@@ -381,6 +381,27 @@ impl ValidatedAccountKeys {
         Ok(keys.into())
     }
 
+    /// The keys of an initial password: like upstream, `accountKeys` select the v2 JIT flow, without a feature flag.
+    ///
+    /// Ref: <https://github.com/bitwarden/server/blob/ea208c4641932bef015c1a64dd2eefc72e71179f/src/Api/Auth/Controllers/AccountsController.cs#L318-L325>
+    fn for_set_password(
+        compat: &RegisterDataCompat,
+        account_keys: Option<AccountKeysData>,
+        keys: Option<KeysData>,
+    ) -> ApiResult<Option<Self>> {
+        let Some(account_keys) = account_keys else {
+            return Ok(keys.map(Self::from));
+        };
+        if !matches!(compat, RegisterDataCompat::RegisterDataCur(_)) {
+            err!("AccountKeys requires MasterPasswordAuthentication and MasterPasswordUnlock.")
+        }
+        let account_keys = account_keys.validate()?;
+        if !account_keys.is_v2() {
+            err!("AccountKeys are only supported for V2 encryption.")
+        }
+        Ok(Some(account_keys))
+    }
+
     fn is_v2(&self) -> bool {
         self.v2.is_some()
     }
@@ -679,7 +700,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
 
 /// Upstream's shape checks of the set-password body, on the raw JSON that the untagged compat would hide.
 ///
-/// Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Api/Auth/Models/Request/Accounts/SetInitialPasswordRequestModel.cs#L75-L106>
+/// Ref: <https://github.com/bitwarden/server/blob/ea208c4641932bef015c1a64dd2eefc72e71179f/src/Api/Auth/Models/Request/Accounts/SetInitialPasswordRequestModel.cs#L75-L117>
 fn validate_set_password_shape(body: &Value) -> EmptyResult {
     let has = |name: &str| {
         body.as_object().is_some_and(|o| o.iter().any(|(k, v)| k.eq_ignore_ascii_case(name) && !v.is_null()))
@@ -698,6 +719,9 @@ fn validate_set_password_shape(body: &Value) -> EmptyResult {
         err!(
             "Cannot mix modern (MasterPasswordAuthentication/MasterPasswordUnlock) and legacy (MasterPasswordHash/Key/Kdf) fields. Provide one shape or the other."
         )
+    }
+    if has("accountKeys") && !authentication {
+        err!("AccountKeys requires MasterPasswordAuthentication and MasterPasswordUnlock.")
     }
     Ok(())
 }
@@ -727,25 +751,7 @@ async fn post_set_password(data: Json<Value>, headers: Headers, conn: DbConn) ->
     let password_hint = clean_password_hint(data.master_password_hint.as_ref());
     enforce_password_hint_setting(password_hint.as_ref())?;
 
-    // Like upstream, `accountKeys` only through the v2 JIT flow
-    // Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Api/Auth/Controllers/AccountsController.cs#L314-L359>
-    let account_keys = match data.account_keys {
-        Some(account_keys) => {
-            if !matches!(data.compat, RegisterDataCompat::RegisterDataCur(_))
-                || !crate::util::is_client_feature_flag_enabled(
-                    "enable-account-encryption-v2-jit-password-registration",
-                )
-            {
-                err!("Request includes V2 AccountKeys but V2 encryption is not enabled.")
-            }
-            let account_keys = account_keys.validate()?;
-            if !account_keys.is_v2() {
-                err!("AccountKeys are only supported for V2 encryption.")
-            }
-            Some(account_keys)
-        }
-        None => data.keys.map(ValidatedAccountKeys::from),
-    };
+    let account_keys = ValidatedAccountKeys::for_set_password(&data.compat, data.account_keys, data.keys)?;
 
     set_kdf_data(&mut user, data.compat.kdf())?;
 
