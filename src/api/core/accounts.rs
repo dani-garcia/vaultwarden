@@ -1180,6 +1180,7 @@ struct UpdateFolderData {
     #[serde(default, deserialize_with = "deser_opt_nonempty_str")]
     id: Option<FolderId>,
     name: String,
+    icon: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1391,6 +1392,14 @@ fn validate_rotation_data(
         data.account_data.folders.iter().filter_map(|f| f.id.as_ref()).collect::<HashSet<&FolderId>>();
     if existing_folders.iter().any(|f| !provided_folder_ids.contains(&f.uuid)) {
         err!("All existing folders must be included in the rotation")
+    }
+
+    let folders_with_icons = existing_folders.iter().filter(|f| f.icon.is_some()).map(|f| &f.uuid).collect::<HashSet<_>>();
+    if data.account_data.folders.iter().any(|f| {
+        f.id.as_ref().is_some_and(|id| folders_with_icons.contains(id))
+            && f.icon.as_deref().is_none_or(str::is_empty)
+    }) {
+        err!("Use a client that supports folder icons to rotate this account's encryption key")
     }
 
     // Check that we're correctly rotating all the user's emergency access keys
@@ -1711,6 +1720,7 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
         // See: https://github.com/bitwarden/clients/issues/8453
         if let Some(saved_folder) = folder_data.id.and_then(|id| existing_folders.iter_mut().find(|f| f.uuid == id)) {
             saved_folder.name = folder_data.name;
+            saved_folder.icon = folder_data.icon;
             saved_folder.save(&conn).await?;
         }
     }

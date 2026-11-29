@@ -221,6 +221,7 @@ fn config() -> Json<Value> {
         &CONFIG.experimental_client_feature_flags(),
         &FeatureFlagFilter::ValidOnly,
     );
+    feature_states.insert("folderIcons".to_owned(), true);
     feature_states.insert("pm-19148-innovation-archive".to_owned(), true);
 
     Json(json!({

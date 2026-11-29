@@ -935,6 +935,7 @@ async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbC
             folder.id.unwrap()
         } else {
             let mut new_folder = Folder::new(headers.user.uuid.clone(), folder.name);
+            new_folder.icon = folder.icon.flatten();
             new_folder.save(&conn).await?;
             new_folder.uuid
         };
