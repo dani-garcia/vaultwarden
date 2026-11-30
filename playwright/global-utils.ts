@@ -207,7 +207,7 @@ export async function startVault(browser: Browser, testInfo: TestInfo, env = {},
 }
 
 export async function stopVault(force: boolean = false) {
-    if( force === false && process.env.PW_KEEP_SERVICE_RUNNNING === "true" ) {
+    if( force === false && process.env.PW_KEEP_SERVICE_RUNNING === "true" ) {
         console.log(`Keep vaultwarden running on: ${process.env.DOMAIN}`);
     } else {
         console.log(`Vaultwarden stopping`);
@@ -221,16 +221,19 @@ export async function restartVault(page: Page, testInfo: TestInfo, env, resetDB:
 }
 
 export async function checkNotification(page: Page, hasText: string) {
-    await expect(page.locator('bit-toast', { hasText })).toBeVisible();
+    const toast = page.locator('bit-toast', { hasText });
+    await expect(toast).toBeVisible();
+    // An open dialog marks the toasts aria-hidden and covers them: find the button by CSS and dispatch the click.
     try {
-        await page.locator('bit-toast', { hasText }).getByRole('button', { name: 'Close' }).click({force: true, timeout: 10_000});
+        await toast.locator('button[aria-label="Close"]').dispatchEvent('click', undefined, { timeout: 5_000 });
     } catch (error) {
         console.log(`Closing notification failed but it should now be invisible (${error})`);
     }
-    await expect(page.locator('bit-toast', { hasText })).toHaveCount(0);
+    await expect(toast).toHaveCount(0);
 }
 
 export async function cleanLanding(page: Page) {
+    await page.context().clearCookies();
     await page.goto('/', { waitUntil: 'domcontentloaded' });
     await expect(page.getByRole('button').nth(0)).toBeVisible();
 
@@ -247,16 +250,4 @@ export async function logout(test: Test, page: Page, user: { name: string }) {
         await page.getByRole('menuitem', { name: 'Log out' }).click();
         await expect(page.getByRole('heading', { name: 'Log in' })).toBeVisible();
     });
-}
-
-export async function ignoreExtension(page: Page) {
-    await page.waitForLoadState('domcontentloaded');
-
-    try {
-        await page.getByRole('button', { name: 'Add it later' }).click({timeout: 5_000});
-        await page.getByRole('link', { name: 'Skip to web app' }).click();
-    } catch (error) {
-        console.log('Extension setup not visible. Continuing');
-    }
-
 }
