@@ -17,7 +17,7 @@ use crate::{
     api::{
         ApiResult, EmptyResult, JsonResult, Notify,
         core::{log_event, two_factor},
-        push_logout_to_relay, unregister_push_device,
+        push_logout_to_relay, render_footer, unregister_push_device,
     },
     auth::{ClientIp, Secure, decode_admin, encode_jwt, generate_admin_claims},
     config::ConfigBuilder,
@@ -168,7 +168,8 @@ fn render_admin_login(msg: Option<&str>, redirect: Option<&str>) -> ApiResult<Ht
         "page_content": "admin/login",
         "error": msg,
         "redirect": redirect,
-        "urlpath": CONFIG.domain_path()
+        "urlpath": CONFIG.domain_path(),
+        "footer": render_footer()
     });
 
     // Return the page
@@ -258,6 +259,7 @@ struct AdminTemplateData {
     urlpath: String,
     sso_enabled: bool,
     custom_roles_enabled: bool,
+    footer: String,
 }
 
 impl AdminTemplateData {
@@ -269,6 +271,7 @@ impl AdminTemplateData {
             urlpath: CONFIG.domain_path(),
             sso_enabled: CONFIG.sso_enabled(),
             custom_roles_enabled: custom_roles_enabled(),
+            footer: render_footer(),
         }
     }
 

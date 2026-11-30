@@ -154,12 +154,15 @@ async fn web_index() -> Cached<Option<Html<String>>> {
 }
 
 /// Renders the optional `web/footer` template, which is empty unless overridden by the admin.
-/// A broken user template must not take down the web vault, so errors only log a warning.
-fn render_footer() -> String {
-    CONFIG.render_template("web/footer", &json!({})).unwrap_or_else(|e| {
-        warn!("Rendering web/footer.hbs failed. {e}");
-        String::new()
-    })
+/// A broken user template must not take down the web vault or admin panel, so errors only log a warning.
+pub fn render_footer() -> String {
+    match CONFIG.render_template("web/footer", &json!({})) {
+        Ok(footer) => footer.trim().to_owned(),
+        Err(e) => {
+            warn!("Rendering web/footer.hbs failed. {e}");
+            String::new()
+        }
+    }
 }
 
 fn insert_footer(mut html: String, footer: &str) -> String {

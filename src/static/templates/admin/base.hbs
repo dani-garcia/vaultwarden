@@ -115,7 +115,9 @@
 
     {{> (lookup this "page_content") }}
 
-    <footer class="container-xxl my-4 text-center text-body-secondary small">{{> web/footer }}</footer>
+    {{#if footer}}
+    <footer class="container-xxl my-4 text-center text-body-secondary small">{{{footer}}}</footer>
+    {{/if}}
 
     <!-- This script needs to be at the bottom, else it will fail! -->
     <script src="{{urlpath}}/vw_static/bootstrap.bundle.js"></script>
