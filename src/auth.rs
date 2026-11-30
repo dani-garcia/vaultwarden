@@ -91,7 +91,7 @@ pub async fn initialize_keys() -> Result<(), Error> {
         let pem = priv_key_buffer.to_vec();
         (Rsa::private_key_from_pem(&pem)?, pem)
     } else {
-        let rsa_key = Rsa::generate(2048)?;
+        let rsa_key = Rsa::generate(4096)?;
         let priv_key_buffer = rsa_key.private_key_to_pem()?;
         operator.write(&rsa_key_filename, priv_key_buffer.clone()).await?;
         info!("Private key '{}' created correctly", CONFIG.private_rsa_key());
