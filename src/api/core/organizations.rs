@@ -52,6 +52,7 @@ pub fn routes() -> Vec<Route> {
         delete_organization_collection,
         bulk_delete_organization_collections,
         post_bulk_collections,
+        post_bulk_shared_folders,
         get_org_details,
         get_assigned_org_details,
         get_org_domain_sso_verified,
@@ -2330,6 +2331,29 @@ async fn post_bulk_collections(data: Json<BulkCollectionsData>, headers: Headers
     }
 
     Ok(())
+}
+
+/// Bitwarden renamed collections to shared folders in its API (bitwarden/server#8753)
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkSharedFoldersData {
+    organization_id: OrganizationId,
+    cipher_ids: HashSet<CipherId>,
+    shared_folder_ids: HashSet<CollectionId>,
+    remove_shared_folders: bool,
+}
+
+// Newer clients call this route, `bulk-collections` stays for older clients
+#[post("/ciphers/bulk-shared-folders", data = "<data>")]
+async fn post_bulk_shared_folders(data: Json<BulkSharedFoldersData>, headers: Headers, conn: DbConn) -> EmptyResult {
+    let data = data.into_inner();
+    let data = BulkCollectionsData {
+        organization_id: data.organization_id,
+        cipher_ids: data.cipher_ids,
+        collection_ids: data.shared_folder_ids,
+        remove_collections: data.remove_shared_folders,
+    };
+    post_bulk_collections(Json(data), headers, conn).await
 }
 
 #[get("/organizations/<org_id>/policies")]

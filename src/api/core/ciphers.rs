@@ -99,6 +99,9 @@ pub fn routes() -> Vec<Route> {
         post_collections_update,
         post_collections_admin,
         put_collections_admin,
+        put_shared_folders2_update,
+        put_shared_folders_update,
+        put_shared_folders_admin,
         archive_cipher_put,
         archive_cipher_selected,
         unarchive_cipher_put,
@@ -1108,6 +1111,30 @@ struct CollectionsAdminData {
     collection_ids: Vec<CollectionId>,
 }
 
+/// Bitwarden renamed collections to shared folders in its API (bitwarden/server#8753)
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SharedFoldersData {
+    #[serde(alias = "SharedFolderIds")]
+    shared_folder_ids: Vec<CollectionId>,
+}
+
+impl From<SharedFoldersData> for CollectionsAdminData {
+    fn from(data: SharedFoldersData) -> Self {
+        Self {
+            collection_ids: data.shared_folder_ids,
+        }
+    }
+}
+
+/// Bitwarden answers the shared folder routes with `sharedFolderIds` instead of `collectionIds`. The SDK that calls
+/// these routes still reads `collectionIds` from the answer, so both are sent.
+fn add_shared_folder_ids(cipher: &mut Value) {
+    if let Some(collection_ids) = cipher.get("collectionIds").cloned() {
+        cipher["sharedFolderIds"] = collection_ids;
+    }
+}
+
 #[put("/ciphers/<cipher_id>/collections_v2", data = "<data>")]
 async fn put_collections2_update(
     cipher_id: CipherId,
@@ -1178,6 +1205,47 @@ async fn post_collections_admin(
 ) -> JsonResult {
     update_collections_by_scope(cipher_id, data.into_inner(), headers, CipherAccessScope::OrganizationAdmin, conn, nt)
         .await
+}
+
+// The shared folder routes run the collection routes above, which stay for older clients.
+// Like Bitwarden, they only exist as PUT.
+#[put("/ciphers/<cipher_id>/shared-folders_v2", data = "<data>")]
+async fn put_shared_folders2_update(
+    cipher_id: CipherId,
+    data: Json<SharedFoldersData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> JsonResult {
+    let mut response = post_collections2_update(cipher_id, Json(data.into_inner().into()), headers, conn, nt).await?;
+    add_shared_folder_ids(&mut response["cipher"]);
+    Ok(response)
+}
+
+#[put("/ciphers/<cipher_id>/shared-folders", data = "<data>")]
+async fn put_shared_folders_update(
+    cipher_id: CipherId,
+    data: Json<SharedFoldersData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> JsonResult {
+    let mut response = post_collections_update(cipher_id, Json(data.into_inner().into()), headers, conn, nt).await?;
+    add_shared_folder_ids(&mut response);
+    Ok(response)
+}
+
+#[put("/ciphers/<cipher_id>/shared-folders-admin", data = "<data>")]
+async fn put_shared_folders_admin(
+    cipher_id: CipherId,
+    data: Json<SharedFoldersData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> JsonResult {
+    let mut response = post_collections_admin(cipher_id, Json(data.into_inner().into()), headers, conn, nt).await?;
+    add_shared_folder_ids(&mut response);
+    Ok(response)
 }
 
 async fn update_collections_by_scope(
