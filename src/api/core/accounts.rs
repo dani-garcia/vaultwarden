@@ -41,6 +41,7 @@ pub fn routes() -> Vec<rocket::Route> {
         profile,
         put_profile,
         post_profile,
+        post_prelogin,
         put_avatar,
         get_public_keys,
         get_account_public_keys,
@@ -2272,6 +2273,11 @@ pub async fn prelogin(data: Json<PreloginData>, ip: ClientIp, conn: DbConn) -> J
     })))
 }
 
+#[post("/accounts/prelogin", data = "<data>")]
+async fn post_prelogin(data: Json<PreloginData>, ip: ClientIp, conn: DbConn) -> JsonResult {
+    prelogin(data, ip, conn).await
+}
+
 // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/Auth/Models/Request/Accounts/SecretVerificationRequestModel.cs
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2661,6 +2667,15 @@ pub async fn purge_auth_requests(pool: DbPool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_prelogin_alias_is_registered() {
+        assert!(
+            routes()
+                .iter()
+                .any(|route| route.method == rocket::http::Method::Post && route.uri == "/accounts/prelogin")
+        );
+    }
 
     #[test]
     fn test_register_data_current_format() {
