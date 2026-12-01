@@ -94,6 +94,7 @@ table! {
         updated_at -> Timestamp,
         user_uuid -> Text,
         name -> Text,
+        icon -> Nullable<Text>,
     }
 }
 
