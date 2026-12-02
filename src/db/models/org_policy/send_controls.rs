@@ -98,7 +98,7 @@ impl SendControlsPolicyData {
         if self.disable_send {
             err!("Due to an Enterprise Policy, you are only able to delete an existing Send.")
         }
-        if self.disable_hide_email && send.hide_email.unwrap_or(false) {
+        if self.disable_hide_email && send.hide_email {
             err!(
                 "Due to an Enterprise Policy, you are not allowed to hide your email address \
                   from recipients when creating or editing a Send."
