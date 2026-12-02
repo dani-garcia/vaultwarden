@@ -22,9 +22,9 @@ use crate::{
         models::{
             Cipher, CipherAccessScope, CipherId, Collection, CollectionCipher, CollectionGroup, CollectionId,
             CollectionUser, CustomPermission, Device, EventType, FillAssistPolicyData, Group, GroupId, GroupUser,
-            Invitation, KeyId, Membership, MembershipId, MembershipStatus, MembershipType, OrgPolicy, OrgPolicyType,
-            Organization, OrganizationApiKey, OrganizationId, TwoFactor, TwoFactorType, User, UserId,
-            custom_roles_enabled,
+            Invitation, KeyId, MasterPasswordPolicyData, Membership, MembershipId, MembershipStatus, MembershipType,
+            OrgPolicy, OrgPolicyType, Organization, OrganizationApiKey, OrganizationId, ResetPasswordDataModel,
+            SendOptionsPolicyData, TwoFactor, TwoFactorType, User, UserId, custom_roles_enabled,
         },
     },
     mail,
@@ -2626,6 +2626,34 @@ struct PolicyData {
     data: Option<Value>,
 }
 
+/// Fill assist's data is checked in `put_policy`.
+fn validate_policy_data(pol_type: OrgPolicyType, data: Option<&Value>) -> EmptyResult {
+    let Some(data) = data.filter(|data| !data.is_null()) else {
+        return Ok(());
+    };
+    if !data.is_object() {
+        err!("Invalid policy data")
+    }
+    let (name, parsed) = match pol_type {
+        OrgPolicyType::MasterPassword => (
+            "MasterPassword",
+            serde_json::from_value::<MasterPasswordPolicyData>(data.clone()).map(|policy| policy.range_errors()),
+        ),
+        OrgPolicyType::SendOptions => {
+            ("SendOptions", serde_json::from_value::<SendOptionsPolicyData>(data.clone()).map(|_| Vec::new()))
+        }
+        OrgPolicyType::ResetPassword => {
+            ("ResetPassword", serde_json::from_value::<ResetPasswordDataModel>(data.clone()).map(|_| Vec::new()))
+        }
+        _ => return Ok(()),
+    };
+    match parsed {
+        Ok(errors) if errors.is_empty() => Ok(()),
+        Ok(errors) => err!(format!("Invalid data for {name} policy: {}", errors.join(", "))),
+        Err(_) => err!(format!("Invalid data for {name} policy.")),
+    }
+}
+
 #[derive(Deserialize)]
 struct PutPolicy {
     policy: PolicyData,
@@ -2661,6 +2689,7 @@ async fn put_policy(
     if pol_type_enum == OrgPolicyType::PersonalOwnership {
         check_default_user_collection_name(metadata.as_ref().and_then(|m| m.default_user_collection_name.as_deref()))?;
     }
+    validate_policy_data(pol_type_enum, data.data.as_ref())?;
 
     let current_policy = OrgPolicy::find_by_org_and_type(&org_id, pol_type_enum, &conn).await;
     let is_currently_enabled = current_policy.as_ref().is_some_and(|policy| policy.enabled);
