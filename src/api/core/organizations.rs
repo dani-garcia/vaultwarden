@@ -1850,26 +1850,14 @@ async fn edit_member(
     // HACK: This converts the Custom role which has the `Manage all collections` box checked into an access_all flag
     // Since the parent checkbox is not sent to the server we need to check and verify the child checkboxes
     // If the box is not checked, the user will still be a manager, but not with the access_all permission
-    let access_all = new_type >= MembershipType::Admin
-        || (new_type == MembershipType::Manager
-            && raw_type.eq("4")
-            && data.permissions.get("editAnyCollection") == Some(&json!(true))
-            && data.permissions.get("deleteAnyCollection") == Some(&json!(true))
-            && data.permissions.get("createNewCollections") == Some(&json!(true)));
+    let manages_all_collections = raw_type.eq("4")
+        && data.permissions.get("editAnyCollection") == Some(&json!(true))
+        && data.permissions.get("deleteAnyCollection") == Some(&json!(true))
+        && data.permissions.get("createNewCollections") == Some(&json!(true));
 
     // Both the current and the requested role must be one the caller may manage
     check_role_manageable(headers.membership_type, member_to_edit.atype)?;
     check_role_manageable(headers.membership_type, new_type as i32)?;
-
-    if member_to_edit.atype == MembershipType::Owner
-        && new_type != MembershipType::Owner
-        && member_to_edit.status == MembershipStatus::Confirmed as i32
-    {
-        // Removing owner permission, check that there is at least one other confirmed owner
-        if Membership::count_confirmed_by_org_and_type(&org_id, MembershipType::Owner, &conn).await <= 1 {
-            err!("Can't delete the last owner")
-        }
-    }
 
     // Like upstream, the posted access leaves out My Items collections, before it is authorized: they are no member's
     // to give. The member keeps their own one, see below.
@@ -1899,21 +1887,13 @@ async fn edit_member(
 
     // Upstream creates the My Items collection of a member demoted from Owner or Admin
     let demoted = member_to_edit.atype >= MembershipType::Admin && new_type < MembershipType::Admin;
-    member_to_edit.set_type(new_type);
-    member_to_edit.access_all = access_all;
-    if let Some(permissions) = custom_permissions.as_ref().filter(|_| new_type == MembershipType::Custom) {
-        member_to_edit.set_custom_permissions(permissions);
-    }
-
-    // This check is also done at accept_invite, _confirm_invite, _activate_member, edit_member, admin::update_membership_type
-    // We need to perform the check after changing the type since `admin` is exempt.
-    OrgPolicy::check_user_allowed(&member_to_edit, "modify", &conn).await?;
+    member_to_edit.change_type(new_type, manages_all_collections, custom_permissions.as_ref(), &conn).await?;
 
     // Delete all the odd collections, but keep the member's My Items
     CollectionUser::delete_all_but_my_items_by_user_and_org(&member_to_edit.user_uuid, &org_id, &conn).await?;
 
     // If no accessAll, add the collections received
-    if !access_all {
+    if !member_to_edit.access_all {
         for col in posted_collections {
             match org_collections.get(&col.id) {
                 None => err!("Collection not found in Organization"),
