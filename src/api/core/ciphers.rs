@@ -23,8 +23,8 @@ use crate::{
         models::{
             Archive, Attachment, AttachmentId, Cipher, CipherAccessScope, CipherId, Collection, CollectionCipher,
             CollectionGroup, CollectionId, CollectionUser, CustomPermission, EventType, Favorite, Folder, FolderCipher,
-            FolderId, Group, KeyId, Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId, RepromptType,
-            Send, User, UserId, is_data_blob_encrypted,
+            FolderId, KeyId, Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId, RepromptType, Send,
+            User, UserId, is_data_blob_encrypted,
         },
     },
     util::{NumberOrString, deser_opt_nonempty_str, save_temp_file},
@@ -1324,12 +1324,11 @@ async fn update_collections_by_scope(
             }
             // The My Items rule looks at every collection the user sees the cipher in, not only the writable ones
             let visible = HashSet::<CollectionId>::from_iter(
-                cipher.get_accessible_collections(headers.user.uuid.clone(), &conn).await,
+                cipher.get_assigned_collections(headers.user.uuid.clone(), &conn).await,
             );
             // Only looked up when the cipher is to be added to a My Items collection
             let mut cipher_my_items = None;
             let mut changes = Vec::new();
-            let mut adds_my_items = false;
             for id in posted.symmetric_difference(&current) {
                 let Some(collection) = Collection::find_by_uuid_and_org(id, &org_uuid, &conn).await else {
                     err!("Invalid collection ID provided")
@@ -1340,6 +1339,11 @@ async fn update_collections_by_scope(
                     continue;
                 }
                 if !admin_edit_any && !collection.is_writable_by_user(&headers.user.uuid, &conn).await {
+                    // Like upstream's CollectionCipher_UpdateCollections, the personal route leaves the collections
+                    // the user may not change as they are, whether the cipher is in them or not
+                    if scope == CipherAccessScope::User {
+                        continue;
+                    }
                     err!("No rights to modify the collection")
                 }
                 let add = posted.contains(id);
@@ -1349,14 +1353,8 @@ async fn update_collections_by_scope(
                         None => CollectionCipher::find_my_items_of_cipher(&cipher.uuid, &conn).await,
                     };
                     collection.check_cipher_assignment(&visible, cipher_my_items.insert(my_items))?;
-                    adds_my_items = true;
                 }
                 changes.push((collection.uuid, add));
-            }
-            // Moved into a My Items collection, an unassigned cipher is taken away from the members with
-            // organization-wide access, which the revisions of the changed collections don't cover, so they sync too
-            if adds_my_items {
-                cipher.update_users_revision(&conn).await;
             }
             // Every ID and permission has been checked. A database error rolls back links and revisions.
             for (id, add) in changes {
@@ -1629,7 +1627,7 @@ async fn share_cipher_by_uuid(
                 }
                 let (current_collections, cipher_my_items) = if cipher.organization_uuid.is_some() {
                     (
-                        HashSet::from_iter(cipher.get_accessible_collections(headers.user.uuid.clone(), conn).await),
+                        HashSet::from_iter(cipher.get_assigned_collections(headers.user.uuid.clone(), conn).await),
                         CollectionCipher::find_my_items_of_cipher(&cipher.uuid, conn).await,
                     )
                 } else {
@@ -2883,8 +2881,6 @@ pub struct CipherSyncData {
     pub members: HashMap<OrganizationId, Membership>,
     pub user_collections: HashMap<CollectionId, CollectionUser>,
     pub user_collections_groups: HashMap<CollectionId, CollectionGroup>,
-    pub user_group_full_access_for_organizations: HashSet<OrganizationId>,
-    pub my_items_only_ciphers: HashSet<CipherId>,
 }
 
 #[derive(Eq, PartialEq)]
@@ -2970,27 +2966,6 @@ impl CipherSyncData {
             HashMap::new()
         };
 
-        // Get all organizations that the given user has full access to via group assignment
-        let user_group_full_access_for_organizations: HashSet<OrganizationId> = if CONFIG.org_groups_enabled() {
-            Group::get_orgs_by_user_with_full_access(user_id, conn).await.into_iter().collect()
-        } else {
-            HashSet::new()
-        };
-
-        // Only organization-wide access has to leave out the items stored only in a member's My Items, and only
-        // the user's vault checks the access restrictions at all
-        let my_items_only_ciphers = match sync_type {
-            CipherSyncType::User => {
-                let full_access_orgs = members
-                    .values()
-                    .filter(|m| m.has_full_access() || user_group_full_access_for_organizations.contains(&m.org_uuid))
-                    .map(|m| m.org_uuid.clone())
-                    .collect();
-                CollectionCipher::find_my_items_only_by_orgs(full_access_orgs, conn).await
-            }
-            CipherSyncType::Organization => HashSet::new(),
-        };
-
         Self {
             cipher_attachments,
             cipher_folders,
@@ -3000,8 +2975,6 @@ impl CipherSyncData {
             members,
             user_collections,
             user_collections_groups,
-            user_group_full_access_for_organizations,
-            my_items_only_ciphers,
         }
     }
 }
@@ -3111,19 +3084,16 @@ mod custom_role_tests {
             for request in [None, Some(false)] {
                 assert_eq!(CipherAccessScope::requested(request), CipherAccessScope::User);
             }
-            for (role, status, all, allowed) in [
-                (MembershipType::User, 2, false, false),
-                (MembershipType::Custom, 2, false, false),
-                (MembershipType::Manager, 2, false, false),
-                (MembershipType::Manager, 2, true, true),
-                (MembershipType::Owner, 2, false, true),
-                (MembershipType::Admin, 2, false, true),
-                (MembershipType::Admin, 1, false, false),
-                (MembershipType::Admin, -126, false, false),
+            for (role, status, allowed) in [
+                (MembershipType::User, 2, false),
+                (MembershipType::Custom, 2, false),
+                (MembershipType::Owner, 2, true),
+                (MembershipType::Admin, 2, true),
+                (MembershipType::Admin, 1, false),
+                (MembershipType::Admin, -126, false),
             ] {
                 member.set_type(role);
                 member.status = status;
-                member.access_all = all;
                 member.save(&conn).await.unwrap();
                 assert_eq!(
                     CipherAccessScope::for_member(Some(&member)),
@@ -3135,10 +3105,12 @@ mod custom_role_tests {
                 );
                 for org_id in [&org.uuid, &foreign.uuid] {
                     cipher.organization_uuid = Some(org_id.clone());
+                    // Like Bitwarden, an Owner or Admin only reaches a cipher they aren't assigned to on the
+                    // administrative routes
                     for scope in [CipherAccessScope::User, admin_scope] {
                         assert_eq!(
                             cipher.is_write_accessible_to_user(&user.uuid, scope, &conn).await,
-                            allowed && org_id == &org.uuid
+                            allowed && org_id == &org.uuid && scope == admin_scope
                         );
                     }
                 }
