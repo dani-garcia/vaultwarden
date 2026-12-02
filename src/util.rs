@@ -147,7 +147,7 @@ impl Cors {
 
     // Check a request's `Origin` header against the list of allowed origins.
     // If a match exists, return it. Otherwise, return None.
-    fn get_allowed_origin(headers: &HeaderMap<'_>) -> Option<String> {
+    fn get_allowed_origin(headers: &HeaderMap<'_>, allow_sso: bool) -> Option<String> {
         let origin = Self::get_header(headers, "Origin");
         let safari_extension_origin = "file://";
         let desktop_custom_file_origin = "bw-desktop-file://bundle";
@@ -155,7 +155,7 @@ impl Cors {
         if origin == CONFIG.domain_origin()
             || origin == safari_extension_origin
             || origin == desktop_custom_file_origin
-            || (CONFIG.sso_enabled() && origin == CONFIG.sso_authority())
+            || (allow_sso && CONFIG.sso_enabled() && origin == CONFIG.sso_authority())
         {
             Some(origin)
         } else {
@@ -175,8 +175,10 @@ impl Fairing for Cors {
 
     async fn on_response<'r>(&self, request: &'r Request<'_>, response: &mut Response<'r>) {
         let req_headers = request.headers();
+        // The admin panel authenticates with a cookie, so the SSO provider's pages must not reach it
+        let allow_sso = !request.uri().path().as_str().starts_with(&format!("{}/admin", CONFIG.domain_path()));
 
-        if let Some(origin) = Self::get_allowed_origin(req_headers) {
+        if let Some(origin) = Self::get_allowed_origin(req_headers, allow_sso) {
             response.set_header(Header::new("Access-Control-Allow-Origin", origin));
         }
 
@@ -891,12 +893,6 @@ pub fn parse_experimental_client_feature_flags(
         .collect()
 }
 
-/// Whether the admin enabled this supported client feature flag
-pub fn is_client_feature_flag_enabled(flag: &str) -> bool {
-    parse_experimental_client_feature_flags(&CONFIG.experimental_client_feature_flags(), &FeatureFlagFilter::ValidOnly)
-        .contains_key(flag)
-}
-
 /// TODO: This is extracted from IpAddr::is_global, which is unstable:
 /// https://doc.rust-lang.org/nightly/std/net/enum.IpAddr.html#method.is_global
 /// Remove once https://github.com/rust-lang/rust/issues/27709 is merged
@@ -1007,6 +1003,25 @@ pub fn is_valid_rsa_encrypted_string(value: &str) -> bool {
     let parts: Vec<&str> = rest.split('|').collect();
     parts.len() == pieces
         && parts.iter().all(|part| !part.is_empty() && data_encoding::BASE64.decode(part.as_bytes()).is_ok())
+}
+
+/// Whether `value` has the form of a key wrapped by a symmetric key: AES-CBC-HMAC (type 2, a 16-byte IV, the
+/// ciphertext and a 32-byte MAC) or COSE (type 7, one piece), each piece canonical, padded base64.
+///
+/// Ref: <https://github.com/bitwarden/server/blob/341acc9d3d8988cec8fe05debfa6d557cf5ab749/src/Core/Utilities/EncryptedStringAttribute.cs#L19-L29>
+pub fn is_valid_symmetric_encrypted_string(value: &str) -> bool {
+    let (lengths, rest): (&[Option<usize>], &str) = match value.split_once('.') {
+        Some(("2", rest)) => (&[Some(16), None, Some(32)], rest),
+        Some(("7", rest)) => (&[None], rest),
+        _ => return false,
+    };
+    let parts: Vec<&str> = rest.split('|').collect();
+    parts.len() == lengths.len()
+        && parts.iter().zip(lengths).all(|(part, length)| {
+            data_encoding::BASE64
+                .decode(part.as_bytes())
+                .is_ok_and(|bytes| !bytes.is_empty() && length.is_none_or(|length| bytes.len() == length))
+        })
 }
 
 /// These are some tests to check that the implementations match

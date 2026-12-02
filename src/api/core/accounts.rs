@@ -21,10 +21,10 @@ use crate::{
     db::{
         DbConn, DbPool,
         models::{
-            AuthRequest, AuthRequestId, Cipher, CipherId, Device, DeviceId, DeviceType, DeviceWithAuthRequest,
-            EmergencyAccess, EmergencyAccessId, EventType, Folder, FolderId, Invitation, KeyId, Membership,
-            MembershipId, OrgPolicy, OrgPolicyType, Organization, OrganizationId, Send, SendId, SignatureAlgorithm,
-            User, UserId, UserKdfType, UserSignatureKeyPair,
+            AuthRequest, AuthRequestId, Cipher, CipherId, Device, DeviceId, DeviceWithAuthRequest, EmergencyAccess,
+            EmergencyAccessId, EventType, Folder, FolderId, Invitation, KeyId, Membership, MembershipId, OrgPolicy,
+            OrgPolicyType, Organization, OrganizationId, Send, SendId, SignatureAlgorithm, User, UserId, UserKdfType,
+            UserSignatureKeyPair, WebauthnCredential,
         },
     },
     mail,
@@ -381,6 +381,27 @@ impl ValidatedAccountKeys {
         Ok(keys.into())
     }
 
+    /// The keys of an initial password: like upstream, `accountKeys` select the v2 JIT flow, without a feature flag.
+    ///
+    /// Ref: <https://github.com/bitwarden/server/blob/ea208c4641932bef015c1a64dd2eefc72e71179f/src/Api/Auth/Controllers/AccountsController.cs#L318-L325>
+    fn for_set_password(
+        compat: &RegisterDataCompat,
+        account_keys: Option<AccountKeysData>,
+        keys: Option<KeysData>,
+    ) -> ApiResult<Option<Self>> {
+        let Some(account_keys) = account_keys else {
+            return Ok(keys.map(Self::from));
+        };
+        if !matches!(compat, RegisterDataCompat::RegisterDataCur(_)) {
+            err!("AccountKeys requires MasterPasswordAuthentication and MasterPasswordUnlock.")
+        }
+        let account_keys = account_keys.validate()?;
+        if !account_keys.is_v2() {
+            err!("AccountKeys are only supported for V2 encryption.")
+        }
+        Ok(Some(account_keys))
+    }
+
     fn is_v2(&self) -> bool {
         self.v2.is_some()
     }
@@ -679,7 +700,7 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
 
 /// Upstream's shape checks of the set-password body, on the raw JSON that the untagged compat would hide.
 ///
-/// Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Api/Auth/Models/Request/Accounts/SetInitialPasswordRequestModel.cs#L75-L106>
+/// Ref: <https://github.com/bitwarden/server/blob/ea208c4641932bef015c1a64dd2eefc72e71179f/src/Api/Auth/Models/Request/Accounts/SetInitialPasswordRequestModel.cs#L75-L117>
 fn validate_set_password_shape(body: &Value) -> EmptyResult {
     let has = |name: &str| {
         body.as_object().is_some_and(|o| o.iter().any(|(k, v)| k.eq_ignore_ascii_case(name) && !v.is_null()))
@@ -698,6 +719,9 @@ fn validate_set_password_shape(body: &Value) -> EmptyResult {
         err!(
             "Cannot mix modern (MasterPasswordAuthentication/MasterPasswordUnlock) and legacy (MasterPasswordHash/Key/Kdf) fields. Provide one shape or the other."
         )
+    }
+    if has("accountKeys") && !authentication {
+        err!("AccountKeys requires MasterPasswordAuthentication and MasterPasswordUnlock.")
     }
     Ok(())
 }
@@ -727,25 +751,7 @@ async fn post_set_password(data: Json<Value>, headers: Headers, conn: DbConn) ->
     let password_hint = clean_password_hint(data.master_password_hint.as_ref());
     enforce_password_hint_setting(password_hint.as_ref())?;
 
-    // Like upstream, `accountKeys` only through the v2 JIT flow
-    // Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Api/Auth/Controllers/AccountsController.cs#L314-L359>
-    let account_keys = match data.account_keys {
-        Some(account_keys) => {
-            if !matches!(data.compat, RegisterDataCompat::RegisterDataCur(_))
-                || !crate::util::is_client_feature_flag_enabled(
-                    "enable-account-encryption-v2-jit-password-registration",
-                )
-            {
-                err!("Request includes V2 AccountKeys but V2 encryption is not enabled.")
-            }
-            let account_keys = account_keys.validate()?;
-            if !account_keys.is_v2() {
-                err!("AccountKeys are only supported for V2 encryption.")
-            }
-            Some(account_keys)
-        }
-        None => data.keys.map(ValidatedAccountKeys::from),
-    };
+    let account_keys = ValidatedAccountKeys::for_set_password(&data.compat, data.account_keys, data.keys)?;
 
     set_kdf_data(&mut user, data.compat.kdf())?;
 
@@ -909,7 +915,9 @@ async fn get_keys(headers: Headers, conn: DbConn) -> JsonResult {
 #[serde(rename_all = "camelCase")]
 struct PostKeysData {
     // Required like upstream, even next to `accountKeys`
+    #[serde(alias = "PublicKey")]
     public_key: Option<String>,
+    #[serde(alias = "EncryptedPrivateKey")]
     encrypted_private_key: Option<String>,
     account_keys: Option<AccountKeysData>,
     // The id of the user key these account keys belong to, only honored for v2 `accountKeys`
@@ -1229,7 +1237,7 @@ struct MasterPasswordUnlockData {
     contained_key_id: Option<KeyId>,
 }
 
-/// The unlock data of both rotation endpoints; passkey and device keys are ignored, as we support neither.
+/// The unlock data of both rotation endpoints. Device keys are ignored, as we don't support trusted devices.
 ///
 /// Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Api/KeyManagement/Models/Requests/CommonUnlockDataRequestModel.cs#L7-L14>
 #[derive(Deserialize)]
@@ -1237,8 +1245,7 @@ struct MasterPasswordUnlockData {
 struct CommonUnlockData {
     emergency_access_unlock_data: Vec<UpdateEmergencyAccessData>,
     organization_account_recovery_unlock_data: Vec<UpdateResetPasswordData>,
-    #[expect(dead_code, reason = "Required like upstream, but unused")]
-    passkey_unlock_data: Vec<Value>,
+    passkey_unlock_data: Vec<super::webauthn_login::PasskeyUnlockData>,
     #[expect(dead_code, reason = "Required like upstream, but unused")]
     device_key_unlock_data: Vec<Value>,
     v2_upgrade_token: Option<V2UpgradeTokenData>,
@@ -1474,7 +1481,7 @@ async fn get_key_rotation_data(headers: Headers, conn: DbConn) -> JsonResult {
         "organizationPasswordResetKeyData": organization_data,
         "emergencyAccessKeyData": emergency_access_data,
         "trustedDeviceKeyData": [],
-        "passkeyKeyData": [],
+        "passkeyKeyData": super::webauthn_login::rotation_key_data(user_id, &conn).await,
         "object": "keyRotationData",
     })))
 }
@@ -1636,6 +1643,7 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
     // We only rotate the reset password key if it is set.
     existing_memberships.retain(|m| m.reset_password_key.is_some());
     let mut existing_sends = Send::find_by_user(user_id, &conn).await;
+    let existing_passkeys = WebauthnCredential::find_by_user(user_id, &conn).await;
 
     validate_rotation_data(
         &data,
@@ -1694,6 +1702,9 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
         }
     }
 
+    let rotated_passkeys =
+        super::webauthn_login::validate_rotation(existing_passkeys, &data.unlock_data.passkey_unlock_data)?;
+
     // Saving's own checks, so that they can't fail halfway
     for cipher_data in data.account_data.ciphers.iter().filter(|c| c.organization_id.is_none()) {
         if let Some(cipher) = existing_ciphers.iter().find(|c| cipher_data.id.as_ref() == Some(&c.uuid)) {
@@ -1736,6 +1747,10 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
             membership.v2_upgrade_token.clone_from(&upgrade_token);
             membership.save(&conn).await?;
         }
+    }
+
+    for (passkey, encrypted_user_key, encrypted_public_key) in rotated_passkeys {
+        passkey.rotate_keys(encrypted_user_key, encrypted_public_key, &conn).await?;
     }
 
     // Update send data
@@ -2507,19 +2522,7 @@ async fn post_auth_request(
     )
     .await;
 
-    Ok(Json(json!({
-        "id": auth_request.uuid,
-        "publicKey": auth_request.public_key,
-        "requestDeviceType": DeviceType::from_i32(auth_request.device_type).to_string(),
-        "requestIpAddress": auth_request.request_ip,
-        "key": null,
-        "masterPasswordHash": null,
-        "creationDate": format_date(&auth_request.creation_date),
-        "responseDate": null,
-        "requestApproved": false,
-        "origin": CONFIG.domain_origin(),
-        "object": "auth-request"
-    })))
+    Ok(Json(auth_request.to_json()))
 }
 
 #[get("/auth-requests/<auth_request_id>")]
@@ -2529,21 +2532,7 @@ async fn get_auth_request(auth_request_id: AuthRequestId, headers: Headers, conn
         err!("AuthRequest doesn't exist", "Record not found or user uuid does not match")
     };
 
-    let response_date_utc = auth_request.response_date.map(|response_date| format_date(&response_date));
-
-    Ok(Json(json!({
-        "id": &auth_request_id,
-        "publicKey": auth_request.public_key,
-        "requestDeviceType": DeviceType::from_i32(auth_request.device_type).to_string(),
-        "requestIpAddress": auth_request.request_ip,
-        "key": auth_request.enc_key,
-        "masterPasswordHash": auth_request.master_password_hash,
-        "creationDate": format_date(&auth_request.creation_date),
-        "responseDate": response_date_utc,
-        "requestApproved": auth_request.approved,
-        "origin": CONFIG.domain_origin(),
-        "object":"auth-request"
-    })))
+    Ok(Json(auth_request.to_json()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2578,15 +2567,14 @@ async fn put_auth_request(
         err!("An authentication request with the same device already exists")
     }
 
-    let response_date = Utc::now().naive_utc();
-    let response_date_utc = format_date(&response_date);
+    // Set the date now so that the response returns it
+    auth_request.response_date = Some(Utc::now().naive_utc());
 
     if data.request_approved {
         auth_request.approved = Some(data.request_approved);
         auth_request.enc_key = Some(data.key);
         auth_request.master_password_hash = data.master_password_hash;
         auth_request.response_device_id = Some(data.device_identifier.clone());
-        auth_request.response_date = Some(response_date);
         auth_request.save(&conn).await?;
 
         ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid).await;
@@ -2613,19 +2601,7 @@ async fn put_auth_request(
         .await;
     }
 
-    Ok(Json(json!({
-        "id": &auth_request_id,
-        "publicKey": auth_request.public_key,
-        "requestDeviceType": DeviceType::from_i32(auth_request.device_type).to_string(),
-        "requestIpAddress": auth_request.request_ip,
-        "key": auth_request.enc_key,
-        "masterPasswordHash": auth_request.master_password_hash,
-        "creationDate": format_date(&auth_request.creation_date),
-        "responseDate": response_date_utc,
-        "requestApproved": auth_request.approved,
-        "origin": CONFIG.domain_origin(),
-        "object":"auth-request"
-    })))
+    Ok(Json(auth_request.to_json()))
 }
 
 #[get("/auth-requests/<auth_request_id>/response?<code>")]
@@ -2648,21 +2624,7 @@ async fn get_auth_request_response(
         err!("AuthRequest doesn't exist", "Invalid device, IP or code")
     }
 
-    let response_date_utc = auth_request.response_date.map(|response_date| format_date(&response_date));
-
-    Ok(Json(json!({
-        "id": &auth_request_id,
-        "publicKey": auth_request.public_key,
-        "requestDeviceType": DeviceType::from_i32(auth_request.device_type).to_string(),
-        "requestIpAddress": auth_request.request_ip,
-        "key": auth_request.enc_key,
-        "masterPasswordHash": auth_request.master_password_hash,
-        "creationDate": format_date(&auth_request.creation_date),
-        "responseDate": response_date_utc,
-        "requestApproved": auth_request.approved,
-        "origin": CONFIG.domain_origin(),
-        "object":"auth-request"
-    })))
+    Ok(Json(auth_request.to_json()))
 }
 
 // Now unused but not yet removed
@@ -2680,23 +2642,8 @@ async fn get_auth_requests_pending(headers: Headers, conn: DbConn) -> JsonResult
         "data": auth_requests
             .iter()
             .filter(|request| request.approved.is_none())
-            .map(|request| {
-            let response_date_utc = request.response_date.map(|response_date| format_date(&response_date));
-
-            json!({
-                "id": request.uuid,
-                "publicKey": request.public_key,
-                "requestDeviceType": DeviceType::from_i32(request.device_type).to_string(),
-                "requestIpAddress": request.request_ip,
-                "key": request.enc_key,
-                "masterPasswordHash": request.master_password_hash,
-                "creationDate": format_date(&request.creation_date),
-                "responseDate": response_date_utc,
-                "requestApproved": request.approved,
-                "origin": CONFIG.domain_origin(),
-                "object":"auth-request"
-            })
-        }).collect::<Vec<Value>>(),
+            .map(AuthRequest::to_json)
+            .collect::<Vec<Value>>(),
         "continuationToken": null,
         "object": "list"
     })))
