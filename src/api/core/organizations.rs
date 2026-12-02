@@ -370,7 +370,12 @@ async fn get_auto_enroll_status(identifier: &str, headers: Headers, conn: DbConn
             None => None,
         }
     } else {
-        Organization::find_by_uuid(&identifier.into(), &conn).await
+        match Organization::find_by_uuid(&identifier.into(), &conn).await {
+            Some(org) if Membership::find_by_user_and_org(&headers.user.uuid, &org.uuid, &conn).await.is_none() => {
+                err_code!("Resource not found.", Status::NotFound.code)
+            }
+            org => org,
+        }
     };
 
     let (id, identifier, rp_auto_enroll) = match org {

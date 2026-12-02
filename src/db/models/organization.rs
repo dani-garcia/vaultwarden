@@ -1612,11 +1612,12 @@ impl Membership {
         .await
     }
 
+    /// Revoked rows are stored below zero, so comparing with Accepted skips them too.
     pub async fn find_main_user_org(user_uuid: &str, conn: &DbConn) -> Option<Self> {
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::user_uuid.eq(user_uuid))
-                .filter(users_organizations::status.ne(MembershipStatus::Revoked as i32))
+                .filter(users_organizations::status.ge(MembershipStatus::Accepted as i32))
                 .order(users_organizations::atype.asc())
                 .first::<Self>(conn)
                 .ok()
