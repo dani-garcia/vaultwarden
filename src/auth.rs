@@ -753,9 +753,6 @@ impl OrgHeaders {
     fn is_confirmed_and_admin(&self) -> bool {
         self.membership_status == MembershipStatus::Confirmed && self.membership_type >= MembershipType::Admin
     }
-    fn is_confirmed_and_manager(&self) -> bool {
-        self.membership_status == MembershipStatus::Confirmed && self.membership_type >= MembershipType::Manager
-    }
     fn is_confirmed_and_owner(&self) -> bool {
         self.membership_status == MembershipStatus::Confirmed && self.membership_type == MembershipType::Owner
     }
@@ -977,27 +974,21 @@ pub enum CollectionAction {
     Delete,
 }
 
-/// Whether `member`, a confirmed member, may `action` the collection `col_id` of their organization.
+/// Whether `member` may `action` the collection `col_id` of their organization, like upstream's
+/// BulkCollectionAuthorizationHandler: an Owner or Admin every collection, a Custom member as their permissions allow,
+/// and every confirmed member the collections they manage with the manage option.
 ///
-/// Owners, Admins and legacy Managers manage the collections they did before: by their role, by access to all
-/// collections or by the manage option. Below them, like upstream's BulkCollectionAuthorizationHandler, every member
-/// may edit and read the collections they have the manage option on. A Custom member may also edit any collection with
-/// Edit any collection, and read them also with Delete any collection. Deleting needs Delete any collection: the
-/// clients are told collection deletion is limited, so the manage option on a collection is no permission to delete
-/// it. Neither the role nor any `access_all` counts as the manage option below Manager.
+/// Deleting needs Delete any collection: the clients are told collection deletion is limited, so the manage option
+/// on a collection is no permission to delete it. Editing is open with Edit any collection, reading also with Delete
+/// any collection, and otherwise both need the manage option on the collection itself.
 pub async fn member_may(action: CollectionAction, member: &Membership, col_id: &CollectionId, conn: &DbConn) -> bool {
     if !member.has_status(MembershipStatus::Confirmed)
         || Collection::find_by_uuid_and_org(col_id, &member.org_uuid, conn).await.is_none()
     {
         return false;
     }
-    if member.atype >= MembershipType::Manager {
-        return Collection::is_coll_manageable_by_user(col_id, &member.user_uuid, conn).await;
-    }
-    // A User's access to all collections only extends their own vault and manages no collection. As long as they have
-    // it, the manage option doesn't count for them either, like in `is_collection_manager()`.
     if member.has_full_access() {
-        return false;
+        return true;
     }
     match action {
         CollectionAction::Delete => member.has_custom_permission(CustomPermission::DeleteAnyCollection),
@@ -1099,19 +1090,9 @@ collection_headers!(
     CollectionAction::Delete
 );
 
-/// Whether `member` is let into the ManagerHeadersLoose routes by managing a collection, like in Bitwarden. A User's
-/// access to all collections only extends their own vault, so it never lets them in: these routes would take it for
-/// the organization-wide access of an Admin.
-async fn is_collection_manager(member: &Membership, conn: &DbConn) -> bool {
-    member.has_status(MembershipStatus::Confirmed)
-        && !member.has_full_access()
-        && Collection::has_manageable_collection_by_user(&member.org_uuid, &member.user_uuid, conn).await
-}
-
-/// The ManagerHeadersLoose is used when you at least need to be a Manager,
-/// but there is no collection_id sent with the request (either in the path or as form data).
-/// A Custom member, and any member who manages a collection, is let through as well, the routes check what their
-/// permissions allow.
+/// The ManagerHeadersLoose is used when you need to be an Admin or Owner, a Custom member, or to manage at least one
+/// collection, but there is no collection_id sent with the request (either in the path or as form data). The routes
+/// check what the member may do.
 pub struct ManagerHeadersLoose {
     pub host: String,
     pub device: Device,
@@ -1126,13 +1107,14 @@ impl<'r> FromRequest<'r> for ManagerHeadersLoose {
 
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
         let headers = try_outcome!(OrgHeaders::from_request(request).await);
-        let allowed = headers.is_confirmed_and_manager()
+        let allowed = headers.is_confirmed_and_admin()
             || headers.is_confirmed_and_custom()
             || (headers.membership_status == MembershipStatus::Confirmed && {
                 let Outcome::Success(conn) = DbConn::from_request(request).await else {
                     err_handler!("Error getting DB")
                 };
-                is_collection_manager(&headers.membership, &conn).await
+                Collection::has_manageable_collection_by_user(&headers.membership.org_uuid, &headers.user.uuid, &conn)
+                    .await
             });
         if allowed {
             Outcome::Success(Self {
@@ -1143,7 +1125,7 @@ impl<'r> FromRequest<'r> for ManagerHeadersLoose {
                 ip: headers.ip,
             })
         } else {
-            err_handler!("You need to be a Manager, Admin or Owner, or to manage a collection, to call this endpoint")
+            err_handler!("You need to be an Admin or Owner, or to manage a collection, to call this endpoint")
         }
     }
 }
