@@ -71,7 +71,7 @@ impl DbConnManager {
         match DbConnType::from_url(&self.database_url) {
             #[cfg(mysql)]
             Ok(DbConnType::Mysql) => {
-                let conn = diesel::mysql::MysqlConnection::establish(&self.database_url)?;
+                let conn = diesel::mysql::MysqlConnection::establish(&mysql_url(&self.database_url))?;
                 Ok(DbConnInner::Mysql(conn))
             }
             #[cfg(postgresql)]
@@ -264,10 +264,16 @@ impl DbPool {
     }
 }
 
+/// Diesel's MySQL connection only takes `mysql://` URLs
+#[cfg(mysql)]
+fn mysql_url(url: &str) -> String {
+    url.strip_prefix("mariadb:").map_or_else(|| url.to_owned(), |rest| format!("mysql:{rest}"))
+}
+
 impl DbConnType {
     pub fn from_url(url: &str) -> Result<Self, Error> {
         // Mysql
-        if url.starts_with("mysql:") {
+        if url.starts_with("mysql:") || url.starts_with("mariadb:") {
             #[cfg(mysql)]
             return Ok(Self::Mysql);
 
@@ -299,7 +305,7 @@ impl DbConnType {
                 return Ok(Self::Sqlite);
             }
             err!(format!(
-                "`DATABASE_URL` does not match any known database scheme (mysql://, postgresql://, sqlite://) \
+                "`DATABASE_URL` does not match any known database scheme (mysql://, mariadb://, postgresql://, sqlite://) \
                     and no existing SQLite database was found at '{url}'. \
                     If you intend to use SQLite, use an explicit `sqlite://` scheme in your `DATABASE_URL`. \
                     Otherwise, check your DATABASE_URL for typos or quoting issues."
@@ -307,7 +313,7 @@ impl DbConnType {
         }
 
         #[cfg(not(sqlite))]
-        err!("`DATABASE_URL` does not match any known database scheme (mysql://, postgresql://, sqlite://)")
+        err!("`DATABASE_URL` does not match any known database scheme (mysql://, mariadb://, postgresql://, sqlite://)")
     }
 
     pub fn get_init_stmts(&self) -> String {
@@ -540,7 +546,7 @@ mod mysql_migrations {
 
     pub fn run_migrations(db_url: &str) -> Result<(), super::Error> {
         // Make sure the database is up to date (create if it doesn't exist, or run the migrations)
-        let mut connection = diesel::mysql::MysqlConnection::establish(db_url)?;
+        let mut connection = diesel::mysql::MysqlConnection::establish(&super::mysql_url(db_url))?;
 
         // Disable Foreign Key Checks during migration
         // Scoped to a connection/session.
