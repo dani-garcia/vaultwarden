@@ -160,7 +160,7 @@ impl Send {
     }
 
     pub fn to_json(&self) -> Value {
-        let mut data = serde_json::from_str::<LowerCase<Value>>(&self.data).map(|d| d.data).unwrap_or_default();
+        let mut data = serde_json::from_str::<LowerCase<Value>>(&self.data).map_or_default(|d| d.data);
 
         // Mobile clients expect size to be a string instead of a number
         if let Some(size) = data.get("size").and_then(Value::as_i64) {
@@ -174,8 +174,8 @@ impl Send {
 
             "name": self.name,
             "notes": self.notes,
-            "text": if self.atype == SendType::Text as i32 { Some(&data) } else { None },
-            "file": if self.atype == SendType::File as i32 { Some(&data) } else { None },
+            "text": (self.atype == SendType::Text as i32).then_some(&data),
+            "file": (self.atype == SendType::File as i32).then_some(&data),
 
             "key": self.akey,
             "maxAccessCount": self.max_access_count,
@@ -194,7 +194,7 @@ impl Send {
     }
 
     pub async fn to_json_access(&self, conn: &DbConn) -> Value {
-        let mut data = serde_json::from_str::<LowerCase<Value>>(&self.data).map(|d| d.data).unwrap_or_default();
+        let mut data = serde_json::from_str::<LowerCase<Value>>(&self.data).map_or_default(|d| d.data);
 
         // Mobile clients expect size to be a string instead of a number
         if let Some(size) = data.get("size").and_then(Value::as_i64) {
@@ -206,8 +206,8 @@ impl Send {
             "type": self.atype,
 
             "name": self.name,
-            "text": if self.atype == SendType::Text as i32 { Some(&data) } else { None },
-            "file": if self.atype == SendType::File as i32 { Some(&data) } else { None },
+            "text": (self.atype == SendType::Text as i32).then_some(&data),
+            "file": (self.atype == SendType::File as i32).then_some(&data),
 
             "expirationDate": self.expiration_date.as_ref().map(format_date),
             "creatorIdentifier": self.creator_identifier(conn).await,
@@ -305,12 +305,6 @@ impl Send {
     }
 
     /// Purge all sends that are past their deletion date.
-    pub async fn purge(conn: &DbConn) {
-        for send in Self::find_by_past_deletion_date(conn).await {
-            send.delete(conn).await.ok();
-        }
-    }
-
     pub async fn update_users_revision(&self, conn: &DbConn) -> Vec<UserId> {
         User::update_uuid_revision(&self.user_uuid, conn).await;
         vec![self.user_uuid.clone()]
@@ -344,7 +338,6 @@ impl Send {
     pub async fn size_by_user(user_uuid: &UserId, conn: &DbConn) -> Option<i64> {
         #[derive(serde::Deserialize)]
         struct FileData {
-            #[serde(rename = "size", alias = "Size")]
             size: NumberOrString,
         }
 

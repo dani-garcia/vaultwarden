@@ -1,18 +1,18 @@
-use std::{borrow::Cow, collections::HashSet, future::Future, pin::Pin, sync::LazyLock, time::Duration};
+use std::{borrow::Cow, collections::HashSet, pin::Pin, sync::LazyLock, time::Duration};
 
 use openidconnect::{
     AccessToken, AsyncHttpClient, AuthDisplay, AuthPrompt, AuthType, AuthenticationFlow, AuthorizationCode,
     AuthorizationRequest, ClientId, ClientSecret, CsrfToken, EmptyAdditionalClaims, EmptyExtraTokenFields,
     EndpointNotSet, EndpointSet, HttpClientError, HttpRequest, HttpResponse, IdTokenClaims, IdTokenFields, Nonce,
     OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RefreshToken, ResponseType, Scope, StandardErrorResponse,
-    StandardTokenResponse,
+    StandardTokenResponse, SubjectIdentifier,
     core::{
         CoreAuthDisplay, CoreAuthPrompt, CoreClient, CoreClientAuthMethod, CoreErrorResponseType, CoreGenderClaim,
         CoreIdTokenVerifier, CoreJsonWebKey, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm,
         CoreProviderMetadata, CoreResponseType, CoreRevocableToken, CoreRevocationErrorResponse,
         CoreTokenIntrospectionResponse, CoreTokenResponse, CoreTokenType, CoreUserInfoClaims,
     },
-    http, url,
+    http,
 };
 use regex::Regex;
 use url::Url;
@@ -25,8 +25,8 @@ use crate::{
     sso::{OIDCCode, OIDCCodeChallenge, OIDCCodeVerifier, OIDCState},
 };
 
-static CLIENT_CACHE_KEY: LazyLock<String> = LazyLock::new(|| "sso-client".to_owned());
-static CLIENT_CACHE: LazyLock<moka::sync::Cache<String, Client>> = LazyLock::new(|| {
+const CLIENT_CACHE_KEY: &str = "sso-client";
+static CLIENT_CACHE: LazyLock<moka::sync::Cache<&'static str, Client>> = LazyLock::new(|| {
     moka::sync::Cache::builder()
         .max_capacity(1)
         .time_to_live(Duration::from_secs(u64::from(CONFIG.sso_client_cache_expiration())))
@@ -83,10 +83,12 @@ impl<'c> AsyncHttpClient<'c> for OidcHttpClient {
 
     fn call(&'c self, request: HttpRequest) -> Self::Future {
         Box::pin(async move {
-            let response = self.client.execute(request.try_into().map_err(Box::new)?).await.map_err(|e| {
-                debug!("Request failed {e:?}");
-                Box::new(e)
-            })?;
+            let response = self
+                .client
+                .execute(request.try_into().map_err(Box::new)?)
+                .await
+                .inspect_err(|e| debug!("Request failed {e:?}"))
+                .map_err(Box::new)?;
 
             let mut builder = http::Response::builder().status(response.status()).version(response.version());
 
@@ -154,7 +156,7 @@ impl Client {
             .set_token_uri(token_uri)
             .set_user_info_url(user_info_url);
 
-        Ok(Client {
+        Ok(Self {
             http_client,
             core_client,
         })
@@ -163,11 +165,11 @@ impl Client {
     // Simple cache to prevent recalling the discovery endpoint each time
     pub async fn cached() -> ApiResult<Self> {
         if CONFIG.sso_client_cache_expiration() > 0 {
-            match CLIENT_CACHE.get(&*CLIENT_CACHE_KEY) {
+            match CLIENT_CACHE.get(CLIENT_CACHE_KEY) {
                 Some(client) => Ok(client),
                 None => Self::get_client().await.inspect(|client| {
                     debug!("Inserting new client in cache");
-                    CLIENT_CACHE.insert(CLIENT_CACHE_KEY.clone(), client.clone());
+                    CLIENT_CACHE.insert(CLIENT_CACHE_KEY, client.clone());
                 }),
             }
         } else {
@@ -177,7 +179,7 @@ impl Client {
 
     pub fn invalidate() {
         if CONFIG.sso_client_cache_expiration() > 0 {
-            CLIENT_CACHE.invalidate(&*CLIENT_CACHE_KEY);
+            CLIENT_CACHE.invalidate(CLIENT_CACHE_KEY);
         }
     }
 
@@ -189,7 +191,7 @@ impl Client {
         binding_hash: Option<String>,
     ) -> ApiResult<(Url, SsoAuth)> {
         let scopes = CONFIG.sso_scopes_vec().into_iter().map(Scope::new);
-        let base64_state = data_encoding::BASE64.encode(state.to_string().as_bytes());
+        let base64_state = data_encoding::BASE64.encode(state.as_bytes());
 
         let client = Self::cached().await?;
         let mut auth_req = client
@@ -244,14 +246,13 @@ impl Client {
 
         let mut exchange = self.core_client.exchange_code(oidc_code);
 
+        Self::check_client_verifier(&client_verifier, sso_auth)?;
         if CONFIG.sso_pkce() {
             exchange = exchange.set_pkce_verifier(PkceCodeVerifier::new(client_verifier.into()));
-        } else {
-            Self::check_client_verifier(&client_verifier, sso_auth)?;
         }
 
         match exchange.request_async(&self.http_client).await {
-            Err(err) => err!(format!("Failed to contact token endpoint: {:?}", err)),
+            Err(err) => err!(format!("Failed to contact token endpoint: {err}")),
             Ok(token_response) => {
                 let oidc_nonce = Nonce::new(sso_auth.nonce.clone());
 
@@ -260,7 +261,7 @@ impl Client {
                 };
 
                 if CONFIG.sso_debug_tokens() {
-                    debug!("Id token: {}", id_token.to_string());
+                    debug!("Id token: {id_token}");
                     debug!("Access token: {}", token_response.access_token().secret());
                     debug!("Refresh token: {:?}", token_response.refresh_token().map(RefreshToken::secret));
                     debug!("Expiration time: {:?}", token_response.expires_in());
@@ -279,16 +280,21 @@ impl Client {
         }
     }
 
-    pub async fn user_info(&self, access_token: AccessToken) -> ApiResult<CoreUserInfoClaims> {
-        match self.core_client.user_info(access_token, None).request_async(&self.http_client).await {
+    pub async fn user_info(
+        &self,
+        access_token: AccessToken,
+        expected_subject: Option<SubjectIdentifier>,
+    ) -> ApiResult<CoreUserInfoClaims> {
+        match self.core_client.user_info(access_token, expected_subject).request_async(&self.http_client).await {
             Err(err) => err!(format!("Request to user_info endpoint failed: {err}")),
             Ok(user_info) => Ok(user_info),
         }
     }
 
     pub async fn check_validity(access_token: String) -> EmptyResult {
-        let client = Client::cached().await?;
-        match client.user_info(AccessToken::new(access_token)).await {
+        let client = Self::cached().await?;
+        // No expected subject to verify against since only the access_token is kept after login
+        match client.user_info(AccessToken::new(access_token), None).await {
             Err(err) => {
                 err_silent!(format!("Failed to retrieve user info, token has probably been invalidated: {err}"))
             }
@@ -312,7 +318,7 @@ impl Client {
     }
 
     pub async fn exchange_refresh_token(refresh_token: String) -> ApiResult<RefreshTokenResponse> {
-        let client = Client::cached().await?;
+        let client = Self::cached().await?;
 
         REFRESH_CACHE
             .get_with(refresh_token.clone(), async move { client.exchange_refresh_token_impl(refresh_token).await })
