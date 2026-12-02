@@ -755,9 +755,9 @@ make_config! {
         /// Icon redirect code |> The HTTP status code to use for redirects to an external icon service.
         /// The supported codes are 301 (legacy permanent), 302 (legacy temporary), 307 (temporary), and 308 (permanent).
         /// Temporary redirects are useful while testing different icon services, but once a service
-        /// has been decided on, consider using permanent redirects for cacheability. The legacy codes
-        /// are currently better supported by the Bitwarden clients.
-        icon_redirect_code:     u16,    true,   def,    302;
+        /// has been decided on, consider using permanent redirects for cacheability. The Android app
+        /// doesn't follow a 302 for icons.
+        icon_redirect_code:     u16,    true,   def,    307;
         /// Positive icon cache expiry |> Number of seconds to consider that an already cached icon is fresh. After this period, the icon will be refreshed
         icon_cache_ttl:         u32,    true,   def,    2_592_000;
         /// Negative icon cache expiry |> Number of seconds before trying to download an icon that failed again.
@@ -1630,6 +1630,14 @@ impl Config {
         // Create merged config, config file overwrites env
         let mut overrides = Vec::new();
         let builder = env.merge(&usr, true, &mut overrides);
+
+        if builder.icon_blacklist_regex.is_some() || builder.icon_blacklist_non_global_ips.is_some() {
+            // We can't use warn! here because logging isn't setup yet.
+            println!(
+                "[DEPRECATED]: `ICON_BLACKLIST_REGEX` or `ICON_BLACKLIST_NON_GLOBAL_IPS` is set. Please use \
+                 `HTTP_REQUEST_BLOCK_REGEX` and `HTTP_REQUEST_BLOCK_NON_GLOBAL_IPS` instead."
+            );
+        }
 
         // Fill any missing with defaults
         let config = builder.build();
