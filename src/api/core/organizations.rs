@@ -3348,7 +3348,12 @@ async fn post_groups(
         err!("Group support is disabled");
     }
 
-    let group_request = data.into_inner();
+    let mut group_request = data.into_inner();
+    // Only Owners and Admins may give a group the legacy access to all collections or a Directory Connector id
+    if headers.membership_type == MembershipType::Custom {
+        group_request.access_all = None;
+        group_request.external_id = None;
+    }
     group_request.validate(&org_id, &conn).await?;
 
     let group = group_request.to_group(&org_id);
@@ -3386,7 +3391,10 @@ async fn put_group(
         err!("Group not found", "Group uuid is invalid or does not belong to the organization")
     };
 
-    let group_request = data.into_inner();
+    let mut group_request = data.into_inner();
+    if headers.membership_type == MembershipType::Custom {
+        group_request.access_all = None;
+    }
     group_request.validate(&org_id, &conn).await?;
 
     let updated_group = group_request.update_group(group);
@@ -4035,11 +4043,19 @@ async fn check_reset_password_applicable_and_permissions(
         err!("Reset target user not found")
     };
 
-    if may_recover_account(caller, &target_user) {
-        Ok(())
-    } else {
+    if !may_recover_account(caller, &target_user) {
         err!("No permission to reset this user's password")
     }
+
+    // Recovering an account also gives access to the user's other organizations. A pending invitation doesn't count, or
+    // anyone could block the recovery by inviting the user.
+    if caller.has_type(MembershipType::Custom)
+        && Membership::count_accepted_confirmed_or_revoked_by_user(&target_user.user_uuid, org_id, conn).await > 0
+    {
+        err!("No permission to reset this user's password")
+    }
+
+    Ok(())
 }
 
 /// Whether `caller` may recover the account of `target`, who must not have more authority, as in Bitwarden: Owners
