@@ -588,6 +588,9 @@ async fn update_send_from_data(
             // Only change the value if it's present
             if let Some(password) = data.password {
                 send.set_password(Some(&password));
+            } else if send.password_hash.is_none() {
+                // Without a stored or a new password, saving it would open the Send to everyone
+                err!("A password is required")
             }
         }
         SendAuthType::None => {
@@ -632,6 +635,8 @@ async fn put_remove_password(send_id: SendId, headers: Headers, conn: DbConn, nt
     };
 
     send.set_password(None);
+    send.emails = None;
+    send.auth_type = SendAuthType::None as i32;
     enforce_send_policy(&send, &headers, &conn).await?;
     send.save(&conn).await?;
     nt.send_send_update(
