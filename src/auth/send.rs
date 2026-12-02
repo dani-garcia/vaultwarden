@@ -10,7 +10,7 @@ use crate::{
     crypto,
     db::{
         DbConn,
-        models::{SendId, SendOTP},
+        models::{SendAuthType, SendId, SendOTP},
     },
     error::{Error, ErrorKind},
     mail,
@@ -96,6 +96,15 @@ impl SendTokens {
 
         if !send.is_accessible() {
             return Self::invalid_error(&format!("Send {send_id}, not accessible"), "send_id_invalid", true);
+        }
+
+        // Without a list, a Send with email verification would be open to everyone with the link
+        if send.auth_type == SendAuthType::Email as i32 && send.emails.is_none() {
+            return Self::invalid_error(
+                &format!("Send {send_id}, email verification without any emails"),
+                "send_id_invalid",
+                false,
+            );
         }
 
         if !CONFIG.mail_enabled() && send.emails.is_some() {
