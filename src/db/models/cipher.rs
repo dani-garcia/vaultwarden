@@ -105,8 +105,8 @@ impl CipherAccessScope {
         }
     }
 
-    /// The access the v2 attachment upload asks for with `adminRequest`. It only picks which check runs, the
-    /// administrative one still needs a member who may edit any collection.
+    /// The access the v2 attachment upload asks for with `adminRequest`. The client picks it, so it grants nothing by
+    /// itself: only a member who may edit any collection reaches more with the administrative one.
     pub fn requested(admin_request: Option<bool>) -> Self {
         if admin_request == Some(true) {
             Self::OrganizationAdmin

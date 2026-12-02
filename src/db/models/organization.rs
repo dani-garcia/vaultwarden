@@ -742,40 +742,6 @@ impl Organization {
     pub async fn get_all(conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| organizations::table.load::<Self>(conn).expect("Error loading organizations")).await
     }
-
-    pub async fn find_main_org_user_email(user_email: &str, conn: &DbConn) -> Option<Self> {
-        let lower_mail = user_email.to_lowercase();
-
-        conn.run(move |conn| {
-            organizations::table
-                .inner_join(users_organizations::table.on(users_organizations::org_uuid.eq(organizations::uuid)))
-                .inner_join(users::table.on(users::uuid.eq(users_organizations::user_uuid)))
-                .filter(users::email.eq(lower_mail))
-                .filter(users_organizations::status.ne(MembershipStatus::Revoked as i32))
-                .order(users_organizations::atype.asc())
-                .select(organizations::all_columns)
-                .first::<Self>(conn)
-                .ok()
-        })
-        .await
-    }
-
-    pub async fn find_org_user_email(user_email: &str, conn: &DbConn) -> Vec<Self> {
-        let lower_mail = user_email.to_lowercase();
-
-        conn.run(move |conn| {
-            organizations::table
-                .inner_join(users_organizations::table.on(users_organizations::org_uuid.eq(organizations::uuid)))
-                .inner_join(users::table.on(users::uuid.eq(users_organizations::user_uuid)))
-                .filter(users::email.eq(lower_mail))
-                .filter(users_organizations::status.ne(MembershipStatus::Revoked as i32))
-                .order(users_organizations::atype.asc())
-                .select(organizations::all_columns)
-                .load::<Self>(conn)
-                .expect("Error loading user orgs")
-        })
-        .await
-    }
 }
 
 impl Membership {
