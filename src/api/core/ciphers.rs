@@ -1643,6 +1643,10 @@ async fn share_cipher_by_uuid(
                     if !admin_edit_any && !collection.is_writable_by_user(&headers.user.uuid, conn).await {
                         err!("No rights to modify the collection")
                     }
+                    // "Edit any collection" doesn't reach into another member's My Items
+                    if collection.default_user_uuid.as_ref().is_some_and(|owner| owner != &headers.user.uuid) {
+                        err!("You do not have permissions to edit this.")
+                    }
                     collection.check_cipher_assignment(&current_collections, &cipher_my_items)?;
                     shared_to_collections.push(collection.uuid);
                 }
