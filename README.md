@@ -110,6 +110,10 @@ services:
       - 127.0.0.1:8000:80
 ```
 
+You can also deploy it on your own server with Appdonia:
+
+[![Deploy on Appdonia](https://appdonia.com/images/badges/deploy-on-appdonia.svg)](https://appdonia.com/self-host/vaultwarden)
+
 <br>
 
 ## Get in touch
