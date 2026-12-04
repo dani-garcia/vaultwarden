@@ -77,6 +77,10 @@ While Vaultwarden is based upon the [Rocket web framework](https://rocket.rs) wh
 
 ### Docker/Podman CLI
 
+[![Deploy on Weeny.Cloud](https://weeny.cloud/deploy-on-weeny-cloud.svg)](https://weeny.cloud/deploy/vaultwarden)
+
+The [Weeny Cloud deployment guide](https://weeny.cloud/recipes/vaultwarden) covers running the official Vaultwarden container with HTTPS and persistent storage. Create the first account privately and disable registration before opening the route for Bitwarden clients.
+
 Pull the container image and mount a volume from the host for persistent storage.<br>
 You can replace `docker` with `podman` if you prefer to use podman.
 
