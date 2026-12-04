@@ -23,6 +23,7 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
+use aws_lc_rs::{hkdf, hmac, pbkdf2};
 use chrono::Utc;
 use data_encoding::{BASE64, HEXLOWER};
 use openssl::{
@@ -30,7 +31,6 @@ use openssl::{
     rsa::Rsa,
     symm::{Cipher, encrypt},
 };
-use ring::{hkdf, hmac, pbkdf2};
 use rocket::{
     Request, Route,
     http::Status,
