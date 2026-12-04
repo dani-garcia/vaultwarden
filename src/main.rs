@@ -202,9 +202,9 @@ fn parse_args() {
 
 fn install_rustls_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
-            .expect("failed to install rustls ring crypto provider");
+            .expect("failed to install rustls aws-lc-rs crypto provider");
     }
 }
 
