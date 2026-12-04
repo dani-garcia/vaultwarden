@@ -896,7 +896,7 @@ make_config! {
         sso_enabled:                    bool,   true,   def,    false;
         /// Only SSO login |> Disable Email+Master Password login
         sso_only:                       bool,   true,   def,    false;
-        /// Allow passkey unlock with SSO only |> Let users add passkeys to unlock their vault with while `SSO_ONLY` is on. Only passkeys used for vault encryption can be added, and logging in with a passkey stays disabled
+        /// Allow passkey unlock with SSO only |> Let users add passkeys to unlock their vault with while `SSO_ONLY` is on. Only passkeys used for vault encryption can be added, and logging in with a passkey stays disabled. If `SSO_ONLY` is turned off later, these passkeys can be used to log in
         sso_only_allow_passkey_unlock:  bool,   true,   def,    false;
         /// Allow SSO flow to create account |> You probably want to disable it when using a public provider
         sso_signups_allowed:            bool,   true,   def,    true;
