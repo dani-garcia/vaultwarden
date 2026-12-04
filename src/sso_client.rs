@@ -93,6 +93,16 @@ impl<'c> AsyncHttpClient<'c> for OidcHttpClient {
                 .inspect_err(|e| debug!("Request failed {e:?}"))
                 .map_err(Box::new)?;
 
+            // A provider answering with a 5xx, 408 or 429 did not handle the request, whatever its body says.
+            // Failing here keeps oauth2 from reading an OAuth error body and dropping the status.
+            let status = response.status();
+            if status.is_server_error()
+                || status == http::StatusCode::REQUEST_TIMEOUT
+                || status == http::StatusCode::TOO_MANY_REQUESTS
+            {
+                return Err(HttpClientError::Other(format!("Provider returned {status}")));
+            }
+
             let mut builder = http::Response::builder().status(response.status()).version(response.version());
 
             for (name, value) in response.headers() {
@@ -371,10 +381,9 @@ where
     RE: std::error::Error + 'static,
 {
     match err {
-        RequestTokenError::ServerResponse(resp) => match resp.error() {
-            CoreErrorResponseType::Extension(code) if code == "temporarily_unavailable" || code == "server_error" => {
-                503
-            }
+        // `invalid_client` is about Vaultwarden's registration, not the user's session.
+        RequestTokenError::ServerResponse(resp) => match resp.error().as_ref() {
+            "invalid_client" | "server_error" | "temporarily_unavailable" => 503,
             _ => 400,
         },
         RequestTokenError::Request(_) | RequestTokenError::Parse(..) | RequestTokenError::Other(_) => 503,
@@ -385,14 +394,17 @@ fn user_info_error_status<RE>(err: &UserInfoError<RE>) -> u16
 where
     RE: std::error::Error + 'static,
 {
+    // An expired, revoked or invalid access token is answered with a 401 (RFC 6750 section 3.1).
+    // Anything else (rate limiting, a misconfigured scope, a body that does not parse) is not a rejection of the session.
     match err {
-        UserInfoError::Request(_) => 503,
-        UserInfoError::Response(status, ..) if status.is_server_error() => status.as_u16(),
-        _ => 400,
+        UserInfoError::Response(status, ..) if *status == http::StatusCode::UNAUTHORIZED => 400,
+        UserInfoError::ClaimsVerification(_) => 400,
+        _ => 503,
     }
 }
 
-#[cfg(test)]
+// The client reads CONFIG, so each test runs in a child process through test_db::run.
+#[cfg(all(test, sqlite))]
 mod tests {
     use std::{
         io::{Read, Write},
@@ -402,9 +414,10 @@ mod tests {
     use openidconnect::{AuthUrl, IssuerUrl, JsonWebKeySet, TokenUrl, UserInfoUrl};
 
     use super::*;
+    use crate::db::test_db;
 
     // Answers every request with `response`, after reading the whole request.
-    fn mock_provider(response: &'static str) -> String {
+    fn mock_provider(response: String) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -466,63 +479,99 @@ mod tests {
         }
     }
 
-    fn run<F: Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
-    }
-
-    fn refresh_status(base: &str) -> u16 {
-        let result = run(test_client(base).exchange_refresh_token_impl("refresh".to_owned()));
+    async fn refresh_status(base: &str) -> u16 {
+        let result = test_client(base).exchange_refresh_token_impl("refresh".to_owned()).await;
         result.map_or_else(|(code, _)| code, |_| 200)
     }
 
-    fn user_info_status(base: &str) -> u16 {
-        let result = run(test_client(base).user_info(AccessToken::new("access".to_owned())));
+    async fn user_info_status(base: &str) -> u16 {
+        let result = test_client(base).user_info(AccessToken::new("access".to_owned()), None).await;
         result.map_or_else(|err| err.get_code(), |_| 200)
     }
 
-    #[test]
-    fn test_refresh_invalid_grant() {
-        let base = mock_provider(
-            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"error\":\"invalid_grant\"}",
-        );
-        assert_eq!(refresh_status(&base), 400);
+    fn response(status: &str, content_type: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    async fn refresh_status_for(status: &str, content_type: &str, body: &str) -> u16 {
+        refresh_status(&mock_provider(response(status, content_type, body))).await
+    }
+
+    async fn user_info_status_for(status: &str, content_type: &str, body: &str) -> u16 {
+        user_info_status(&mock_provider(response(status, content_type, body))).await
     }
 
     #[test]
-    fn test_refresh_temporarily_unavailable() {
-        let base = mock_provider(
-            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 35\r\nConnection: close\r\n\r\n{\"error\":\"temporarily_unavailable\"}",
-        );
-        assert_eq!(refresh_status(&base), 503);
+    fn test_refresh_rejected() {
+        test_db::run(async |_| {
+            let json = "application/json";
+            assert_eq!(refresh_status_for("400 Bad Request", json, r#"{"error":"invalid_grant"}"#).await, 400);
+            assert_eq!(refresh_status_for("400 Bad Request", json, r#"{"error":"invalid_request"}"#).await, 400);
+            assert_eq!(refresh_status_for("400 Bad Request", json, r#"{"error":"unauthorized_client"}"#).await, 400);
+            assert_eq!(refresh_status_for("403 Forbidden", json, r#"{"error":"access_denied"}"#).await, 400);
+        });
     }
 
     #[test]
-    fn test_refresh_provider_error_page() {
-        let base = mock_provider(
-            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Gateway",
-        );
-        assert_eq!(refresh_status(&base), 503);
+    fn test_refresh_provider_unavailable() {
+        test_db::run(async |_| {
+            let json = "application/json";
+            assert_eq!(
+                refresh_status_for("400 Bad Request", json, r#"{"error":"temporarily_unavailable"}"#).await,
+                503
+            );
+            assert_eq!(refresh_status_for("400 Bad Request", json, r#"{"error":"server_error"}"#).await, 503);
+            assert_eq!(refresh_status_for("401 Unauthorized", json, r#"{"error":"invalid_client"}"#).await, 503);
+            assert_eq!(
+                refresh_status_for("500 Internal Server Error", json, r#"{"error":"unknown_error"}"#).await,
+                503
+            );
+            assert_eq!(
+                refresh_status_for("429 Too Many Requests", json, r#"{"error":"Too many requests"}"#).await,
+                503
+            );
+            assert_eq!(refresh_status_for("408 Request Timeout", json, r#"{"error":"invalid_request"}"#).await, 503);
+            assert_eq!(refresh_status_for("502 Bad Gateway", "text/html", "Bad Gateway").await, 503);
+        });
     }
 
     #[test]
     fn test_refresh_provider_unreachable() {
-        assert_eq!(refresh_status(&unreachable_provider()), 503);
+        test_db::run(async |_| {
+            assert_eq!(refresh_status(&unreachable_provider()).await, 503);
+        });
     }
 
     #[test]
     fn test_user_info_invalid_token() {
-        let base = mock_provider("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        assert_eq!(user_info_status(&base), 400);
+        test_db::run(async |_| {
+            assert_eq!(
+                user_info_status_for("401 Unauthorized", "application/json", r#"{"error":"invalid_token"}"#).await,
+                400
+            );
+        });
     }
 
     #[test]
     fn test_user_info_provider_unavailable() {
-        let base = mock_provider("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        assert_eq!(user_info_status(&base), 502);
+        test_db::run(async |_| {
+            assert_eq!(
+                user_info_status_for("403 Forbidden", "application/json", r#"{"error":"insufficient_scope"}"#).await,
+                503
+            );
+            assert_eq!(user_info_status_for("429 Too Many Requests", "text/plain", "Too many requests").await, 503);
+            assert_eq!(user_info_status_for("502 Bad Gateway", "text/plain", "").await, 503);
+            assert_eq!(user_info_status_for("200 OK", "text/html", "<html>Sign in</html>").await, 503);
+        });
     }
 
     #[test]
     fn test_user_info_provider_unreachable() {
-        assert_eq!(user_info_status(&unreachable_provider()), 503);
+        test_db::run(async |_| {
+            assert_eq!(user_info_status(&unreachable_provider()).await, 503);
+        });
     }
 }
