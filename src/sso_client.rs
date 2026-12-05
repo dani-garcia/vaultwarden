@@ -4,8 +4,8 @@ use openidconnect::{
     AccessToken, AsyncHttpClient, AuthDisplay, AuthPrompt, AuthType, AuthenticationFlow, AuthorizationCode,
     AuthorizationRequest, ClientId, ClientSecret, CsrfToken, EmptyAdditionalClaims, EmptyExtraTokenFields,
     EndpointNotSet, EndpointSet, HttpClientError, HttpRequest, HttpResponse, IdTokenClaims, IdTokenFields, Nonce,
-    OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RefreshToken, ResponseType, Scope, StandardErrorResponse,
-    StandardTokenResponse, SubjectIdentifier,
+    OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier, RefreshToken, RequestTokenError, ResponseType, Scope,
+    StandardErrorResponse, StandardTokenResponse, SubjectIdentifier, UserInfoError,
     core::{
         CoreAuthDisplay, CoreAuthPrompt, CoreClient, CoreClientAuthMethod, CoreErrorResponseType, CoreGenderClaim,
         CoreIdTokenVerifier, CoreJsonWebKey, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm,
@@ -21,6 +21,7 @@ use crate::{
     CONFIG,
     api::{ApiResult, EmptyResult},
     db::models::SsoAuth,
+    error::Error,
     http_client::get_reqwest_client_builder,
     sso::{OIDCCode, OIDCCodeChallenge, OIDCCodeVerifier, OIDCState},
 };
@@ -32,7 +33,7 @@ static CLIENT_CACHE: LazyLock<moka::sync::Cache<&'static str, Client>> = LazyLoc
         .time_to_live(Duration::from_secs(u64::from(CONFIG.sso_client_cache_expiration())))
         .build()
 });
-static REFRESH_CACHE: LazyLock<moka::future::Cache<String, Result<RefreshTokenResponse, String>>> =
+static REFRESH_CACHE: LazyLock<moka::future::Cache<String, RefreshResult>> =
     LazyLock::new(|| moka::future::Cache::builder().max_capacity(1000).time_to_live(Duration::from_secs(30)).build());
 
 /// OpenID Connect Core client.
@@ -57,6 +58,8 @@ pub type CustomClient = openidconnect::Client<
 >;
 
 pub type RefreshTokenResponse = (Option<String>, String, Option<Duration>);
+// The error carries the HTTP status to answer with, see `refresh_error_status`.
+type RefreshResult = Result<RefreshTokenResponse, (u16, String)>;
 
 #[derive(Clone)]
 pub struct Client {
@@ -90,6 +93,16 @@ impl<'c> AsyncHttpClient<'c> for OidcHttpClient {
                 .inspect_err(|e| debug!("Request failed {e:?}"))
                 .map_err(Box::new)?;
 
+            // A provider answering with a 5xx, 408 or 429 did not handle the request, whatever its body says.
+            // Failing here keeps oauth2 from reading an OAuth error body and dropping the status.
+            let status = response.status();
+            if status.is_server_error()
+                || status == http::StatusCode::REQUEST_TIMEOUT
+                || status == http::StatusCode::TOO_MANY_REQUESTS
+            {
+                return Err(HttpClientError::Other(format!("Provider returned {status}")));
+            }
+
             let mut builder = http::Response::builder().status(response.status()).version(response.version());
 
             for (name, value) in response.headers() {
@@ -119,7 +132,7 @@ impl Client {
         };
 
         let provider_metadata = match CoreProviderMetadata::discover_async(issuer_url, &http_client).await {
-            Err(err) => err!(format!("Failed to discover OpenID provider: {err}")),
+            Err(err) => err_code!(format!("Failed to discover OpenID provider: {err}"), 503),
             Ok(metadata) => metadata,
         };
 
@@ -286,7 +299,10 @@ impl Client {
         expected_subject: Option<SubjectIdentifier>,
     ) -> ApiResult<CoreUserInfoClaims> {
         match self.core_client.user_info(access_token, expected_subject).request_async(&self.http_client).await {
-            Err(err) => err!(format!("Request to user_info endpoint failed: {err}")),
+            Err(err) => {
+                let code = user_info_error_status(&err);
+                err_code!(format!("Request to user_info endpoint failed: {err}"), code)
+            }
             Ok(user_info) => Ok(user_info),
         }
     }
@@ -296,7 +312,8 @@ impl Client {
         // No expected subject to verify against since only the access_token is kept after login
         match client.user_info(AccessToken::new(access_token), None).await {
             Err(err) => {
-                err_silent!(format!("Failed to retrieve user info, token has probably been invalidated: {err}"))
+                Err(Error::new_msg(format!("Failed to retrieve user info, token has probably been invalidated: {err}"))
+                    .with_code(err.get_code()))
             }
             Ok(_) => Ok(()),
         }
@@ -323,16 +340,17 @@ impl Client {
         REFRESH_CACHE
             .get_with(refresh_token.clone(), async move { client.exchange_refresh_token_impl(refresh_token).await })
             .await
-            .map_err(Into::into)
+            .map_err(|(code, msg)| Error::new_msg(msg).with_code(code))
     }
 
-    async fn exchange_refresh_token_impl(&self, refresh_token: String) -> Result<RefreshTokenResponse, String> {
+    async fn exchange_refresh_token_impl(&self, refresh_token: String) -> RefreshResult {
         let rt = RefreshToken::new(refresh_token);
 
         match self.core_client.exchange_refresh_token(&rt).request_async(&self.http_client).await {
             Err(err) => {
                 error!("Request to exchange_refresh_token endpoint failed: {err}");
-                Err(format!("Request to exchange_refresh_token endpoint failed: {err}"))
+                let code = refresh_error_status(&err);
+                Err((code, format!("Request to exchange_refresh_token endpoint failed: {err}")))
             }
             Ok(token_response) => Ok((
                 token_response.refresh_token().map(|token| token.secret().clone()),
@@ -355,5 +373,205 @@ impl<'a, AD: AuthDisplay, P: AuthPrompt, RT: ResponseType> AuthorizationRequestE
             self = self.add_extra_param(key, value);
         }
         self
+    }
+}
+
+fn refresh_error_status<RE>(err: &RequestTokenError<RE, StandardErrorResponse<CoreErrorResponseType>>) -> u16
+where
+    RE: std::error::Error + 'static,
+{
+    match err {
+        // `invalid_client` is about Vaultwarden's registration, not the user's session.
+        RequestTokenError::ServerResponse(resp) => match resp.error().as_ref() {
+            "invalid_client" | "server_error" | "temporarily_unavailable" => 503,
+            _ => 400,
+        },
+        RequestTokenError::Request(_) | RequestTokenError::Parse(..) | RequestTokenError::Other(_) => 503,
+    }
+}
+
+fn user_info_error_status<RE>(err: &UserInfoError<RE>) -> u16
+where
+    RE: std::error::Error + 'static,
+{
+    // An expired, revoked or invalid access token is answered with a 401 (RFC 6750 section 3.1).
+    // Anything else (rate limiting, a misconfigured scope, a body that does not parse) is not a rejection of the session.
+    match err {
+        UserInfoError::Response(status, ..) if *status == http::StatusCode::UNAUTHORIZED => 400,
+        UserInfoError::ClaimsVerification(_) => 400,
+        _ => 503,
+    }
+}
+
+// The client reads CONFIG, so each test runs in a child process through test_db::run.
+#[cfg(all(test, sqlite))]
+mod tests {
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+    };
+
+    use openidconnect::{AuthUrl, IssuerUrl, JsonWebKeySet, TokenUrl, UserInfoUrl};
+
+    use super::*;
+    use crate::db::test_db;
+
+    // Answers every request with `response`, after reading the whole request.
+    fn mock_provider(response: String) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                read_request(&mut stream);
+                stream.write_all(response.as_bytes()).ok();
+            }
+        });
+        base
+    }
+
+    fn read_request(stream: &mut TcpStream) {
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut data = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
+                let length = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse().ok())
+                    .unwrap_or(0);
+                if data.len() >= end + 4 + length {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn unreachable_provider() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    }
+
+    fn test_client(base: &str) -> Client {
+        // main() installs this at startup. Err means another test already installed it.
+        rustls::crypto::ring::default_provider().install_default().ok();
+        let core_client = CoreClient::new(
+            ClientId::new("vaultwarden".to_owned()),
+            IssuerUrl::new(base.to_owned()).unwrap(),
+            JsonWebKeySet::new(Vec::new()),
+        )
+        .set_client_secret(ClientSecret::new("secret".to_owned()))
+        .set_auth_uri(AuthUrl::new(format!("{base}/auth")).unwrap())
+        .set_token_uri(TokenUrl::new(format!("{base}/token")).unwrap())
+        .set_user_info_url(UserInfoUrl::new(format!("{base}/userinfo")).unwrap());
+
+        Client {
+            http_client: OidcHttpClient {
+                client: reqwest::Client::new(),
+            },
+            core_client,
+        }
+    }
+
+    async fn refresh_status(base: &str) -> u16 {
+        let result = test_client(base).exchange_refresh_token_impl("refresh".to_owned()).await;
+        result.map_or_else(|(code, _)| code, |_| 200)
+    }
+
+    async fn user_info_status(base: &str) -> u16 {
+        let result = test_client(base).user_info(AccessToken::new("access".to_owned()), None).await;
+        result.map_or_else(|err| err.get_code(), |_| 200)
+    }
+
+    fn response(status: &str, content_type: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    async fn refresh_status_for(status: &str, content_type: &str, body: &str) -> u16 {
+        refresh_status(&mock_provider(response(status, content_type, body))).await
+    }
+
+    async fn user_info_status_for(status: &str, content_type: &str, body: &str) -> u16 {
+        user_info_status(&mock_provider(response(status, content_type, body))).await
+    }
+
+    #[test]
+    fn test_refresh_rejected() {
+        test_db::run(async |_| {
+            let json = "application/json";
+            assert_eq!(refresh_status_for("400 Bad Request", json, r#"{"error":"invalid_grant"}"#).await, 400);
+            assert_eq!(refresh_status_for("400 Bad Request", json, r#"{"error":"invalid_request"}"#).await, 400);
+            assert_eq!(refresh_status_for("400 Bad Request", json, r#"{"error":"unauthorized_client"}"#).await, 400);
+            assert_eq!(refresh_status_for("403 Forbidden", json, r#"{"error":"access_denied"}"#).await, 400);
+        });
+    }
+
+    #[test]
+    fn test_refresh_provider_unavailable() {
+        test_db::run(async |_| {
+            let json = "application/json";
+            assert_eq!(
+                refresh_status_for("400 Bad Request", json, r#"{"error":"temporarily_unavailable"}"#).await,
+                503
+            );
+            assert_eq!(refresh_status_for("400 Bad Request", json, r#"{"error":"server_error"}"#).await, 503);
+            assert_eq!(refresh_status_for("401 Unauthorized", json, r#"{"error":"invalid_client"}"#).await, 503);
+            assert_eq!(
+                refresh_status_for("500 Internal Server Error", json, r#"{"error":"unknown_error"}"#).await,
+                503
+            );
+            assert_eq!(
+                refresh_status_for("429 Too Many Requests", json, r#"{"error":"Too many requests"}"#).await,
+                503
+            );
+            assert_eq!(refresh_status_for("408 Request Timeout", json, r#"{"error":"invalid_request"}"#).await, 503);
+            assert_eq!(refresh_status_for("502 Bad Gateway", "text/html", "Bad Gateway").await, 503);
+        });
+    }
+
+    #[test]
+    fn test_refresh_provider_unreachable() {
+        test_db::run(async |_| {
+            assert_eq!(refresh_status(&unreachable_provider()).await, 503);
+        });
+    }
+
+    #[test]
+    fn test_user_info_invalid_token() {
+        test_db::run(async |_| {
+            assert_eq!(
+                user_info_status_for("401 Unauthorized", "application/json", r#"{"error":"invalid_token"}"#).await,
+                400
+            );
+        });
+    }
+
+    #[test]
+    fn test_user_info_provider_unavailable() {
+        test_db::run(async |_| {
+            assert_eq!(
+                user_info_status_for("403 Forbidden", "application/json", r#"{"error":"insufficient_scope"}"#).await,
+                503
+            );
+            assert_eq!(user_info_status_for("429 Too Many Requests", "text/plain", "Too many requests").await, 503);
+            assert_eq!(user_info_status_for("502 Bad Gateway", "text/plain", "").await, 503);
+            assert_eq!(user_info_status_for("200 OK", "text/html", "<html>Sign in</html>").await, 503);
+        });
+    }
+
+    #[test]
+    fn test_user_info_provider_unreachable() {
+        test_db::run(async |_| {
+            assert_eq!(user_info_status(&unreachable_provider()).await, 503);
+        });
     }
 }
