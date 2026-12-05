@@ -63,7 +63,7 @@ pub enum SendType {
     File = 1,
 }
 
-#[derive(Copy, Clone, Deserialize_repr, Eq, PartialEq, num_derive::FromPrimitive)]
+#[derive(Copy, Clone, Debug, Deserialize_repr, Eq, PartialEq, num_derive::FromPrimitive)]
 #[repr(u8)]
 pub enum SendAuthType {
     // Send requires email OTP verification
