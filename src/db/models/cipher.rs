@@ -24,7 +24,7 @@ use crate::{
 use macros::UuidFromParam;
 
 use super::{
-    Archive, Attachment, CollectionCipher, CollectionId, Favorite, FolderCipher, FolderId, Group, Membership,
+    Archive, Attachment, CollectionCipher, CollectionId, Favorite, FolderCipher, FolderId, Membership,
     MembershipStatus, OrganizationId, User, UserId,
     organization::{ORG_ADMIN_ATYPES, custom_edit_any_collection},
 };
@@ -84,12 +84,11 @@ pub enum RepromptType {
 /// Which access a cipher operation is authorized with.
 ///
 /// The administrative cipher routes (`/ciphers/<id>/admin` and friends) are served by the same handlers as the
-/// regular vault routes, so the handlers state which one applies. They only differ for a Custom member with Edit
-/// any collection, who reaches every cipher of the organization on the administrative routes, but keeps their
-/// own vault limited to the collections they are assigned to.
-///
-/// They also differ for the items stored only in a member's My Items collection: like upstream, members with
-/// organization-wide cipher authority reach those through the administrative routes, never in their vault.
+/// regular vault routes, so the handlers state which one applies. They differ for every member who may edit any
+/// collection, an Owner, an Admin or a Custom member with Edit any collection: like in Bitwarden, they reach every
+/// cipher of the organization on the administrative routes only, and keep their own vault limited to the collections
+/// they are assigned to, with the access they are assigned.
+/// This includes ciphers stored only in another member's My Items collection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CipherAccessScope {
     User,
@@ -97,10 +96,11 @@ pub enum CipherAccessScope {
 }
 
 impl CipherAccessScope {
-    /// Whether `member` reaches every cipher of their organization with this access.
+    /// Whether `member` reaches every cipher of their organization with this access. On the regular vault routes no
+    /// role does, like Bitwarden's UserCipherDetails: everyone only reaches what they own or are assigned to.
     fn reaches_all_ciphers(self, member: &Membership) -> bool {
         match self {
-            Self::User => member.has_full_access(),
+            Self::User => false,
             Self::OrganizationAdmin => member.can_edit_any_collection(),
         }
     }
@@ -366,6 +366,9 @@ impl Cipher {
 
         let collection_ids = if let Some(cipher_sync_data) = cipher_sync_data {
             cipher_sync_data.cipher_collections.get(&self.uuid).map_or_default(Cow::from)
+        } else if scope == CipherAccessScope::User {
+            // Like upstream's CollectionCipher_ReadByUserIdCipherId, the read only ones as well
+            Cow::from(self.get_assigned_collections(user_uuid.clone(), conn).await)
         } else {
             Cow::from(self.get_admin_collections(user_uuid.clone(), scope, conn).await)
         };
@@ -742,34 +745,6 @@ impl Cipher {
         false
     }
 
-    /// Whether the cipher is assigned to My Items collections only.
-    async fn is_my_items_only(&self, cipher_sync_data: Option<&CipherSyncData>, conn: &DbConn) -> bool {
-        if let Some(cipher_sync_data) = cipher_sync_data {
-            cipher_sync_data.my_items_only_ciphers.contains(&self.uuid)
-        } else {
-            CollectionCipher::find_my_items_owners_if_only(&self.uuid, conn).await.is_some()
-        }
-    }
-
-    /// Returns whether this cipher is owned by an group in which the user has full access.
-    async fn is_in_full_access_group(
-        &self,
-        user_uuid: &UserId,
-        cipher_sync_data: Option<&CipherSyncData>,
-        conn: &DbConn,
-    ) -> bool {
-        if !CONFIG.org_groups_enabled() {
-            return false;
-        }
-        if let Some(ref org_uuid) = self.organization_uuid {
-            if let Some(cipher_sync_data) = cipher_sync_data {
-                return cipher_sync_data.user_group_full_access_for_organizations.contains(org_uuid);
-            }
-            return Group::is_in_full_access_group(user_uuid, org_uuid, conn).await;
-        }
-        false
-    }
-
     /// Returns the user's access restrictions to this cipher. A return value
     /// of None means that this cipher does not belong to the user, and is
     /// not in any collection the user has access to. Otherwise, the user has
@@ -782,28 +757,18 @@ impl Cipher {
         cipher_sync_data: Option<&CipherSyncData>,
         conn: &DbConn,
     ) -> Option<(bool, bool, bool)> {
-        if let Some(org_uuid) = self.organization_uuid.as_ref()
+        if let Some(org_uuid) = &self.organization_uuid
             && let Some(cipher_sync_data) = cipher_sync_data
             && !cipher_sync_data.members.contains_key(org_uuid)
         {
-            // Cached collection rows can outlive a revoked membership. They are not effective without a confirmed
-            // membership in the same organization.
+            // Cached collection rows can outlive a revoked membership.
             return None;
         }
 
-        // Check whether this cipher is directly owned by the user, or is in
-        // a collection that the user has full access to. If so, there are no
-        // access restrictions.
-        if self.is_owned_by_user(user_uuid) {
-            return Some((false, false, true));
-        }
-        // Organization-wide access doesn't reach the items stored only in a member's My Items collection. Like
-        // upstream, only the administrative routes open those, for members with organization-wide cipher authority,
-        // which is what reaching every cipher with `CipherAccessScope::OrganizationAdmin` means.
-        let reaches_org = self.is_in_full_access_org(user_uuid, scope, cipher_sync_data, conn).await;
-        if (reaches_org && scope == CipherAccessScope::OrganizationAdmin)
-            || ((reaches_org || self.is_in_full_access_group(user_uuid, cipher_sync_data, conn).await)
-                && !self.is_my_items_only(cipher_sync_data, conn).await)
+        // Check whether this cipher is directly owned by the user, or the user may reach every cipher of its
+        // organization. If so, there are no access restrictions.
+        if self.is_owned_by_user(user_uuid)
+            || self.is_in_full_access_org(user_uuid, scope, cipher_sync_data, conn).await
         {
             return Some((false, false, true));
         }
@@ -823,12 +788,11 @@ impl Cipher {
             }
             rows
         } else {
-            let user_permissions = self.get_user_collections_access_flags(user_uuid, conn).await;
-            if user_permissions.is_empty() {
-                self.get_group_collections_access_flags(user_uuid, conn).await
-            } else {
-                user_permissions
-            }
+            // Like the sync above and upstream's UserCipherDetails, per collection: the user's own assignment, or else
+            // their groups' assignments
+            let mut rows = self.get_user_collections_access_flags(user_uuid, conn).await;
+            rows.extend(self.get_group_collections_access_flags(user_uuid, conn).await);
+            rows
         };
 
         if rows.is_empty() {
@@ -837,8 +801,8 @@ impl Cipher {
         }
 
         // A cipher can be in multiple collections with inconsistent access flags.
-        // Also, user permission overrule group permissions
-        // and only user permissions are returned by the code above.
+        // Also, user permission overrule group permissions for the same
+        // collection, so only those are returned by the code above.
         //
         // For example, a cipher could be in one collection where the user has
         // read-only access, but also in another collection where the user has
@@ -913,6 +877,13 @@ impl Cipher {
                         .eq(collections_groups::groups_uuid)
                         .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
                 )
+                // Only the collections the user isn't assigned to themselves
+                .left_join(
+                    users_collections::table.on(users_collections::collection_uuid
+                        .eq(ciphers_collections::collection_uuid)
+                        .and(users_collections::user_uuid.eq(users_organizations::user_uuid))),
+                )
+                .filter(users_collections::user_uuid.is_null())
                 .filter(users_organizations::user_uuid.eq(user_uuid))
                 // Only allow group access via a confirmed membership, since
                 // groups_users rows are kept when a membership is revoked.
@@ -1010,30 +981,14 @@ impl Cipher {
         .await
     }
 
-    // Find all ciphers accessible or visible to the specified user.
-    //
-    // "Accessible" means the user has read access to the cipher, either via
-    // direct ownership, collection or via group access.
-    //
-    // "Visible" usually means the same as accessible, except when an org
-    // owner/admin sets their account or group to have access to only selected
-    // collections in the org (presumably because they aren't interested in
-    // the other collections in the org). In this case, if `visible_only` is
-    // true, then the non-interesting ciphers will not be returned. As a
-    // result, those ciphers will not appear in "My Vault" for the org
-    // owner/admin, but they can still be accessed via the org vault view.
-    pub async fn find_by_user(
-        user_uuid: &UserId,
-        visible_only: bool,
-        cipher_uuids: &Vec<CipherId>,
-        conn: &DbConn,
-    ) -> Vec<Self> {
-        // access_all and admin rights don't reach the items stored only in another member's My Items collection
+    // Find the ciphers the user has read access to in their own vault: the ones they own, and the ones in a collection
+    // they are assigned to, directly or via a group. Like Bitwarden, the role doesn't add any: an Owner or Admin reaches
+    // the other ciphers of their organization in the Admin Console.
+    pub async fn find_by_user(user_uuid: &UserId, cipher_uuids: &Vec<CipherId>, conn: &DbConn) -> Vec<Self> {
         if CONFIG.org_groups_enabled() {
             conn.run(move |conn| {
                 let mut query = ciphers::table
                     .left_join(ciphers_collections::table.on(ciphers::uuid.eq(ciphers_collections::cipher_uuid)))
-                    .left_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
                     .left_join(
                         users_organizations::table.on(ciphers::organization_uuid
                             .eq(users_organizations::org_uuid.nullable())
@@ -1061,19 +1016,9 @@ impl Cipher {
                             .and(collections_groups::groups_uuid.eq(groups::uuid))),
                     )
                     .filter(ciphers::user_uuid.eq(user_uuid)) // Cipher owner
-                    .or_filter(users_organizations::access_all.eq(true).and(collections::default_user_uuid.is_null())) // access_all in org
                     .or_filter(users_collections::user_uuid.eq(user_uuid)) // Access to collection
-                    .or_filter(groups::access_all.eq(true).and(collections::default_user_uuid.is_null())) // Access via groups
                     .or_filter(collections_groups::collections_uuid.is_not_null()) // Access via groups
                     .into_boxed();
-
-                if !visible_only {
-                    query = query.or_filter(
-                        users_organizations::atype
-                            .eq_any(ORG_ADMIN_ATYPES) // Org admin/owner
-                            .and(collections::default_user_uuid.is_null()),
-                    );
-                }
 
                 // Only filter for one specific cipher
                 if !cipher_uuids.is_empty() {
@@ -1087,7 +1032,6 @@ impl Cipher {
             conn.run(move |conn| {
                 let mut query = ciphers::table
                     .left_join(ciphers_collections::table.on(ciphers::uuid.eq(ciphers_collections::cipher_uuid)))
-                    .left_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
                     .left_join(
                         users_organizations::table.on(ciphers::organization_uuid
                             .eq(users_organizations::org_uuid.nullable())
@@ -1101,17 +1045,8 @@ impl Cipher {
                             .and(users_organizations::user_uuid.eq(users_collections::user_uuid))),
                     )
                     .filter(ciphers::user_uuid.eq(user_uuid)) // Cipher owner
-                    .or_filter(users_organizations::access_all.eq(true).and(collections::default_user_uuid.is_null())) // access_all in org
                     .or_filter(users_collections::user_uuid.eq(user_uuid)) // Access to collection
                     .into_boxed();
-
-                if !visible_only {
-                    query = query.or_filter(
-                        users_organizations::atype
-                            .eq_any(ORG_ADMIN_ATYPES) // Org admin/owner
-                            .and(collections::default_user_uuid.is_null()),
-                    );
-                }
 
                 // Only filter for one specific cipher
                 if !cipher_uuids.is_empty() {
@@ -1126,7 +1061,7 @@ impl Cipher {
 
     // Find all ciphers visible to the specified user.
     pub async fn find_by_user_visible(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
-        Self::find_by_user(user_uuid, true, &vec![], conn).await
+        Self::find_by_user(user_uuid, &vec![], conn).await
     }
 
     pub async fn find_by_user_and_ciphers(
@@ -1134,11 +1069,11 @@ impl Cipher {
         cipher_uuids: &Vec<CipherId>,
         conn: &DbConn,
     ) -> Vec<Self> {
-        Self::find_by_user(user_uuid, true, cipher_uuids, conn).await
+        Self::find_by_user(user_uuid, cipher_uuids, conn).await
     }
 
     pub async fn find_by_user_and_cipher(user_uuid: &UserId, cipher_uuid: &CipherId, conn: &DbConn) -> Option<Self> {
-        Self::find_by_user(user_uuid, true, &vec![cipher_uuid.clone()], conn).await.pop()
+        Self::find_by_user(user_uuid, &vec![cipher_uuid.clone()], conn).await.pop()
     }
 
     // Find all ciphers directly owned by the specified user.
@@ -1225,7 +1160,10 @@ impl Cipher {
                             .and(users_collections::user_uuid.eq(user_uuid.clone()))),
                     )
                     .left_join(
-                        groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)),
+                        // Like upstream, the groups only count for the collections the user isn't assigned to
+                        groups_users::table.on(groups_users::users_organizations_uuid
+                            .eq(users_organizations::uuid)
+                            .and(users_collections::user_uuid.is_null())),
                     )
                     .left_join(
                         groups::table.on(groups::uuid
@@ -1239,13 +1177,9 @@ impl Cipher {
                     )
                     .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                     .filter(
-                        users_organizations::access_all
-                            .eq(true) // User has access all
-                            .and(collections::default_user_uuid.is_null())
-                            .or(users_collections::user_uuid
-                                .eq(user_uuid) // User has access to collection
-                                .and(users_collections::read_only.eq(false)))
-                            .or(groups::access_all.eq(true).and(collections::default_user_uuid.is_null())) // Access via groups
+                        users_collections::user_uuid
+                            .eq(user_uuid) // User has access to collection
+                            .and(users_collections::read_only.eq(false))
                             .or(collections_groups::collections_uuid
                                 .is_not_null() // Access via groups
                                 .and(collections_groups::read_only.eq(false))),
@@ -1272,12 +1206,9 @@ impl Cipher {
                     )
                     .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                     .filter(
-                        users_organizations::access_all
-                            .eq(true) // User has access all
-                            .and(collections::default_user_uuid.is_null())
-                            .or(users_collections::user_uuid
-                                .eq(user_uuid) // User has access to collection
-                                .and(users_collections::read_only.eq(false))),
+                        users_collections::user_uuid
+                            .eq(user_uuid) // User has access to collection
+                            .and(users_collections::read_only.eq(false)),
                     )
                     .select(ciphers_collections::collection_uuid)
                     .load::<CollectionId>(conn)
@@ -1287,10 +1218,8 @@ impl Cipher {
         }
     }
 
-    /// The cipher's collections the user sees it in, whatever they may do there: its `collectionIds` in the user's
-    /// sync, and upstream's `GetManyByUserIdCipherIdAsync`. Unlike `get_collections()`, whose callers need the
-    /// writable assignments.
-    pub async fn get_accessible_collections(&self, user_uuid: UserId, conn: &DbConn) -> Vec<CollectionId> {
+    /// The collections of this cipher the user is assigned to, directly or via a group, read only or not.
+    pub async fn get_assigned_collections(&self, user_uuid: UserId, conn: &DbConn) -> Vec<CollectionId> {
         Self::get_collections_with_cipher_by_user(user_uuid, Some(self.uuid.clone()), conn)
             .await
             .into_iter()
@@ -1320,7 +1249,10 @@ impl Cipher {
                             .and(users_collections::user_uuid.eq(user_uuid.clone()))),
                     )
                     .left_join(
-                        groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)),
+                        // Like upstream, the groups only count for the collections the user isn't assigned to
+                        groups_users::table.on(groups_users::users_organizations_uuid
+                            .eq(users_organizations::uuid)
+                            .and(users_collections::user_uuid.is_null())),
                     )
                     .left_join(
                         groups::table.on(groups::uuid
@@ -1334,19 +1266,17 @@ impl Cipher {
                     )
                     .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                     .filter(
-                        users_organizations::access_all
-                            .eq(true) // User has access all
-                            .and(collections::default_user_uuid.is_null())
-                            .or(users_collections::user_uuid
-                                .eq(user_uuid) // User has access to collection
-                                .and(users_collections::read_only.eq(false)))
-                            .or(groups::access_all.eq(true).and(collections::default_user_uuid.is_null())) // Access via groups
+                        users_collections::user_uuid
+                            .eq(user_uuid) // User has access to collection
+                            .and(users_collections::read_only.eq(false))
                             .or(collections_groups::collections_uuid
                                 .is_not_null() // Access via groups
                                 .and(collections_groups::read_only.eq(false)))
+                            // On the administrative routes only, an Owner or Admin reaches every collection
                             .or(users_organizations::atype
-                                .eq_any(ORG_ADMIN_ATYPES) // User is admin or owner
-                                .and(collections::default_user_uuid.is_null()))
+                                .eq_any(ORG_ADMIN_ATYPES)
+                                .and(collections::default_user_uuid.is_null())
+                                .and::<_, diesel::sql_types::Bool>(scope == CipherAccessScope::OrganizationAdmin))
                             .or(custom_edit_any_collection()
                                 .and(collections::default_user_uuid.is_null())
                                 .and::<_, diesel::sql_types::Bool>(scope == CipherAccessScope::OrganizationAdmin)),
@@ -1373,15 +1303,14 @@ impl Cipher {
                     )
                     .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                     .filter(
-                        users_organizations::access_all
-                            .eq(true) // User has access all
-                            .and(collections::default_user_uuid.is_null())
-                            .or(users_collections::user_uuid
-                                .eq(user_uuid) // User has access to collection
-                                .and(users_collections::read_only.eq(false)))
+                        users_collections::user_uuid
+                            .eq(user_uuid) // User has access to collection
+                            .and(users_collections::read_only.eq(false))
+                            // On the administrative routes only, an Owner or Admin reaches every collection
                             .or(users_organizations::atype
-                                .eq_any(ORG_ADMIN_ATYPES) // User is admin or owner
-                                .and(collections::default_user_uuid.is_null()))
+                                .eq_any(ORG_ADMIN_ATYPES)
+                                .and(collections::default_user_uuid.is_null())
+                                .and::<_, diesel::sql_types::Bool>(scope == CipherAccessScope::OrganizationAdmin))
                             .or(custom_edit_any_collection()
                                 .and(collections::default_user_uuid.is_null())
                                 .and::<_, diesel::sql_types::Bool>(scope == CipherAccessScope::OrganizationAdmin)),
@@ -1402,6 +1331,7 @@ impl Cipher {
         cipher_uuid: Option<CipherId>,
         conn: &DbConn,
     ) -> Vec<(CipherId, CollectionId)> {
+        let groups_enabled = CONFIG.org_groups_enabled();
         conn.run(move |conn| {
             let mut query = ciphers_collections::table
                 .inner_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
@@ -1426,16 +1356,13 @@ impl Cipher {
                         .eq(ciphers_collections::collection_uuid)
                         .and(collections_groups::groups_uuid.eq(groups::uuid))),
                 )
-                // access_all and admin rights don't reach another member's My Items collection
+                // Like upstream, an Owner or Admin only gets the collections they are assigned to
                 .or_filter(users_collections::user_uuid.eq(user_uuid)) // User has access to collection
-                .or_filter(users_organizations::access_all.eq(true).and(collections::default_user_uuid.is_null())) // User has access all
                 .or_filter(
-                    users_organizations::atype
-                        .eq_any(ORG_ADMIN_ATYPES) // User is admin or owner
-                        .and(collections::default_user_uuid.is_null()),
+                    collections_groups::collections_uuid
+                        .is_not_null()
+                        .and::<_, diesel::sql_types::Bool>(groups_enabled),
                 )
-                .or_filter(groups::access_all.eq(true).and(collections::default_user_uuid.is_null())) //Access via group
-                .or_filter(collections_groups::collections_uuid.is_not_null()) //Access via group
                 .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                 .into_boxed();
             // After the alternatives above, so it narrows all of them
