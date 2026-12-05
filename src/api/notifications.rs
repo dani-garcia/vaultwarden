@@ -702,11 +702,12 @@ fn create_anonymous_update(payload: Vec<(Value, Value)>, ut: UpdateType, user_id
     serialize(&value)
 }
 
-/// Why a logout was pushed, absent for a plain one. `KdfChange` isn't sent yet.
+/// Why a logout was pushed, absent for a plain one.
 ///
 /// Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Core/Enums/PushNotificationLogOutReason.cs#L3-L7>
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub enum LogOutReason {
+    KdfChange = 0,
     KeyRotation = 1,
 }
 

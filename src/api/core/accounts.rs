@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::{
     CONFIG,
     api::{
-        AnonymousNotify, ApiResult, EmptyResult, JsonResult, LogOutReason, Notify, PasswordOrOtpData,
+        AnonymousNotify, ApiResult, EmptyResult, JsonResult, LogOutReason, Notify, PasswordOrOtpData, UpdateType,
         core::{accept_org_invite, log_user_event, two_factor::email},
         master_password_policy, push_logout_to_relay, register_push_device, unregister_push_device,
     },
@@ -1165,16 +1165,17 @@ async fn post_kdf(data: Json<ChangeKdfData>, headers: Headers, conn: DbConn, nt:
     user.set_password(
         &data.authentication_data.master_password_authentication_hash,
         Some(data.unlock_data.master_key_wrapped_user_key),
-        true,
+        false,
         None,
         &conn,
     )
     .await?;
-    let save_result = user.save(&conn).await;
+    user.save(&conn).await?;
 
-    nt.send_logout(&user, Some(&headers.device), &conn).await;
+    nt.send_logout_with_reason(&user, None, Some(LogOutReason::KdfChange), &conn).await;
+    nt.send_user_update(UpdateType::SyncSettings, &user, None, &conn).await;
 
-    save_result
+    Ok(())
 }
 
 #[derive(Deserialize)]
