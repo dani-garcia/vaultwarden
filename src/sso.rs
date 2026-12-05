@@ -302,6 +302,7 @@ pub async fn exchange_code(
 
     let authenticated_user = OIDCAuthenticatedUser {
         refresh_token: refresh_token.cloned(),
+        refresh_token_expires_at: client.refresh_token_expiry(refresh_token.map(String::as_str)).await,
         access_token: token_response.access_token().secret().clone(),
         expires_in: token_response.expires_in(),
         identifier: identifier.clone(),
@@ -357,7 +358,13 @@ pub async fn redeem(
         let access_claims =
             auth::LoginJwtClaims::new(device, user, ap_nbf, ap_exp, AuthMethod::Sso.scope_vec(), client_id, now);
 
-        create_auth_tokens_impl(device, auth_user.refresh_token, access_claims, auth_user.access_token)
+        create_auth_tokens_impl(
+            device,
+            auth_user.refresh_token,
+            access_claims,
+            auth_user.access_token,
+            auth_user.refresh_token_expires_at,
+        )
     }
 }
 
@@ -370,6 +377,7 @@ pub fn create_auth_tokens(
     refresh_token: Option<String>,
     access_token: String,
     expires_in: Option<Duration>,
+    refresh_token_expires_at: Option<i64>,
 ) -> ApiResult<AuthTokens> {
     if CONFIG.sso_auth_only_not_session() {
         Ok(AuthTokens::new(device, user, AuthMethod::Sso, client_id))
@@ -385,7 +393,7 @@ pub fn create_auth_tokens(
         let access_claims =
             auth::LoginJwtClaims::new(device, user, ap_nbf, ap_exp, AuthMethod::Sso.scope_vec(), client_id, now);
 
-        create_auth_tokens_impl(device, refresh_token, access_claims, access_token)
+        create_auth_tokens_impl(device, refresh_token, access_claims, access_token, refresh_token_expires_at)
     }
 }
 
@@ -394,12 +402,16 @@ fn create_auth_tokens_impl(
     refresh_token: Option<String>,
     access_claims: auth::LoginJwtClaims,
     access_token: String,
+    refresh_token_expires_at: Option<i64>,
 ) -> ApiResult<AuthTokens> {
     let (nbf, exp, token) = if let Some(rt) = refresh_token {
         match decode_token_claims("refresh_token", &rt) {
             Err(_) => {
                 let time_now = Utc::now();
-                let exp = (time_now + DEFAULT_REFRESH_VALIDITY).timestamp();
+                let exp = refresh_token_expires_at.unwrap_or_else(|| (time_now + DEFAULT_REFRESH_VALIDITY).timestamp());
+                if exp <= time_now.timestamp() {
+                    err_silent!("SSO refresh token has expired");
+                }
                 debug!("Non jwt refresh_token (expiration set to {exp})");
                 (time_now.timestamp(), exp, TokenWrapper::Refresh(rt))
             }
@@ -440,17 +452,16 @@ pub async fn exchange_refresh_token(
     let exp = refresh_claims.exp;
     match refresh_claims.token {
         Some(TokenWrapper::Refresh(refresh_token)) => {
-            // Use new refresh_token if returned
-            let (new_refresh_token, access_token, expires_in) =
-                Client::exchange_refresh_token(refresh_token.clone()).await?;
+            let response = Client::exchange_refresh_token(refresh_token).await?;
 
             create_auth_tokens(
                 device,
                 user,
                 client_id,
-                new_refresh_token.or(Some(refresh_token)),
-                access_token,
-                expires_in,
+                Some(response.refresh_token),
+                response.access_token,
+                response.expires_in,
+                response.refresh_token_expires_at,
             )
         }
         Some(TokenWrapper::Access(access_token)) => {
@@ -473,7 +484,7 @@ pub async fn exchange_refresh_token(
                 now,
             );
 
-            create_auth_tokens_impl(device, None, access_claims, access_token)
+            create_auth_tokens_impl(device, None, access_claims, access_token, None)
         }
         None => err!("No token present while in SSO"),
     }
