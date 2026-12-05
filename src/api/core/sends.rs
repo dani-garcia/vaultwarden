@@ -97,7 +97,8 @@ fn send_created_event_type(send: &Send) -> EventType {
 #[serde(rename_all = "camelCase")]
 pub struct SendData {
     r#type: SendType,
-    auth_type: SendAuthType,
+    // Optional like upstream: older clients don't send it, and web/desktop/browser 2026.3 and 2026.4 send it with a misspelled name
+    auth_type: Option<SendAuthType>,
     pub key: String,
     password: Option<String>,
     max_access_count: Option<NumberOrString>,
@@ -147,6 +148,20 @@ pub async fn seed_send(mut encrypted: Value, user_id: &UserId, conn: &DbConn) ->
     Ok(send.uuid)
 }
 
+/// The access type of a Send saved by a client that doesn't send `authType`, like upstream's `InferAuthType`:
+/// emails take precedence over a password, and without either an existing password is kept.
+///
+/// Ref: <https://github.com/bitwarden/server/blob/218e7e474bd58c460302f7c8f44f020eaa657cf9/src/Api/Tools/Models/Request/SendRequestModel.cs#L295-L319>
+fn infer_auth_type(emails: Option<&str>, password: Option<&str>, has_stored_password: bool) -> SendAuthType {
+    if emails.is_some_and(|e| !e.trim().is_empty()) {
+        SendAuthType::Email
+    } else if password.is_some() || has_stored_password {
+        SendAuthType::Password
+    } else {
+        SendAuthType::None
+    }
+}
+
 fn create_send(data: SendData, user_id: UserId) -> ApiResult<Send> {
     let data_val = match data.r#type {
         SendType::Text => data.text,
@@ -175,9 +190,12 @@ fn create_send(data: SendData, user_id: UserId) -> ApiResult<Send> {
         _ => None,
     };
 
+    let auth_type =
+        data.auth_type.unwrap_or_else(|| infer_auth_type(data.emails.as_deref(), data.password.as_deref(), false));
+
     let mut send = Send::new(
         data.r#type,
-        data.auth_type,
+        auth_type,
         user_id,
         data.name,
         data.notes,
@@ -577,8 +595,13 @@ async fn update_send_from_data(
     send.hide_email = data.hide_email.unwrap_or(false);
     send.disabled = data.disabled;
 
-    send.auth_type = data.auth_type as i32;
-    match data.auth_type {
+    let auth_type = data.auth_type.unwrap_or_else(|| {
+        // Like upstream, an email Send that loses its emails becomes unprotected
+        let has_stored_password = send.auth_type != SendAuthType::Email as i32 && send.password_hash.is_some();
+        infer_auth_type(data.emails.as_deref(), data.password.as_deref(), has_stored_password)
+    });
+    send.auth_type = auth_type as i32;
+    match auth_type {
         SendAuthType::Email => {
             send.emails = data.emails.map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
             send.set_password(None);
@@ -651,4 +674,20 @@ async fn put_remove_password(send_id: SendId, headers: Headers, conn: DbConn, nt
     log_send_event(event_type, &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
 
     Ok(Json(send.to_json()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infer_auth_type_like_upstream() {
+        assert_eq!(infer_auth_type(None, None, false), SendAuthType::None);
+        assert_eq!(infer_auth_type(Some(" "), None, false), SendAuthType::None);
+        assert_eq!(infer_auth_type(None, Some("hash"), false), SendAuthType::Password);
+        assert_eq!(infer_auth_type(Some("a@example.com"), Some("hash"), false), SendAuthType::Email);
+        // An edit without a new password keeps the stored one
+        assert_eq!(infer_auth_type(None, None, true), SendAuthType::Password);
+        assert_eq!(infer_auth_type(Some("a@example.com"), None, true), SendAuthType::Email);
+    }
 }
