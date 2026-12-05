@@ -4,14 +4,18 @@
 //!
 //! https://github.com/bitwarden/server/tree/04a4d7548b07d18ab7327ddaae81a05fd893a820/src/Core/AdminConsole/OrganizationFeatures/Policies
 
+use std::str::FromStr;
+
 use chrono::TimeDelta;
 use diesel::prelude::*;
+use email_address::EmailAddress;
 use num_traits::FromPrimitive;
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::{OrgPolicy, OrgPolicyType, SendOptionsPolicyData};
 use crate::{
+    CONFIG,
     api::{ApiResult, EmptyResult},
     db::{
         DbConn,
@@ -23,7 +27,7 @@ use crate::{
 const SEND_POLICIES: [i32; 3] =
     [OrgPolicyType::DisableSend as i32, OrgPolicyType::SendOptions as i32, OrgPolicyType::SendControls as i32];
 
-// SendWhoCanAccessType. Specific people requires Sends with email verification, which are not supported.
+// SendWhoCanAccessType. Specific people requires Sends with email verification.
 const ACCESS_ANY: i32 = 0;
 const ACCESS_PASSWORD: i32 = 1;
 const ACCESS_SPECIFIC_PEOPLE: i32 = 2;
@@ -47,22 +51,19 @@ struct SendControlsPolicyData {
 }
 
 impl SendControlsPolicyData {
-    /// Validates the data an organization saves. Requiring email verification, which allowed domains
-    /// depend on, would leave members unable to create any Send, so it is refused.
+    /// Validates the data an organization saves.
     fn parse(data: Option<&Value>) -> ApiResult<Self> {
         let data = match Option::<Self>::deserialize(data.unwrap_or(&Value::Null)) {
             Ok(data) => data.unwrap_or_default(),
             Err(e) => err!(format!("Invalid Send controls policy data: {e}")),
         };
         match data.who_can_access {
-            None | Some(ACCESS_ANY | ACCESS_PASSWORD) => (),
-            Some(ACCESS_SPECIFIC_PEOPLE) => {
-                err!("Sends with email verification are not supported, so that access type cannot be required")
-            }
+            None | Some(ACCESS_ANY | ACCESS_PASSWORD | ACCESS_SPECIFIC_PEOPLE) => (),
             Some(_) => err!("Invalid Send controls access type"),
         }
-        if data.allowed_domains.is_some() {
-            err!("Allowed domains require Sends with email verification, which are not supported")
+        // Upstream's `SendControlsSyncPolicyEvent.ValidateAsync`
+        if data.allowed_domains.is_some() && data.who_can_access != Some(ACCESS_SPECIFIC_PEOPLE) {
+            err!("Allowed domains can only be set when the required access type is set to specific people")
         }
         if data.deletion_hours.is_some_and(|hours| hours < 1) {
             err!("The maximum lifetime of a Send has to be at least one hour")
@@ -78,10 +79,18 @@ impl SendControlsPolicyData {
     }
 
     /// Every organization's restrictions apply, so a less strict organization never relaxes a stricter
-    /// one, independent of the order the policies are loaded in.
+    /// one (except for the allowed domains, see `add_allowed_domains`), independent of the order the
+    /// policies are loaded in. Upstream's `SendControlsPolicyRequirementFactory`
+    /// takes the first value of each field instead, from policies loaded in no defined order. Like the iOS
+    /// app's `SendPolicyOptions`, the most restrictive access type wins (specific people > password > any).
     fn merge(&mut self, other: Self) {
         self.disable_send |= other.disable_send;
         self.disable_hide_email |= other.disable_hide_email;
+        if other.who_can_access == Some(ACCESS_SPECIFIC_PEOPLE)
+            && let Some(domains) = &other.allowed_domains
+        {
+            self.add_allowed_domains(domains);
+        }
         self.who_can_access = self.who_can_access.max(other.who_can_access);
         self.deletion_hours = match (self.deletion_hours, other.deletion_hours) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -91,6 +100,26 @@ impl SendControlsPolicyData {
             (Some(a), Some(b)) => Some(a.into_iter().filter(|t| b.contains(t)).collect()),
             (a, b) => a.or(b),
         };
+    }
+
+    /// Like the iOS app (bitwarden/ios#3285), the allowed domains of every policy that requires specific
+    /// people are combined, so a member of several organizations can share with each of their domains.
+    /// Upstream and the other clients use the domains of a single policy, which are always among these, so a
+    /// domain they allow under specific people is allowed too. This is the one exception to every organization's
+    /// restrictions applying. Domains are de-duplicated case-insensitively, the first is kept.
+    fn add_allowed_domains(&mut self, domains: &str) {
+        let Some(current) = self.allowed_domains.as_mut() else {
+            self.allowed_domains = Some(domains.to_owned());
+            return;
+        };
+        for domain in list_entries(domains) {
+            if !list_entries(current).any(|d| d.to_lowercase() == domain.to_lowercase()) {
+                if list_entries(current).next().is_some() {
+                    current.push_str(", ");
+                }
+                current.push_str(domain);
+            }
+        }
     }
 
     /// Checks the Send as it would be saved, like upstream's `SendValidationService`.
@@ -106,6 +135,20 @@ impl SendControlsPolicyData {
         }
         if self.who_can_access == Some(ACCESS_PASSWORD) && send.password_hash.is_none() {
             err!("Due to an Enterprise policy your Sends must be protected by password")
+        }
+        // Like upstream, the stored protection is checked rather than the auth type: access is granted on it
+        if self.who_can_access == Some(ACCESS_SPECIFIC_PEOPLE) {
+            let Some(emails) = &send.emails else {
+                err!("Due to an Enterprise policy your Sends must be protected by email verification")
+            };
+            if let Some(domains) = &self.allowed_domains
+                && !all_emails_have_allowed_domains(emails, domains)?
+            {
+                err!(format!(
+                    "Due to an Enterprise policy your Sends must be protected by email verification \
+                     and access granted only to the following domain(s): {domains}"
+                ))
+            }
         }
         if let Some(types) = &self.allowed_send_types
             && !types.contains(&send.atype)
@@ -140,6 +183,30 @@ impl SendControlsPolicyData {
         }
         Ok(())
     }
+}
+
+/// The entries of a comma-separated list, like `Split(",", TrimEntries | RemoveEmptyEntries)` upstream.
+fn list_entries(list: &str) -> impl Iterator<Item = &str> {
+    list.split(',').map(str::trim).filter(|entry| !entry.is_empty())
+}
+
+/// Upstream's `SendValidationService.SendAllEmailsHaveAllowedDomains`: every email has to use one of the
+/// domains, or a subdomain of one. Without any domain, every email is allowed.
+fn all_emails_have_allowed_domains(emails: &str, domains: &str) -> ApiResult<bool> {
+    let domains: Vec<String> = list_entries(domains).map(str::to_lowercase).collect();
+    if domains.is_empty() {
+        return Ok(true);
+    }
+    for email in list_entries(emails) {
+        let Ok(email) = EmailAddress::from_str(email) else {
+            err!("Invalid email address format.")
+        };
+        let email_domain = email.domain().to_lowercase();
+        if !domains.iter().any(|domain| email_domain == *domain || email_domain.ends_with(&format!(".{domain}"))) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether an enabled `Send Options` policy disables hiding the email. Unreadable data keeps the option on.
@@ -209,10 +276,20 @@ impl OrgPolicy {
     }
 
     /// Validates the data of a Send policy before it is saved and returns the data to store.
-    pub fn send_policy_data(policy_type: OrgPolicyType, data: Option<Value>) -> ApiResult<Option<Value>> {
+    pub fn send_policy_data(
+        policy_type: OrgPolicyType,
+        enabled: bool,
+        data: Option<Value>,
+    ) -> ApiResult<Option<Value>> {
         match policy_type {
             OrgPolicyType::SendControls => {
-                Ok(Some(serde_json::to_value(SendControlsPolicyData::parse(data.as_ref())?)?))
+                let data = SendControlsPolicyData::parse(data.as_ref())?;
+                // Without mail, no Send with email verification can be created or accessed, so requiring
+                // it would leave members unable to use Sends at all. Turning the policy off stays possible.
+                if enabled && data.who_can_access == Some(ACCESS_SPECIFIC_PEOPLE) && !CONFIG.mail_enabled() {
+                    err!("Email is disabled on this server, so Sends with email verification can't be required")
+                }
+                Ok(Some(serde_json::to_value(data)?))
             }
             OrgPolicyType::SendOptions => {
                 if let Some(value) = &data
@@ -271,6 +348,8 @@ impl OrgPolicy {
                     .filter(users_organizations::atype.ne(MembershipType::Admin as i32))
                     .filter(org_policies::enabled.eq(true))
                     .filter(org_policies::atype.eq_any(SEND_POLICIES))
+                    // Like the iOS app, combined allowed domains are listed by policy revision date
+                    .order(org_policies::revision_date)
                     .select(org_policies::all_columns)
                     .load::<Self>(conn)
             })
