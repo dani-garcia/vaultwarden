@@ -25,8 +25,7 @@ use crate::{
         ACTIVE_DB_TYPE, DbConn, DbConnType, backup_sqlite, get_sql_server_version,
         models::{
             Attachment, Cipher, Collection, Device, Event, EventType, Group, Invitation, Membership, MembershipId,
-            MembershipType, OrgPolicy, Organization, OrganizationId, SsoUser, TwoFactor, User, UserId,
-            custom_roles_enabled,
+            MembershipType, Organization, OrganizationId, SsoUser, TwoFactor, User, UserId, custom_roles_enabled,
         },
     },
     error::{Error, MapResult},
@@ -605,13 +604,6 @@ async fn update_membership_type(data: Json<MembershipTypeData>, token: AdminToke
         None => err!("Invalid type"),
     };
 
-    if member_to_edit.atype == MembershipType::Owner && new_type != MembershipType::Owner {
-        // Removing owner permission, check that there is at least one other confirmed owner
-        if Membership::count_confirmed_by_org_and_type(&data.org_uuid, MembershipType::Owner, &conn).await <= 1 {
-            err!("Can't change the type of the last owner")
-        }
-    }
-
     // A Manager only becomes a Custom member if that changes nothing they may do. Here they would keep the permissions
     // they are shown with, the admin panel can't give up their access to all collections, so that is refused.
     if new_type == MembershipType::Custom
@@ -621,9 +613,9 @@ async fn update_membership_type(data: Json<MembershipTypeData>, token: AdminToke
         err!(loss)
     }
 
-    member_to_edit.set_type(new_type);
-    // This check is also done at api::organizations::{accept_invite, _confirm_invite, _activate_member, edit_member}, update_membership_type
-    OrgPolicy::check_user_allowed(&member_to_edit, "modify", &conn).await?;
+    // The dialog only has the role, so a Manager keeps "Manage all collections"
+    let manages_all_collections = member_to_edit.has_type(MembershipType::Manager) && member_to_edit.access_all;
+    member_to_edit.change_type(new_type, manages_all_collections, None, &conn).await?;
 
     log_event(
         EventType::OrganizationUserUpdated,

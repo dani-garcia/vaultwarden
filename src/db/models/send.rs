@@ -304,7 +304,6 @@ impl Send {
         .await
     }
 
-    /// Purge all sends that are past their deletion date.
     pub async fn update_users_revision(&self, conn: &DbConn) -> Vec<UserId> {
         User::update_uuid_revision(&self.user_uuid, conn).await;
         vec![self.user_uuid.clone()]

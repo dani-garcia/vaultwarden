@@ -509,6 +509,33 @@ impl Membership {
         self.atype = new_type as i32;
     }
 
+    /// The caller logs the event and saves the member.
+    pub async fn change_type(
+        &mut self,
+        new_type: MembershipType,
+        manages_all_collections: bool,
+        custom_permissions: Option<&HashSet<CustomPermission>>,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        if self.has_type(MembershipType::Owner)
+            && new_type != MembershipType::Owner
+            && self.has_status(MembershipStatus::Confirmed)
+            && Self::count_confirmed_by_org_and_type(&self.org_uuid, MembershipType::Owner, conn).await <= 1
+        {
+            err!("Can't change the type of the last owner")
+        }
+
+        self.set_type(new_type);
+        self.access_all =
+            new_type >= MembershipType::Admin || (new_type == MembershipType::Manager && manages_all_collections);
+        if let Some(permissions) = custom_permissions.filter(|_| new_type == MembershipType::Custom) {
+            self.set_custom_permissions(permissions);
+        }
+
+        // After the role change, since Owners and Admins are exempt
+        OrgPolicy::check_user_allowed(self, "modify", conn).await
+    }
+
     /// Grant this Custom member exactly `permissions` out of those this version enforces. A stored grant of a
     /// permission this version does not enforce is kept as it is: it grants nothing here.
     pub fn set_custom_permissions(&mut self, permissions: &HashSet<CustomPermission>) {
@@ -741,40 +768,6 @@ impl Organization {
 
     pub async fn get_all(conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| organizations::table.load::<Self>(conn).expect("Error loading organizations")).await
-    }
-
-    pub async fn find_main_org_user_email(user_email: &str, conn: &DbConn) -> Option<Self> {
-        let lower_mail = user_email.to_lowercase();
-
-        conn.run(move |conn| {
-            organizations::table
-                .inner_join(users_organizations::table.on(users_organizations::org_uuid.eq(organizations::uuid)))
-                .inner_join(users::table.on(users::uuid.eq(users_organizations::user_uuid)))
-                .filter(users::email.eq(lower_mail))
-                .filter(users_organizations::status.ne(MembershipStatus::Revoked as i32))
-                .order(users_organizations::atype.asc())
-                .select(organizations::all_columns)
-                .first::<Self>(conn)
-                .ok()
-        })
-        .await
-    }
-
-    pub async fn find_org_user_email(user_email: &str, conn: &DbConn) -> Vec<Self> {
-        let lower_mail = user_email.to_lowercase();
-
-        conn.run(move |conn| {
-            organizations::table
-                .inner_join(users_organizations::table.on(users_organizations::org_uuid.eq(organizations::uuid)))
-                .inner_join(users::table.on(users::uuid.eq(users_organizations::user_uuid)))
-                .filter(users::email.eq(lower_mail))
-                .filter(users_organizations::status.ne(MembershipStatus::Revoked as i32))
-                .order(users_organizations::atype.asc())
-                .select(organizations::all_columns)
-                .load::<Self>(conn)
-                .expect("Error loading user orgs")
-        })
-        .await
     }
 }
 
@@ -1619,11 +1612,12 @@ impl Membership {
         .await
     }
 
+    /// Revoked rows are stored below zero, so comparing with Accepted skips them too.
     pub async fn find_main_user_org(user_uuid: &str, conn: &DbConn) -> Option<Self> {
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::user_uuid.eq(user_uuid))
-                .filter(users_organizations::status.ne(MembershipStatus::Revoked as i32))
+                .filter(users_organizations::status.ge(MembershipStatus::Accepted as i32))
                 .order(users_organizations::atype.asc())
                 .first::<Self>(conn)
                 .ok()

@@ -22,9 +22,9 @@ use crate::{
         models::{
             Cipher, CipherAccessScope, CipherId, Collection, CollectionCipher, CollectionGroup, CollectionId,
             CollectionUser, CustomPermission, Device, EventType, FillAssistPolicyData, Group, GroupId, GroupUser,
-            Invitation, KeyId, Membership, MembershipId, MembershipStatus, MembershipType, OrgPolicy, OrgPolicyType,
-            Organization, OrganizationApiKey, OrganizationId, TwoFactor, TwoFactorType, User, UserId,
-            custom_roles_enabled,
+            Invitation, KeyId, MasterPasswordPolicyData, Membership, MembershipId, MembershipStatus, MembershipType,
+            OrgPolicy, OrgPolicyType, Organization, OrganizationApiKey, OrganizationId, ResetPasswordDataModel,
+            SendOptionsPolicyData, TwoFactor, TwoFactorType, User, UserId, custom_roles_enabled,
         },
     },
     mail,
@@ -370,7 +370,12 @@ async fn get_auto_enroll_status(identifier: &str, headers: Headers, conn: DbConn
             None => None,
         }
     } else {
-        Organization::find_by_uuid(&identifier.into(), &conn).await
+        match Organization::find_by_uuid(&identifier.into(), &conn).await {
+            Some(org) if Membership::find_by_user_and_org(&headers.user.uuid, &org.uuid, &conn).await.is_none() => {
+                err_code!("Resource not found.", Status::NotFound.code)
+            }
+            org => org,
+        }
     };
 
     let (id, identifier, rp_auto_enroll) = match org {
@@ -1708,7 +1713,6 @@ async fn confirm_invite_impl(
     member_to_confirm.status = MembershipStatus::Confirmed as i32;
     member_to_confirm.akey = key.to_owned();
 
-    // This check is also done at accept_invite, _confirm_invite, _activate_member, edit_member, admin::update_membership_type
     OrgPolicy::check_user_allowed(&member_to_confirm, "confirm", conn).await?;
 
     log_event(
@@ -1851,26 +1855,14 @@ async fn edit_member(
     // HACK: This converts the Custom role which has the `Manage all collections` box checked into an access_all flag
     // Since the parent checkbox is not sent to the server we need to check and verify the child checkboxes
     // If the box is not checked, the user will still be a manager, but not with the access_all permission
-    let access_all = new_type >= MembershipType::Admin
-        || (new_type == MembershipType::Manager
-            && raw_type.eq("4")
-            && data.permissions.get("editAnyCollection") == Some(&json!(true))
-            && data.permissions.get("deleteAnyCollection") == Some(&json!(true))
-            && data.permissions.get("createNewCollections") == Some(&json!(true)));
+    let manages_all_collections = raw_type.eq("4")
+        && data.permissions.get("editAnyCollection") == Some(&json!(true))
+        && data.permissions.get("deleteAnyCollection") == Some(&json!(true))
+        && data.permissions.get("createNewCollections") == Some(&json!(true));
 
     // Both the current and the requested role must be one the caller may manage
     check_role_manageable(headers.membership_type, member_to_edit.atype)?;
     check_role_manageable(headers.membership_type, new_type as i32)?;
-
-    if member_to_edit.atype == MembershipType::Owner
-        && new_type != MembershipType::Owner
-        && member_to_edit.status == MembershipStatus::Confirmed as i32
-    {
-        // Removing owner permission, check that there is at least one other confirmed owner
-        if Membership::count_confirmed_by_org_and_type(&org_id, MembershipType::Owner, &conn).await <= 1 {
-            err!("Can't delete the last owner")
-        }
-    }
 
     // Like upstream, the posted access leaves out My Items collections, before it is authorized: they are no member's
     // to give. The member keeps their own one, see below.
@@ -1900,21 +1892,13 @@ async fn edit_member(
 
     // Upstream creates the My Items collection of a member demoted from Owner or Admin
     let demoted = member_to_edit.atype >= MembershipType::Admin && new_type < MembershipType::Admin;
-    member_to_edit.set_type(new_type);
-    member_to_edit.access_all = access_all;
-    if let Some(permissions) = custom_permissions.as_ref().filter(|_| new_type == MembershipType::Custom) {
-        member_to_edit.set_custom_permissions(permissions);
-    }
-
-    // This check is also done at accept_invite, _confirm_invite, _activate_member, edit_member, admin::update_membership_type
-    // We need to perform the check after changing the type since `admin` is exempt.
-    OrgPolicy::check_user_allowed(&member_to_edit, "modify", &conn).await?;
+    member_to_edit.change_type(new_type, manages_all_collections, custom_permissions.as_ref(), &conn).await?;
 
     // Delete all the odd collections, but keep the member's My Items
     CollectionUser::delete_all_but_my_items_by_user_and_org(&member_to_edit.user_uuid, &org_id, &conn).await?;
 
     // If no accessAll, add the collections received
-    if !access_all {
+    if !member_to_edit.access_all {
         for col in posted_collections {
             match org_collections.get(&col.id) {
                 None => err!("Collection not found in Organization"),
@@ -2642,6 +2626,34 @@ struct PolicyData {
     data: Option<Value>,
 }
 
+/// Fill assist's data is checked in `put_policy`.
+fn validate_policy_data(pol_type: OrgPolicyType, data: Option<&Value>) -> EmptyResult {
+    let Some(data) = data.filter(|data| !data.is_null()) else {
+        return Ok(());
+    };
+    if !data.is_object() {
+        err!("Invalid policy data")
+    }
+    let (name, parsed) = match pol_type {
+        OrgPolicyType::MasterPassword => (
+            "MasterPassword",
+            serde_json::from_value::<MasterPasswordPolicyData>(data.clone()).map(|policy| policy.range_errors()),
+        ),
+        OrgPolicyType::SendOptions => {
+            ("SendOptions", serde_json::from_value::<SendOptionsPolicyData>(data.clone()).map(|_| Vec::new()))
+        }
+        OrgPolicyType::ResetPassword => {
+            ("ResetPassword", serde_json::from_value::<ResetPasswordDataModel>(data.clone()).map(|_| Vec::new()))
+        }
+        _ => return Ok(()),
+    };
+    match parsed {
+        Ok(errors) if errors.is_empty() => Ok(()),
+        Ok(errors) => err!(format!("Invalid data for {name} policy: {}", errors.join(", "))),
+        Err(_) => err!(format!("Invalid data for {name} policy.")),
+    }
+}
+
 #[derive(Deserialize)]
 struct PutPolicy {
     policy: PolicyData,
@@ -2677,6 +2689,7 @@ async fn put_policy(
     if pol_type_enum == OrgPolicyType::PersonalOwnership {
         check_default_user_collection_name(metadata.as_ref().and_then(|m| m.default_user_collection_name.as_deref()))?;
     }
+    validate_policy_data(pol_type_enum, data.data.as_ref())?;
 
     let current_policy = OrgPolicy::find_by_org_and_type(&org_id, pol_type_enum, &conn).await;
     let is_currently_enabled = current_policy.as_ref().is_some_and(|policy| policy.enabled);
@@ -3142,7 +3155,6 @@ async fn restore_member_impl(
             }
 
             member.restore();
-            // This check is also done at accept_invite, _confirm_invite, _activate_member, edit_member, admin::update_membership_type
             // This check need to be done after restoring to work with the correct status
             OrgPolicy::check_user_allowed(&member, "restore", conn).await?;
             member.save(conn).await?;
@@ -3340,7 +3352,12 @@ async fn post_groups(
         err!("Group support is disabled");
     }
 
-    let group_request = data.into_inner();
+    let mut group_request = data.into_inner();
+    // Only Owners and Admins may give a group the legacy access to all collections or a Directory Connector id
+    if headers.membership_type == MembershipType::Custom {
+        group_request.access_all = None;
+        group_request.external_id = None;
+    }
     group_request.validate(&org_id, &conn).await?;
 
     let group = group_request.to_group(&org_id);
@@ -3378,7 +3395,10 @@ async fn put_group(
         err!("Group not found", "Group uuid is invalid or does not belong to the organization")
     };
 
-    let group_request = data.into_inner();
+    let mut group_request = data.into_inner();
+    if headers.membership_type == MembershipType::Custom {
+        group_request.access_all = None;
+    }
     group_request.validate(&org_id, &conn).await?;
 
     let updated_group = group_request.update_group(group);
@@ -3989,11 +4009,19 @@ async fn check_reset_password_applicable_and_permissions(
         err!("Reset target user not found")
     };
 
-    if may_recover_account(caller, &target_user) {
-        Ok(())
-    } else {
+    if !may_recover_account(caller, &target_user) {
         err!("No permission to reset this user's password")
     }
+
+    // Recovering an account also gives access to the user's other organizations. A pending invitation doesn't count, or
+    // anyone could block the recovery by inviting the user.
+    if caller.has_type(MembershipType::Custom)
+        && Membership::count_accepted_confirmed_or_revoked_by_user(&target_user.user_uuid, org_id, conn).await > 0
+    {
+        err!("No permission to reset this user's password")
+    }
+
+    Ok(())
 }
 
 /// Whether `caller` may recover the account of `target`, who must not have more authority, as in Bitwarden: Owners
