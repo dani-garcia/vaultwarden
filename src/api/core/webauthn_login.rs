@@ -94,8 +94,16 @@ fn check_webauthn_supported() -> EmptyResult {
     Ok(())
 }
 
+/// Passkeys can't log in under SSO_ONLY, but SSO_ONLY_ALLOW_PASSKEY_UNLOCK lets users add them to unlock with.
+pub fn passkey_creation_allowed() -> bool {
+    passkey_login_available() || (CONFIG.is_webauthn_2fa_supported() && CONFIG.sso_only_allow_passkey_unlock())
+}
+
 fn check_passkey_creation_allowed() -> EmptyResult {
     check_webauthn_supported()?;
+    if !passkey_creation_allowed() {
+        err!("Passkeys cannot be created for your account. SSO login is required.")
+    }
     Ok(())
 }
 
