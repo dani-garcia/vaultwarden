@@ -2026,3 +2026,18 @@ handlebars::handlebars_helper!(webver: | web_vault_version: String |
 handlebars::handlebars_helper!(vwver: | vw_version: String |
     semver::VersionReq::parse(&vw_version).expect("Invalid Vaultwarden version compare string").matches(&VW_VERSION)
 );
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_admin_footer_only_when_set() {
+        let hb = super::load_templates("/nonexistent");
+        // `web/footer` is an empty template, so only the base layout and the footer are rendered
+        let page = |footer: &str| {
+            hb.render("admin/base", &serde_json::json!({"page_content": "web/footer", "urlpath": "", "footer": footer}))
+                .unwrap()
+        };
+        assert!(!page("").contains("<footer"));
+        assert!(page(r#"<a href="/imprint">Imprint</a>"#).contains(r#"<a href="/imprint">Imprint</a></footer>"#));
+    }
+}

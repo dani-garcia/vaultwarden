@@ -166,7 +166,7 @@ pub fn render_footer() -> String {
 }
 
 fn insert_footer(mut html: String, footer: &str) -> String {
-    if !footer.trim().is_empty()
+    if !footer.is_empty()
         && let Some(pos) = html.rfind("</body>")
     {
         html.insert_str(pos, &format!(r#"<div id="vw-footer">{footer}</div>"#));
@@ -361,7 +361,7 @@ mod tests {
     #[test]
     fn test_insert_footer() {
         let html = "<html><body><app-root></app-root></body></html>".to_owned();
-        assert_eq!(insert_footer(html.clone(), " \n"), html);
+        assert_eq!(insert_footer(html.clone(), ""), html);
         assert_eq!(
             insert_footer(html, "<a href=\"/imprint\">Imprint</a>"),
             r#"<html><body><app-root></app-root><div id="vw-footer"><a href="/imprint">Imprint</a></div></body></html>"#
