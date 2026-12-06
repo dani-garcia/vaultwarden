@@ -351,6 +351,9 @@ async fn post_credential(data: Json<CreateCredentialData>, headers: Headers, con
         data.encrypted_public_key,
         data.encrypted_private_key,
     )?;
+    if !passkey_login_available() && credential.prf_status() != WebauthnPrfStatus::Enabled {
+        err!("Only passkeys used for vault encryption can be added. SSO login is required.")
+    }
     // A credential id is unique per user
     if credential.credential_id.len() > 256 || existing.iter().any(|c| c.credential_id == credential.credential_id) {
         err!("Unable to complete WebAuthn registration.")
