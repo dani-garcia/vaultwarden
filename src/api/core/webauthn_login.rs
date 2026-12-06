@@ -96,9 +96,6 @@ fn check_webauthn_supported() -> EmptyResult {
 
 fn check_passkey_creation_allowed() -> EmptyResult {
     check_webauthn_supported()?;
-    if CONFIG.sso_enabled() && CONFIG.sso_only() {
-        err!("Passkeys cannot be created for your account. SSO login is required.")
-    }
     Ok(())
 }
 
