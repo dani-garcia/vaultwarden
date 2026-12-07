@@ -1,0 +1,57 @@
+name: imgaudit
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+    paths:
+      - 'Dockerfile'
+      - 'Dockerfile.*'
+      - '**/Dockerfile'
+      - '**/Dockerfile.*'
+      - '**/*.Dockerfile'
+      - '**/Containerfile'
+      - '**/Containerfile.*'
+      - '**/docker-compose*.yml'
+      - '**/docker-compose*.yaml'
+      - '**/compose.yml'
+      - '**/compose.yaml'
+      - '**/compose.*.yml'
+      - '**/compose.*.yaml'
+      - '**/*.hcl'
+      - '.github/workflows/imgaudit.yml'
+      - '.imgaudit.yaml'
+      - '.imgaudit.yml'
+
+  schedule:
+    # Every Monday at 06:00 UTC.
+    - cron: '0 6 * * 1'
+
+  workflow_dispatch:
+
+jobs:
+  imgaudit:
+    # Match the Trivy workflow: only run in the upstream repo, not on forks,
+    # so scheduled runs do not hammer the registries from every fork.
+    if: ${{ github.repository == 'dani-garcia/vaultwarden' }}
+    name: Advisory image audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Audit container images
+        uses: amirparsadd/imgaudit@49a764e # v1.1.2
+        with:
+          version: v1.1.2
+          fail-on: none
+          format: github

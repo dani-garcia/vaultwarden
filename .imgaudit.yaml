@@ -1,0 +1,9 @@
+# Advisory container image audit, run by .github/workflows/imgaudit.yml.
+# Findings are informational only and never fail the build.
+fail-on: none
+
+# The images this project builds and publishes itself.
+ignore-images:
+  - vaultwarden/server*
+  - docker.io/vaultwarden/server*
+  - ghcr.io/dani-garcia/vaultwarden*
