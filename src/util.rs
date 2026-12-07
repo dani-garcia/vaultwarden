@@ -557,15 +557,13 @@ pub fn format_naive_datetime_local(dt: &NaiveDateTime, fmt: &str) -> String {
     format_datetime_local(&Local.from_utc_datetime(dt), fmt)
 }
 
-/// Formats a `DateTime<Local>` as required for HTTP
+/// Formats a `DateTime<Local>` as required for HTTP (IMF-fixdate)
 ///
-/// https://httpwg.org/specs/rfc7231.html#http.date
+/// https://httpwg.org/specs/rfc9110.html#http.date
 pub fn format_datetime_http(dt: &DateTime<Local>) -> String {
-    let expiry_time = DateTime::<chrono::Utc>::from_naive_utc_and_offset(dt.naive_utc(), chrono::Utc);
-
-    // HACK: HTTP expects the date to always be GMT (UTC) rather than giving an
-    // offset (which would always be 0 in UTC anyway)
-    expiry_time.to_rfc2822().replace("+0000", "GMT")
+    // IMF-fixdate is always in GMT and always has a two-digit day, e.g. `Mon, 07 Dec 2026 05:30:00 GMT`.
+    // RFC 2822 allows a one-digit day, so `to_rfc2822()` can't be used here.
+    dt.with_timezone(&chrono::Utc).format("%a, %d %b %Y %H:%M:%S GMT").to_string()
 }
 
 pub fn parse_date(date: &str) -> Option<NaiveDateTime> {
@@ -1120,5 +1118,19 @@ mod encrypted_string_tests {
         assert!(!valid("4.YWJjZB=="), "padding bits set");
         assert!(!valid("4."), "empty piece");
         assert!(!valid(""));
+    }
+}
+
+#[cfg(test)]
+mod http_date_tests {
+    use super::*;
+
+    #[test]
+    fn format_datetime_http_uses_two_digit_day() {
+        let day_7 = chrono::Utc.with_ymd_and_hms(2026, 12, 7, 5, 30, 0).unwrap().with_timezone(&Local);
+        assert_eq!(format_datetime_http(&day_7), "Mon, 07 Dec 2026 05:30:00 GMT");
+
+        let day_17 = chrono::Utc.with_ymd_and_hms(2026, 12, 17, 23, 5, 9).unwrap().with_timezone(&Local);
+        assert_eq!(format_datetime_http(&day_17), "Thu, 17 Dec 2026 23:05:09 GMT");
     }
 }
