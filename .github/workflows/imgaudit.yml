@@ -50,7 +50,7 @@ jobs:
           persist-credentials: false
 
       - name: Audit container images
-        uses: amirparsadd/imgaudit@49a764e # v1.1.2
+        uses: amirparsadd/imgaudit@49a764e92fcfcb3407dccb8882510b6cccc145c6 # v1.1.2
         with:
           version: v1.1.2
           fail-on: none
