@@ -307,6 +307,17 @@ impl Client {
         }
     }
 
+    // At login the single-use authorization code is already redeemed when userinfo is asked and
+    // `auth_response` is only saved after userinfo succeeds, so retrying the same request sends the
+    // spent code again and fails: keep the plain 400 like the token endpoint does.
+    pub async fn login_user_info(
+        &self,
+        access_token: AccessToken,
+        expected_subject: SubjectIdentifier,
+    ) -> ApiResult<CoreUserInfoClaims> {
+        self.user_info(access_token, Some(expected_subject)).await.map_err(|err| err.with_code(400))
+    }
+
     pub async fn check_validity(access_token: String) -> EmptyResult {
         let client = Self::cached().await?;
         // No expected subject to verify against since only the access_token is kept after login
@@ -565,6 +576,23 @@ mod tests {
             assert_eq!(user_info_status_for("429 Too Many Requests", "text/plain", "Too many requests").await, 503);
             assert_eq!(user_info_status_for("502 Bad Gateway", "text/plain", "").await, 503);
             assert_eq!(user_info_status_for("200 OK", "text/html", "<html>Sign in</html>").await, 503);
+        });
+    }
+
+    #[test]
+    fn test_login_user_info_stays_400() {
+        test_db::run(async |_| {
+            let subject = SubjectIdentifier::new("subject".to_owned());
+            let status = |base: String| {
+                let subject = subject.clone();
+                async move {
+                    let result =
+                        test_client(&base).login_user_info(AccessToken::new("access".to_owned()), subject).await;
+                    result.map_or_else(|err| err.get_code(), |_| 200)
+                }
+            };
+            assert_eq!(status(mock_provider(response("502 Bad Gateway", "text/plain", ""))).await, 400);
+            assert_eq!(status(unreachable_provider()).await, 400);
         });
     }
 
