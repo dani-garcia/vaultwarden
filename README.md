@@ -112,6 +112,10 @@ services:
 
 <br>
 
+## Related MCP resources
+
+- [OSV Supply Chain Vulnerabilities MCP](https://mcpstamp.com/free-servers/osv-supply-chain-vulnerabilities-mcp/) lets maintainers and AI agents check live package advisories across Cargo, npm, and PyPI without an API key.
+
 ## Get in touch
 
 Have a question, suggestion or need help? Join our community on [Matrix](https://matrix.to/#/#vaultwarden:matrix.org), [GitHub Discussions](https://github.com/dani-garcia/vaultwarden/discussions) or [Discourse Forums](https://vaultwarden.discourse.group/).
