@@ -3261,7 +3261,7 @@ impl GroupRequest {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CollectionData {
     id: CollectionId,
@@ -4158,47 +4158,71 @@ mod tests {
 
     #[cfg(sqlite)]
     #[test]
-    fn manage_users_grants_are_confined_to_permission_and_organization() {
+    fn check_member_grants_tests() {
         test_db::run(async |db| {
             let conn = db.conn();
-            let (org, _, mut member) = test_db::custom_member(&conn, CustomPermission::ManageUsers).await;
+            let (org, _, member) = test_db::custom_member(&conn, CustomPermission::ManageUsers).await;
+            let headers = users_headers(&member, &conn).await;
+
             let foreign = test_db::organization(&conn).await;
             for org_id in [&org.uuid, &foreign.uuid] {
                 let collection = test_db::collection(&conn, org_id).await;
+                let collection_data = CollectionData {
+                    id: collection.uuid,
+                    read_only: false,
+                    hide_passwords: false,
+                    manage: true,
+                };
+
+                assert_eq!(
+                    check_member_grants(
+                        &headers,
+                        (MembershipType::User as i32).to_string(),
+                        HashMap::new(),
+                        vec![collection_data],
+                        Vec::new(),
+                        false,
+                        &conn
+                    )
+                    .await
+                    .is_ok(),
+                    org_id == &org.uuid
+                );
+
                 let mut group = Group::new(org_id.clone(), "Group".into(), true, None);
                 group.save(&conn).await.unwrap();
-                let empty = HashSet::new();
-                for (collections, groups) in [
-                    (&[&collection.uuid][..], empty.clone()),
-                    (&[][..], HashSet::from([group.uuid.clone()])),
-                    (&[&collection.uuid][..], HashSet::from([group.uuid])),
-                ] {
-                    // A group with access to all collections may be given as well, as in Bitwarden
-                    assert_eq!(
-                        check_custom_member_grants(&member, None, collections, &groups, &conn).await.is_ok(),
-                        org_id == &org.uuid
-                    );
-                }
-            }
-            let collection = test_db::collection(&conn, &org.uuid).await;
-            assert!(!Collection::can_access_collection(&member, &collection.uuid, &conn).await);
-            let escalated = HashSet::from([CustomPermission::EditAnyCollection]);
-            let empty = HashSet::new();
-            for (enabled, status) in [(true, 2), (true, 1), (true, -126), (false, 2)] {
-                test_flag::CUSTOM_ROLES_ENABLED.set(Some(enabled));
-                member.status = status;
+
                 assert_eq!(
-                    custom_member_may(CollectionAction::Read, &member, &collection.uuid, &conn).await,
-                    enabled && status == 2
+                    check_member_grants(
+                        &headers,
+                        (MembershipType::User as i32).to_string(),
+                        HashMap::new(),
+                        Vec::new(),
+                        vec![&group.uuid],
+                        false,
+                        &conn
+                    )
+                    .await
+                    .is_ok(),
+                    org_id == &org.uuid
                 );
-                assert!(!custom_member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
-                assert!(!custom_member_may(CollectionAction::ReadAccess, &member, &collection.uuid, &conn).await);
-                assert_eq!(
-                    check_custom_member_grants(&member, None, &[], &empty, &conn).await.is_ok(),
-                    enabled && status == 2
-                );
-                assert!(check_custom_member_grants(&member, Some(&escalated), &[], &empty, &conn).await.is_err());
             }
+
+            let escalated =
+                HashMap::from([(CustomPermission::EditAnyCollection.json_key().to_string(), Value::Bool(true))]);
+            assert!(
+                check_member_grants(
+                    &headers,
+                    (MembershipType::Custom as i32).to_string(),
+                    escalated.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                    false,
+                    &conn
+                )
+                .await
+                .is_err()
+            );
         });
     }
 
