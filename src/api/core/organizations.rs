@@ -1199,13 +1199,14 @@ fn check_role_manageable(caller_type: MembershipType, target_type: i32) -> Empty
 /// collections and groups in their organization. As in Bitwarden, Manage users may change any group membership.
 async fn check_member_grants(
     headers: &ManageUsersHeaders,
+    membership: Option<&Membership>,
     raw_type: String,
     permissions: HashMap<String, Value>,
     collections: Vec<CollectionData>,
     groups: Vec<&GroupId>,
-    is_invite: bool,
     conn: &DbConn,
 ) -> ApiResult<(MembershipType, bool, Option<HashSet<CustomPermission>>, Vec<CollectionData>)> {
+    let is_invite = membership.is_none();
     let caller = &headers.membership;
     let org_id = &headers.org_id;
 
@@ -1219,7 +1220,7 @@ async fn check_member_grants(
         None
     };
 
-    let new_type = MembershipType::requested(requested_type, None, custom_permissions.as_ref());
+    let new_type = MembershipType::requested(requested_type, membership, custom_permissions.as_ref());
 
     check_role_manageable(headers.membership_type, new_type as i32)?;
 
@@ -1301,11 +1302,11 @@ async fn send_invite(
 
     let (new_type, access_all, custom_permissions, posted_collections) = check_member_grants(
         &headers,
+        None,
         data.r#type.into_string(),
         data.permissions,
         data.collections,
         data.groups.iter().collect(),
-        true,
         &conn,
     )
     .await?;
@@ -1832,11 +1833,11 @@ async fn edit_member(
 
     let (new_type, access_all, custom_permissions, posted_collections) = check_member_grants(
         &headers,
+        Some(&member_to_edit),
         data.r#type.into_string(),
         data.permissions,
         data.collections,
         data.groups.iter().collect(),
-        false,
         &conn,
     )
     .await?;
@@ -4177,11 +4178,11 @@ mod tests {
                 assert_eq!(
                     check_member_grants(
                         &headers,
+                        Some(&member),
                         (MembershipType::User as i32).to_string(),
                         HashMap::new(),
                         vec![collection_data],
                         Vec::new(),
-                        false,
                         &conn
                     )
                     .await
@@ -4195,11 +4196,11 @@ mod tests {
                 assert_eq!(
                     check_member_grants(
                         &headers,
+                        Some(&member),
                         (MembershipType::User as i32).to_string(),
                         HashMap::new(),
                         Vec::new(),
                         vec![&group.uuid],
-                        false,
                         &conn
                     )
                     .await
@@ -4213,11 +4214,11 @@ mod tests {
             assert!(
                 check_member_grants(
                     &headers,
+                    Some(&member),
                     (MembershipType::Custom as i32).to_string(),
                     escalated.clone(),
                     Vec::new(),
                     Vec::new(),
-                    false,
                     &conn
                 )
                 .await
