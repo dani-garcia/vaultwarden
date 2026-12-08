@@ -108,6 +108,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 serde_repr = "0.1.21"
 serde_valid = "3.2.0"
+serde_with = "3.25.0"
 
 # A safe, extensible ORM and Query builder
 diesel = { version = "2.4.0", features = ["chrono", "r2d2", "numeric", "64-column-tables"] }
@@ -156,9 +157,9 @@ yubico_ng = { version = "1.0.0", default-features = false }
 # WebAuthn libraries
 # danger-allow-state-serialisation is needed to save the state in the db
 # danger-credential-internals is needed to support U2F to Webauthn migration
-webauthn-rs = { version = "0.5.5", features = ["conditional-ui", "danger-allow-state-serialisation", "danger-credential-internals"] }
-webauthn-rs-proto = "0.5.5"
-webauthn-rs-core = "0.5.5"
+webauthn-rs = { version = "0.6.2", features = ["conditional-ui", "danger-allow-state-serialisation", "danger-credential-internals"] }
+webauthn-rs-proto = "0.6.2"
+webauthn-rs-core = "0.6.2"
 serde_cbor_2 = { version = "0.13.0", optional = true }
 
 # Handling of URL's for WebAuthn and favicons
@@ -222,7 +223,7 @@ cookie = "0.18.3"
 cookie_store = "0.22.1"
 
 # Used by U2F, JWT and PostgreSQL
-openssl = "0.10.82"
+openssl = { version = "0.10.82", features = ["aws-lc"], default-features = false }
 
 # CLI argument parsing
 pico-args = "0.5.0"
