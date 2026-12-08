@@ -223,7 +223,8 @@ cookie = "0.18.3"
 cookie_store = "0.22.1"
 
 # Used by U2F, JWT and PostgreSQL
-openssl = { version = "0.10.82", features = ["aws-lc"], default-features = false }
+# Pinned to a `rev` to prevent duplicate `aws-lc-sys`
+openssl = { git="https://github.com/rust-openssl/rust-openssl", rev = "b11b3beed5de75e8630aaff701c723fd560b47ef", features = ["aws-lc"], default-features = false }
 
 # CLI argument parsing
 pico-args = "0.5.0"
