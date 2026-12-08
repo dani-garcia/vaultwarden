@@ -136,6 +136,17 @@ impl Client {
             Ok(metadata) => metadata,
         };
 
+        Self::from_metadata(provider_metadata, client_id, client_secret, http_client)
+    }
+
+    // Metadata Vaultwarden cannot use is a provider configuration problem, not a rejection of the
+    // session: answer 503 like a failed discovery so sessions resume once the provider is fixed.
+    fn from_metadata(
+        provider_metadata: CoreProviderMetadata,
+        client_id: ClientId,
+        client_secret: ClientSecret,
+        http_client: OidcHttpClient,
+    ) -> ApiResult<Self> {
         let auth_methods: Option<HashSet<CoreClientAuthMethod>> = provider_metadata
             .token_endpoint_auth_methods_supported()
             .map(|v| v.iter().map(ToOwned::to_owned).collect());
@@ -148,20 +159,20 @@ impl Client {
             } else if am.contains(&CoreClientAuthMethod::ClientSecretPost) {
                 base_client = base_client.set_auth_type(AuthType::RequestBody);
             } else {
-                err!(format!("No supported auth_methods (only basic or request body), advertised: {am:?}"));
+                err_code!(format!("No supported auth_methods (only basic or request body), advertised: {am:?}"), 503);
             }
         }
 
         let token_uri = if let Some(uri) = base_client.token_uri() {
             uri.clone()
         } else {
-            err!("Failed to discover token_url, cannot proceed")
+            err_code!("Failed to discover token_url, cannot proceed", 503)
         };
 
         let user_info_url = if let Some(url) = base_client.user_info_url() {
             url.clone()
         } else {
-            err!("Failed to discover user_info url, cannot proceed")
+            err_code!("Failed to discover user_info url, cannot proceed", 503)
         };
 
         let core_client = base_client
@@ -322,6 +333,8 @@ impl Client {
         let client = Self::cached().await?;
         // No expected subject to verify against since only the access_token is kept after login
         match client.user_info(AccessToken::new(access_token), None).await {
+            // The provider is down or misbehaving, the session is kept.
+            Err(err) if err.is_server_error() => Err(err),
             Err(err) => {
                 Err(Error::new_msg(format!("Failed to retrieve user info, token has probably been invalidated: {err}"))
                     .with_code(err.get_code()))
@@ -601,5 +614,46 @@ mod tests {
         test_db::run(async |_| {
             assert_eq!(user_info_status(&unreachable_provider()).await, 503);
         });
+    }
+
+    // These fail before from_metadata reads CONFIG, so no child process is needed.
+    #[test]
+    fn test_unusable_provider_metadata() {
+        use openidconnect::{
+            EmptyAdditionalProviderMetadata, JsonWebKeySetUrl, ResponseTypes,
+            core::{CoreJwsSigningAlgorithm, CoreResponseType, CoreSubjectIdentifierType},
+        };
+
+        let base = "https://idp.example.com";
+        let metadata = CoreProviderMetadata::new(
+            IssuerUrl::new(base.to_owned()).unwrap(),
+            AuthUrl::new(format!("{base}/auth")).unwrap(),
+            JsonWebKeySetUrl::new(format!("{base}/jwks")).unwrap(),
+            vec![ResponseTypes::new(vec![CoreResponseType::Code])],
+            vec![CoreSubjectIdentifierType::Public],
+            vec![CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256],
+            EmptyAdditionalProviderMetadata::default(),
+        )
+        .set_token_endpoint(Some(TokenUrl::new(format!("{base}/token")).unwrap()))
+        .set_userinfo_endpoint(Some(UserInfoUrl::new(format!("{base}/userinfo")).unwrap()));
+        let status = |metadata: CoreProviderMetadata| {
+            rustls::crypto::ring::default_provider().install_default().ok();
+            let http_client = OidcHttpClient {
+                client: reqwest::Client::new(),
+            };
+            let result = Client::from_metadata(
+                metadata,
+                ClientId::new("vaultwarden".to_owned()),
+                ClientSecret::new("secret".to_owned()),
+                http_client,
+            );
+            result.map_or_else(|err| err.get_code(), |_| 200)
+        };
+
+        let private_key_jwt_only =
+            metadata.clone().set_token_endpoint_auth_methods_supported(Some(vec![CoreClientAuthMethod::PrivateKeyJwt]));
+        assert_eq!(status(private_key_jwt_only), 503);
+        assert_eq!(status(metadata.clone().set_token_endpoint(None)), 503);
+        assert_eq!(status(metadata.set_userinfo_endpoint(None)), 503);
     }
 }

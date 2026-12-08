@@ -154,6 +154,15 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
     login_result
 }
 
+// Clients log out on 400 invalid_grant, so a provider outage keeps its 5xx code.
+// The provider details only go to the log, the client gets a generic message.
+fn refresh_failed(err: &crate::error::Error) -> JsonResult {
+    if err.is_server_error() {
+        err_code!("Unable to refresh login credentials, try again later", err.message(), err.get_code())
+    }
+    err_json!(json!({"error": "invalid_grant"}), format!("Unable to refresh login credentials: {}", err.message()))
+}
+
 async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonResult {
     // When a refresh token is invalid or missing we need to respond with an HTTP BadRequest (400)
     // It also needs to return a json which holds at least a key `error` with the value `invalid_grant`
@@ -171,14 +180,7 @@ async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonR
     // ---
     // let members = Membership::find_confirmed_by_user(&user.uuid, conn).await;
     match auth::refresh_tokens(ip, &refresh_token, data.client_id, conn).await {
-        // Clients log out on 400 invalid_grant, so a provider outage is returned as-is (5xx).
-        Err(err) if err.is_server_error() => Err(err),
-        Err(err) => {
-            err_json!(
-                json!({"error": "invalid_grant"}),
-                format!("Unable to refresh login credentials: {}", err.message())
-            )
-        }
+        Err(err) => refresh_failed(&err),
         Ok((mut device, auth_tokens)) => {
             // Save to update `device.updated_at` to track usage and toggle new status
             device.save(true, conn).await?;
@@ -1565,5 +1567,17 @@ mod tests {
         );
         assert_eq!(client_version_error(true, Some(&version("2026.10.2")), DeviceType::Uwp as i32), None);
         assert_eq!(client_version_error(true, Some(&version("2026.11.0")), desktop), None);
+    }
+
+    #[test]
+    fn test_refresh_failed() {
+        let outage = refresh_failed(&crate::error::Error::new_msg("provider detail").with_code(503)).err().unwrap();
+        assert_eq!(outage.get_code(), 503);
+        assert!(outage.to_string().contains("try again later"));
+        assert!(!outage.to_string().contains("provider detail"));
+
+        let rejected = refresh_failed(&crate::error::Error::new_msg("provider detail")).err().unwrap();
+        assert_eq!(rejected.get_code(), 400);
+        assert!(rejected.to_string().contains("invalid_grant"));
     }
 }
