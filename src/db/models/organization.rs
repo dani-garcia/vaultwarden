@@ -50,6 +50,11 @@ pub struct Organization {
     pub billing_email: String,
     pub private_key: Option<String>,
     pub public_key: Option<String>,
+    /// The id of the organization key, which organizations aren't created with. An Owner or Admin client reports it.
+    /// Only dedicated updates write it (`set_key_id_if_absent` for now). `save` leaves it alone, so a copy read earlier
+    /// can't put an older id back.
+    #[diesel(skip_update)]
+    pub key_id: Option<KeyId>,
 }
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset)]
@@ -382,6 +387,7 @@ impl Organization {
             billing_email,
             private_key,
             public_key,
+            key_id: None,
         }
     }
     // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/AdminConsole/Models/Response/Organizations/OrganizationResponseModel.cs
@@ -735,6 +741,20 @@ impl Organization {
         conn.run(move |conn| organizations::table.filter(organizations::uuid.eq(uuid)).first::<Self>(conn).ok()).await
     }
 
+    /// Records the organization key id, only while none is recorded. Returns whether it did.
+    pub async fn set_key_id_if_absent(uuid: &OrganizationId, key_id: &KeyId, conn: &DbConn) -> Result<bool, Error> {
+        conn.run(move |conn| {
+            diesel::update(organizations::table)
+                .filter(organizations::uuid.eq(uuid))
+                .filter(organizations::key_id.is_null())
+                .set(organizations::key_id.eq(key_id))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error setting the organization key id")
+        })
+        .await
+    }
+
     pub async fn find_by_name(name: &str, conn: &DbConn) -> Option<Self> {
         conn.run(move |conn| organizations::table.filter(organizations::name.eq(name)).first::<Self>(conn).ok()).await
     }
@@ -807,6 +827,7 @@ impl Membership {
             "useApi": true,
             "selfHost": true,
             "hasPublicAndPrivateKeys": org.private_key.is_some() && org.public_key.is_some(),
+            "organizationKeyId": org.key_id,
             "resetPasswordEnrolled": self.reset_password_key.is_some(),
             "useResetPassword": CONFIG.mail_enabled(),
             "ssoBound": false, // Not supported

@@ -100,6 +100,7 @@ pub fn routes() -> Vec<Route> {
         get_pending_v2_upgrades,
         post_v2_upgrades,
         get_organization_private_key,
+        post_organization_key_id,
         put_recover_account,
         get_org_export,
         post_api_key,
@@ -3939,6 +3940,38 @@ async fn get_organization_private_key(org_id: OrganizationId, headers: ManageUse
     })))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrganizationKeyIdData {
+    organization_key_id: KeyId,
+}
+
+/// Records the id of the organization key when none is recorded yet. Organizations aren't created with one, so an
+/// Owner's or Admin's client reports it while it's missing from their sync. The same id again succeeds, a different one
+/// is a conflict.
+///
+/// Ref: <https://github.com/bitwarden/server/blob/078e2e26fdd34547aa1da3ee78f6e7ce903a38c9/src/Libraries/OrganizationKeys/Commands/SetOrganizationKeyIdCommand.cs#L11-L23>
+#[post("/organizations/<org_id>/keys/organization-key-id", data = "<data>")]
+async fn post_organization_key_id(
+    org_id: OrganizationId,
+    data: Json<OrganizationKeyIdData>,
+    headers: AdminHeaders,
+    conn: DbConn,
+) -> EmptyResult {
+    if org_id != headers.org_id {
+        err!("Organization not found", "Organization id's do not match");
+    }
+    let key_id = data.into_inner().organization_key_id;
+    if Organization::set_key_id_if_absent(&org_id, &key_id, &conn).await? {
+        return Ok(());
+    }
+    match Organization::find_by_uuid(&org_id, &conn).await {
+        Some(org) if org.key_id.as_ref() == Some(&key_id) => Ok(()),
+        Some(_) => err_code!("Organization key id is already set.", Status::Conflict.code),
+        None => err_code!("Resource not found.", Status::NotFound.code),
+    }
+}
+
 #[get("/organizations/<org_id>/users/<member_id>/reset-password-details")]
 async fn get_reset_password_details(
     org_id: OrganizationId,
@@ -3963,6 +3996,11 @@ async fn get_reset_password_details(
 
     check_reset_password_applicable_and_permissions(&org_id, &member_id, &headers.membership, &conn).await?;
 
+    // Set while `resetPasswordKey` still wraps the V1 user key of a member who upgraded to V2, until an admin re-wraps
+    // it. Recovery needs it to get from that key to the member's current one.
+    let v2_upgrade_token =
+        member.v2_upgrade_token.as_deref().and_then(|t| serde_json::from_str::<V2UpgradeTokenData>(t).ok());
+
     // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/AdminConsole/Models/Response/Organizations/OrganizationUserResponseModel.cs#L190
     Ok(Json(json!({
         "object": "organizationUserResetPasswordDetails",
@@ -3974,6 +4012,7 @@ async fn get_reset_password_details(
         "masterPasswordSalt": user.master_password_salt(),
         "resetPasswordKey": member.reset_password_key,
         "encryptedPrivateKey": org.private_key,
+        "v2UpgradeToken": v2_upgrade_token,
     })))
 }
 
