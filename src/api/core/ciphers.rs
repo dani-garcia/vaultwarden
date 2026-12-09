@@ -1827,7 +1827,6 @@ async fn post_attachment_v2(
 ) -> JsonResult {
     let data: AttachmentRequestData = data.into_inner();
 
-    // `adminRequest` picks the check, the administrative one still needs a member who may edit any collection
     let scope = CipherAccessScope::requested(data.admin_request);
 
     let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {

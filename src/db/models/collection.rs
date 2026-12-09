@@ -839,6 +839,7 @@ impl Collection {
     pub async fn is_coll_manageable_by_user(uuid: &CollectionId, user_uuid: &UserId, conn: &DbConn) -> bool {
         let uuid = uuid.to_string();
         let user_uuid = user_uuid.to_string();
+        let groups_enabled = CONFIG.org_groups_enabled();
         conn.run(move |conn| {
             collections::table
                 .left_join(
@@ -875,17 +876,16 @@ impl Collection {
                                 users_organizations::atype.eq_any(ORG_ADMIN_ATYPES), // Org admin or owner
                             ),
                         )
-                        .or(
-                            groups::access_all.eq(true), // access_all in groups
-                        )
-                        .or(
-                            // access via groups
-                            groups_users::users_organizations_uuid.eq(users_organizations::uuid).and(
-                                collections_groups::collections_uuid
-                                    .is_not_null()
-                                    .and(collections_groups::manage.eq(true)),
+                        .or(groups_enabled.into_sql::<diesel::sql_types::Bool>().and(
+                            groups::access_all.eq(true).or(
+                                // access via groups
+                                groups_users::users_organizations_uuid.eq(users_organizations::uuid).and(
+                                    collections_groups::collections_uuid
+                                        .is_not_null()
+                                        .and(collections_groups::manage.eq(true)),
+                                ),
                             ),
-                        ),
+                        )),
                 )
                 .count()
                 .first::<i64>(conn)

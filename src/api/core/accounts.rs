@@ -774,7 +774,10 @@ async fn post_set_password(data: Json<Value>, headers: Headers, conn: DbConn) ->
         }
     }
 
+    // Accepts without the invitation token, so only the ids `SSO_ONLY` invitation links carry (`mail::send_invite`)
     if let Some(identifier) = data.org_identifier
+        && CONFIG.sso_enabled()
+        && CONFIG.sso_only()
         && identifier != crate::sso::FAKE_SSO_IDENTIFIER
         && identifier != crate::api::admin::FAKE_ADMIN_UUID
     {
@@ -2579,7 +2582,7 @@ async fn put_auth_request(
         auth_request.response_device_id = Some(data.device_identifier.clone());
         auth_request.save(&conn).await?;
 
-        ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid).await;
+        ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid);
         nt.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, &headers.device, &conn).await;
 
         log_user_event(
