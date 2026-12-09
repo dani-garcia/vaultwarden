@@ -443,8 +443,8 @@ async fn get_org_collections_details(org_id: OrganizationId, headers: ManagerHea
         Membership::find_by_org(&org_id, &conn).await.into_iter().map(|m| (m.uuid, m.atype)).collect();
 
     // check if current user has full access to the organization (either directly or via any group)
-    let has_full_access_to_org = member.has_full_access()
-        || (CONFIG.org_groups_enabled() && GroupUser::has_full_access_by_member(&org_id, &member.uuid, &conn).await);
+    let has_full_access_to_org =
+        member.has_full_access() || GroupUser::has_full_access_by_member(&org_id, &member.uuid, &conn).await;
     // Manage users and Manage groups may read collection access details without editing collection metadata.
     let custom_collections = if member.has_type(MembershipType::Custom)
         && !member.can_view_all_collection_access_details()
@@ -478,8 +478,7 @@ async fn get_org_collections_details(org_id: OrganizationId, headers: ManagerHea
         // check whether the current user has access to the given collection
         let assigned = has_full_access_to_org
             || CollectionUser::has_access_to_collection_by_user(&col.uuid, &member.user_uuid, &conn).await
-            || (CONFIG.org_groups_enabled()
-                && GroupUser::has_access_to_collection_by_member(&col.uuid, &member.uuid, &conn).await);
+            || GroupUser::has_access_to_collection_by_member(&col.uuid, &member.uuid, &conn).await;
 
         // If the user is a manager, and is not assigned to this collection, skip this and continue with the next collection
         let listed = if member.has_type(MembershipType::Custom) {
@@ -504,15 +503,11 @@ async fn get_org_collections_details(org_id: OrganizationId, headers: ManagerHea
         users.extend_from_slice(&manage_all_members);
 
         // get the group details for the given collection
-        let groups: Vec<Value> = if CONFIG.org_groups_enabled() {
-            CollectionGroup::find_by_collection(&col.uuid, &conn)
-                .await
-                .iter()
-                .map(CollectionGroup::to_json_details_for_group)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let groups: Vec<Value> = CollectionGroup::find_by_collection(&col.uuid, &conn)
+            .await
+            .iter()
+            .map(CollectionGroup::to_json_details_for_group)
+            .collect();
 
         let mut json_object = col.to_json_details(&headers.user.uuid, None, &conn).await;
         json_object["assigned"] = json!(assigned);
@@ -891,17 +886,11 @@ async fn get_org_collection_detail(
                 err!("Collection is not owned by organization")
             }
 
-            let groups: Vec<Value> = if CONFIG.org_groups_enabled() {
-                CollectionGroup::find_by_collection(&collection.uuid, &conn)
-                    .await
-                    .iter()
-                    .map(CollectionGroup::to_json_details_for_group)
-                    .collect()
-            } else {
-                // The Bitwarden clients seem to call this API regardless of whether groups are enabled,
-                // so just act as if there are no groups.
-                Vec::new()
-            };
+            let groups: Vec<Value> = CollectionGroup::find_by_collection(&collection.uuid, &conn)
+                .await
+                .iter()
+                .map(CollectionGroup::to_json_details_for_group)
+                .collect();
 
             // Generate a HashMap to get the correct MembershipType per user to determine the manage permission
             // We use the uuid instead of the user_uuid here, since that is what is used in CollectionUser
@@ -3161,8 +3150,7 @@ async fn get_groups_data(
     // can load it to assign groups.
     // A group with access to all collections gives a Custom member access to them, but not to the Admin Console.
     let has_full_access = headers.membership.has_full_access()
-        || (CONFIG.org_groups_enabled()
-            && !headers.membership.has_type(MembershipType::Custom)
+        || (!headers.membership.has_type(MembershipType::Custom)
             && GroupUser::has_full_access_by_member(&org_id, &headers.membership.uuid, &conn).await);
     let allowed = if details {
         has_full_access
@@ -3187,28 +3175,21 @@ async fn get_groups_data(
         err_code!("Resource not found.", "User does not have access", Status::NotFound.code);
     }
 
-    let groups: Vec<Value> = if CONFIG.org_groups_enabled() {
-        let groups = Group::find_by_organization(&org_id, &conn).await;
-        let mut groups_json = Vec::with_capacity(groups.len());
+    let groups = Group::find_by_organization(&org_id, &conn).await;
+    let mut groups_json = Vec::with_capacity(groups.len());
 
-        if details {
-            for g in groups {
-                groups_json.push(g.to_json_details(&conn).await);
-            }
-        } else {
-            for g in groups {
-                groups_json.push(g.to_json());
-            }
+    if details {
+        for g in groups {
+            groups_json.push(g.to_json_details(&conn).await);
         }
-        groups_json
     } else {
-        // The Bitwarden clients seem to call this API regardless of whether groups are enabled,
-        // so just act as if there are no groups.
-        Vec::new()
-    };
+        for g in groups {
+            groups_json.push(g.to_json());
+        }
+    }
 
     Ok(Json(json!({
-        "data": groups,
+        "data": groups_json,
         "object": "list",
         "continuationToken": null,
     })))
@@ -3305,9 +3286,6 @@ async fn post_groups(
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
     }
-    if !CONFIG.org_groups_enabled() {
-        err!("Group support is disabled");
-    }
 
     let mut group_request = data.into_inner();
     // Only Owners and Admins may give a group the legacy access to all collections or a Directory Connector id
@@ -3343,9 +3321,6 @@ async fn put_group(
 ) -> JsonResult {
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
-    }
-    if !CONFIG.org_groups_enabled() {
-        err!("Group support is disabled");
     }
 
     let Some(group) = Group::find_by_uuid_and_org(&group_id, &org_id, &conn).await else {
@@ -3427,9 +3402,6 @@ async fn get_group_details(
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
     }
-    if !CONFIG.org_groups_enabled() {
-        err!("Group support is disabled");
-    }
 
     let Some(group) = Group::find_by_uuid_and_org(&group_id, &org_id, &conn).await else {
         err!("Group not found", "Group uuid is invalid or does not belong to the organization")
@@ -3456,9 +3428,6 @@ async fn delete_group_impl(
 ) -> EmptyResult {
     if org_id != &headers.org_id {
         err!("Organization not found", "Organization id's do not match");
-    }
-    if !CONFIG.org_groups_enabled() {
-        err!("Group support is disabled");
     }
 
     let Some(group) = Group::find_by_uuid_and_org(group_id, org_id, conn).await else {
@@ -3489,9 +3458,6 @@ async fn bulk_delete_groups(
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
     }
-    if !CONFIG.org_groups_enabled() {
-        err!("Group support is disabled");
-    }
 
     let data: BulkGroupIds = data.into_inner();
 
@@ -3511,9 +3477,6 @@ async fn get_group(
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
     }
-    if !CONFIG.org_groups_enabled() {
-        err!("Group support is disabled");
-    }
 
     let Some(group) = Group::find_by_uuid_and_org(&group_id, &org_id, &conn).await else {
         err!("Group not found", "Group uuid is invalid or does not belong to the organization")
@@ -3531,9 +3494,6 @@ async fn get_group_members(
 ) -> JsonResult {
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
-    }
-    if !CONFIG.org_groups_enabled() {
-        err!("Group support is disabled");
     }
 
     if Group::find_by_uuid_and_org(&group_id, &org_id, &conn).await.is_none() {

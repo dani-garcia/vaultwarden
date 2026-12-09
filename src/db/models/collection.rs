@@ -10,7 +10,6 @@ use serde_json::Value;
 use tokio::time::{Duration, sleep};
 
 use crate::{
-    CONFIG,
     api::EmptyResult,
     db::{
         DbConn,
@@ -204,9 +203,8 @@ impl Collection {
         member.has_status(MembershipStatus::Confirmed)
             && (member.has_full_access()
                 || CollectionUser::has_access_to_collection_by_user(col_id, &member.user_uuid, conn).await
-                || (CONFIG.org_groups_enabled()
-                    && (GroupUser::has_full_access_by_member(&member.org_uuid, &member.uuid, conn).await
-                        || GroupUser::has_access_to_collection_by_member(col_id, &member.uuid, conn).await)))
+                || GroupUser::has_full_access_by_member(&member.org_uuid, &member.uuid, conn).await
+                || GroupUser::has_access_to_collection_by_member(col_id, &member.uuid, conn).await)
     }
 }
 
@@ -289,83 +287,54 @@ impl Collection {
     }
 
     pub async fn find_by_user_uuid(user_uuid: UserId, conn: &DbConn) -> Vec<Self> {
-        if CONFIG.org_groups_enabled() {
-            conn.run(move |conn| {
-                collections::table
-                    .left_join(
-                        users_collections::table.on(users_collections::collection_uuid
-                            .eq(collections::uuid)
-                            .and(users_collections::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .left_join(
-                        users_organizations::table.on(collections::org_uuid
-                            .eq(users_organizations::org_uuid)
-                            .and(users_organizations::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .left_join(
-                        groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)),
-                    )
-                    .left_join(
-                        groups::table.on(groups::uuid
-                            .eq(groups_users::groups_uuid)
-                            .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
-                    )
-                    .left_join(
-                        collections_groups::table.on(collections_groups::groups_uuid
-                            .eq(groups_users::groups_uuid)
-                            .and(collections_groups::collections_uuid.eq(collections::uuid))),
-                    )
-                    .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                    .filter(
-                        users_collections::user_uuid
-                            .eq(user_uuid)
-                            // access_all never reaches another member's My Items collection
-                            .or(
-                                // Directly accessed collection
-                                users_organizations::access_all.eq(true).and(collections::default_user_uuid.is_null()), // access_all in Organization
-                            )
-                            .or(
-                                groups::access_all.eq(true).and(collections::default_user_uuid.is_null()), // access_all in groups
-                            )
-                            .or(
-                                // access via groups
-                                groups_users::users_organizations_uuid
-                                    .eq(users_organizations::uuid)
-                                    .and(collections_groups::collections_uuid.is_not_null()),
-                            ),
-                    )
-                    .select(collections::all_columns)
-                    .distinct()
-                    .load::<Self>(conn)
-                    .expect("Error loading collections")
-            })
-            .await
-        } else {
-            conn.run(move |conn| {
-                collections::table
-                    .left_join(
-                        users_collections::table.on(users_collections::collection_uuid
-                            .eq(collections::uuid)
-                            .and(users_collections::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .left_join(
-                        users_organizations::table.on(collections::org_uuid
-                            .eq(users_organizations::org_uuid)
-                            .and(users_organizations::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                    .filter(users_collections::user_uuid.eq(user_uuid).or(
-                        // Directly accessed collection
-                        // access_all in Organization, which never reaches another member's My Items collection
-                        users_organizations::access_all.eq(true).and(collections::default_user_uuid.is_null()),
-                    ))
-                    .select(collections::all_columns)
-                    .distinct()
-                    .load::<Self>(conn)
-                    .expect("Error loading collections")
-            })
-            .await
-        }
+        conn.run(move |conn| {
+            collections::table
+                .left_join(
+                    users_collections::table.on(users_collections::collection_uuid
+                        .eq(collections::uuid)
+                        .and(users_collections::user_uuid.eq(user_uuid.clone()))),
+                )
+                .left_join(
+                    users_organizations::table.on(collections::org_uuid
+                        .eq(users_organizations::org_uuid)
+                        .and(users_organizations::user_uuid.eq(user_uuid.clone()))),
+                )
+                .left_join(groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)))
+                .left_join(
+                    groups::table.on(groups::uuid
+                        .eq(groups_users::groups_uuid)
+                        .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
+                )
+                .left_join(
+                    collections_groups::table.on(collections_groups::groups_uuid
+                        .eq(groups_users::groups_uuid)
+                        .and(collections_groups::collections_uuid.eq(collections::uuid))),
+                )
+                .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                .filter(
+                    users_collections::user_uuid
+                        .eq(user_uuid)
+                        // access_all never reaches another member's My Items collection
+                        .or(
+                            // Directly accessed collection
+                            users_organizations::access_all.eq(true).and(collections::default_user_uuid.is_null()), // access_all in Organization
+                        )
+                        .or(
+                            groups::access_all.eq(true).and(collections::default_user_uuid.is_null()), // access_all in groups
+                        )
+                        .or(
+                            // access via groups
+                            groups_users::users_organizations_uuid
+                                .eq(users_organizations::uuid)
+                                .and(collections_groups::collections_uuid.is_not_null()),
+                        ),
+                )
+                .select(collections::all_columns)
+                .distinct()
+                .load::<Self>(conn)
+                .expect("Error loading collections")
+        })
+        .await
     }
 
     pub async fn find_by_organization_and_user_uuid(
@@ -606,87 +575,56 @@ impl Collection {
     }
 
     pub async fn find_by_uuid_and_user(uuid: &CollectionId, user_uuid: UserId, conn: &DbConn) -> Option<Self> {
-        if CONFIG.org_groups_enabled() {
-            conn.run(move |conn| {
-                collections::table
-                    .left_join(
-                        users_collections::table.on(users_collections::collection_uuid
-                            .eq(collections::uuid)
-                            .and(users_collections::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .left_join(
-                        users_organizations::table.on(collections::org_uuid
-                            .eq(users_organizations::org_uuid)
-                            .and(users_organizations::user_uuid.eq(user_uuid))),
-                    )
-                    .left_join(
-                        groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)),
-                    )
-                    .left_join(
-                        groups::table.on(groups::uuid
-                            .eq(groups_users::groups_uuid)
-                            .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
-                    )
-                    .left_join(
-                        collections_groups::table.on(collections_groups::groups_uuid
-                            .eq(groups_users::groups_uuid)
-                            .and(collections_groups::collections_uuid.eq(collections::uuid))),
-                    )
-                    .filter(collections::uuid.eq(uuid))
-                    .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                    .filter(
-                        users_collections::collection_uuid
-                            .eq(uuid)
-                            .or(
-                                // Directly accessed collection
-                                users_organizations::access_all.eq(true).or(
-                                    // access_all in Organization
-                                    users_organizations::atype.eq_any(ORG_ADMIN_ATYPES), // Org admin or owner
-                                ),
-                            )
-                            .or(
-                                groups::access_all.eq(true), // access_all in groups
-                            )
-                            .or(
-                                // access via groups
-                                groups_users::users_organizations_uuid
-                                    .eq(users_organizations::uuid)
-                                    .and(collections_groups::collections_uuid.is_not_null()),
+        conn.run(move |conn| {
+            collections::table
+                .left_join(
+                    users_collections::table.on(users_collections::collection_uuid
+                        .eq(collections::uuid)
+                        .and(users_collections::user_uuid.eq(user_uuid.clone()))),
+                )
+                .left_join(
+                    users_organizations::table.on(collections::org_uuid
+                        .eq(users_organizations::org_uuid)
+                        .and(users_organizations::user_uuid.eq(user_uuid))),
+                )
+                .left_join(groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)))
+                .left_join(
+                    groups::table.on(groups::uuid
+                        .eq(groups_users::groups_uuid)
+                        .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
+                )
+                .left_join(
+                    collections_groups::table.on(collections_groups::groups_uuid
+                        .eq(groups_users::groups_uuid)
+                        .and(collections_groups::collections_uuid.eq(collections::uuid))),
+                )
+                .filter(collections::uuid.eq(uuid))
+                .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                .filter(
+                    users_collections::collection_uuid
+                        .eq(uuid)
+                        .or(
+                            // Directly accessed collection
+                            users_organizations::access_all.eq(true).or(
+                                // access_all in Organization
+                                users_organizations::atype.eq_any(ORG_ADMIN_ATYPES), // Org admin or owner
                             ),
-                    )
-                    .select(collections::all_columns)
-                    .first::<Self>(conn)
-                    .ok()
-            })
-            .await
-        } else {
-            conn.run(move |conn| {
-                collections::table
-                    .left_join(
-                        users_collections::table.on(users_collections::collection_uuid
-                            .eq(collections::uuid)
-                            .and(users_collections::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .left_join(
-                        users_organizations::table.on(collections::org_uuid
-                            .eq(users_organizations::org_uuid)
-                            .and(users_organizations::user_uuid.eq(user_uuid))),
-                    )
-                    .filter(collections::uuid.eq(uuid))
-                    .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                    .filter(users_collections::collection_uuid.eq(uuid).or(
-                        // Directly accessed collection
-                        users_organizations::access_all.eq(true).or(
-                            // access_all in Organization
-                            users_organizations::atype.eq_any(ORG_ADMIN_ATYPES), // Org admin or owner
+                        )
+                        .or(
+                            groups::access_all.eq(true), // access_all in groups
+                        )
+                        .or(
+                            // access via groups
+                            groups_users::users_organizations_uuid
+                                .eq(users_organizations::uuid)
+                                .and(collections_groups::collections_uuid.is_not_null()),
                         ),
-                    ))
-                    .select(collections::all_columns)
-                    .first::<Self>(conn)
-                    .ok()
-            })
-            .await
-        }
+                )
+                .select(collections::all_columns)
+                .first::<Self>(conn)
+                .ok()
+        })
+        .await
     }
 
     pub async fn is_writable_by_user(&self, user_uuid: &UserId, conn: &DbConn) -> bool {
@@ -697,84 +635,50 @@ impl Collection {
                 && Membership::find_confirmed_by_user_and_org(user_uuid, &self.org_uuid, conn).await.is_some();
         }
         let user_uuid = user_uuid.to_string();
-        if CONFIG.org_groups_enabled() {
-            conn.run(move |conn| {
-                collections::table
-                    .filter(collections::uuid.eq(&self.uuid))
-                    .inner_join(
-                        users_organizations::table.on(collections::org_uuid
-                            .eq(users_organizations::org_uuid)
-                            .and(users_organizations::user_uuid.eq(user_uuid.clone()))
-                            .and(users_organizations::status.eq(MembershipStatus::Confirmed as i32))),
-                    )
-                    .left_join(
-                        users_collections::table.on(users_collections::collection_uuid
-                            .eq(collections::uuid)
-                            .and(users_collections::user_uuid.eq(user_uuid))),
-                    )
-                    .left_join(
-                        groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)),
-                    )
-                    .left_join(
-                        groups::table.on(groups::uuid
-                            .eq(groups_users::groups_uuid)
-                            .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
-                    )
-                    .left_join(
-                        collections_groups::table.on(collections_groups::groups_uuid
-                            .eq(groups_users::groups_uuid)
-                            .and(collections_groups::collections_uuid.eq(collections::uuid))),
-                    )
-                    .filter(
-                        users_organizations::atype
-                            .eq_any(ORG_ADMIN_ATYPES) // Org admin or owner
-                            .or(users_organizations::access_all.eq(true)) // access_all via membership
-                            .or(users_collections::collection_uuid
-                                .eq(&self.uuid) // write access given to collection
-                                .and(users_collections::read_only.eq(false)))
-                            .or(groups::access_all.eq(true)) // access_all via group
-                            .or(collections_groups::collections_uuid
-                                .is_not_null() // write access given via group
-                                .and(collections_groups::read_only.eq(false))),
-                    )
-                    .count()
-                    .first::<i64>(conn)
-                    .ok()
-                    .unwrap_or(0)
-                    != 0
-            })
-            .await
-        } else {
-            conn.run(move |conn| {
-                collections::table
-                    .filter(collections::uuid.eq(&self.uuid))
-                    .inner_join(
-                        users_organizations::table.on(collections::org_uuid
-                            .eq(users_organizations::org_uuid)
-                            .and(users_organizations::user_uuid.eq(user_uuid.clone()))
-                            .and(users_organizations::status.eq(MembershipStatus::Confirmed as i32))),
-                    )
-                    .left_join(
-                        users_collections::table.on(users_collections::collection_uuid
-                            .eq(collections::uuid)
-                            .and(users_collections::user_uuid.eq(user_uuid))),
-                    )
-                    .filter(
-                        users_organizations::atype
-                            .eq_any(ORG_ADMIN_ATYPES) // Org admin or owner
-                            .or(users_organizations::access_all.eq(true)) // access_all via membership
-                            .or(users_collections::collection_uuid
-                                .eq(&self.uuid) // write access given to collection
-                                .and(users_collections::read_only.eq(false))),
-                    )
-                    .count()
-                    .first::<i64>(conn)
-                    .ok()
-                    .unwrap_or(0)
-                    != 0
-            })
-            .await
-        }
+        conn.run(move |conn| {
+            collections::table
+                .filter(collections::uuid.eq(&self.uuid))
+                .inner_join(
+                    users_organizations::table.on(collections::org_uuid
+                        .eq(users_organizations::org_uuid)
+                        .and(users_organizations::user_uuid.eq(user_uuid.clone()))
+                        .and(users_organizations::status.eq(MembershipStatus::Confirmed as i32))),
+                )
+                .left_join(
+                    users_collections::table.on(users_collections::collection_uuid
+                        .eq(collections::uuid)
+                        .and(users_collections::user_uuid.eq(user_uuid))),
+                )
+                .left_join(groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)))
+                .left_join(
+                    groups::table.on(groups::uuid
+                        .eq(groups_users::groups_uuid)
+                        .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
+                )
+                .left_join(
+                    collections_groups::table.on(collections_groups::groups_uuid
+                        .eq(groups_users::groups_uuid)
+                        .and(collections_groups::collections_uuid.eq(collections::uuid))),
+                )
+                .filter(
+                    users_organizations::atype
+                        .eq_any(ORG_ADMIN_ATYPES) // Org admin or owner
+                        .or(users_organizations::access_all.eq(true)) // access_all via membership
+                        .or(users_collections::collection_uuid
+                            .eq(&self.uuid) // write access given to collection
+                            .and(users_collections::read_only.eq(false)))
+                        .or(groups::access_all.eq(true)) // access_all via group
+                        .or(collections_groups::collections_uuid
+                            .is_not_null() // write access given via group
+                            .and(collections_groups::read_only.eq(false))),
+                )
+                .count()
+                .first::<i64>(conn)
+                .ok()
+                .unwrap_or(0)
+                != 0
+        })
+        .await
     }
 
     pub async fn hide_passwords_for_user(&self, user_uuid: &UserId, conn: &DbConn) -> bool {
@@ -839,7 +743,6 @@ impl Collection {
     pub async fn is_coll_manageable_by_user(uuid: &CollectionId, user_uuid: &UserId, conn: &DbConn) -> bool {
         let uuid = uuid.to_string();
         let user_uuid = user_uuid.to_string();
-        let groups_enabled = CONFIG.org_groups_enabled();
         conn.run(move |conn| {
             collections::table
                 .left_join(
@@ -876,14 +779,12 @@ impl Collection {
                                 users_organizations::atype.eq_any(ORG_ADMIN_ATYPES), // Org admin or owner
                             ),
                         )
-                        .or(groups_enabled.into_sql::<diesel::sql_types::Bool>().and(
-                            groups::access_all.eq(true).or(
-                                // access via groups
-                                groups_users::users_organizations_uuid.eq(users_organizations::uuid).and(
-                                    collections_groups::collections_uuid
-                                        .is_not_null()
-                                        .and(collections_groups::manage.eq(true)),
-                                ),
+                        .or(groups::access_all.eq(true).or(
+                            // access via groups
+                            groups_users::users_organizations_uuid.eq(users_organizations::uuid).and(
+                                collections_groups::collections_uuid
+                                    .is_not_null()
+                                    .and(collections_groups::manage.eq(true)),
                             ),
                         )),
                 )
@@ -923,7 +824,6 @@ impl Collection {
     ) -> Vec<CollectionId> {
         let org_uuid = org_uuid.to_string();
         let user_uuid = user_uuid.to_string();
-        let groups_enabled = CONFIG.org_groups_enabled();
         conn.run(move |conn| {
             collections::table
                 .left_join(
@@ -950,8 +850,7 @@ impl Collection {
                     users_collections::manage.eq(true).or(users_collections::user_uuid
                         .is_null()
                         .or(users_organizations::atype.eq(MembershipType::Manager as i32))
-                        .and(collections_groups::manage.eq(true))
-                        .and::<_, diesel::sql_types::Bool>(groups_enabled)),
+                        .and(collections_groups::manage.eq(true))),
                 )
                 .select(collections::uuid)
                 .distinct()

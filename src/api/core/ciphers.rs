@@ -2949,7 +2949,7 @@ impl CipherSyncData {
             .collect();
 
         // Generate a HashMap with the collections_uuid as key and the CollectionGroup record
-        let user_collections_groups: HashMap<CollectionId, CollectionGroup> = if CONFIG.org_groups_enabled() {
+        let user_collections_groups: HashMap<CollectionId, CollectionGroup> =
             CollectionGroup::find_by_user(user_id, conn).await.into_iter().fold(
                 HashMap::new(),
                 |mut combined_permissions, cg| {
@@ -2964,17 +2964,11 @@ impl CipherSyncData {
                         .or_insert(cg);
                     combined_permissions
                 },
-            )
-        } else {
-            HashMap::new()
-        };
+            );
 
         // Get all organizations that the given user has full access to via group assignment
-        let user_group_full_access_for_organizations: HashSet<OrganizationId> = if CONFIG.org_groups_enabled() {
-            Group::get_orgs_by_user_with_full_access(user_id, conn).await.into_iter().collect()
-        } else {
-            HashSet::new()
-        };
+        let user_group_full_access_for_organizations: HashSet<OrganizationId> =
+            Group::get_orgs_by_user_with_full_access(user_id, conn).await.into_iter().collect();
 
         // Only organization-wide access has to leave out the items stored only in a member's My Items, and only
         // the user's vault checks the access restrictions at all

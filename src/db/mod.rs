@@ -816,7 +816,7 @@ pub mod test_db {
             for status in [2, 1, -3, -126] {
                 member.status = status;
                 member.save(&conn).await.unwrap();
-                let allowed = status == 2 && crate::CONFIG.org_groups_enabled();
+                let allowed = status == 2;
                 assert_eq!(custom_member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await, allowed);
                 let sync = CipherSyncData::new(&user.uuid, CipherSyncType::User, &conn).await;
                 for cached in [None, Some(&sync)] {

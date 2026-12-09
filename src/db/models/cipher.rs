@@ -557,12 +557,9 @@ impl Cipher {
 
                     // users having access to the collection
                     let mut collection_users = Membership::find_by_cipher_and_org(&self.uuid, org_uuid, conn).await;
-                    if CONFIG.org_groups_enabled() {
-                        // members of a group having access to the collection
-                        let group_users =
-                            Membership::find_by_cipher_and_org_with_group(&self.uuid, org_uuid, conn).await;
-                        collection_users.extend(group_users);
-                    }
+                    // members of a group having access to the collection
+                    let group_users = Membership::find_by_cipher_and_org_with_group(&self.uuid, org_uuid, conn).await;
+                    collection_users.extend(group_users);
                     for member in collection_users {
                         User::update_uuid_revision(&member.user_uuid, conn).await;
                         user_uuids.push(member.user_uuid.clone());
@@ -758,9 +755,6 @@ impl Cipher {
         cipher_sync_data: Option<&CipherSyncData>,
         conn: &DbConn,
     ) -> bool {
-        if !CONFIG.org_groups_enabled() {
-            return false;
-        }
         if let Some(ref org_uuid) = self.organization_uuid {
             if let Some(cipher_sync_data) = cipher_sync_data {
                 return cipher_sync_data.user_group_full_access_for_organizations.contains(org_uuid);
@@ -893,9 +887,6 @@ impl Cipher {
     }
 
     async fn get_group_collections_access_flags(&self, user_uuid: &UserId, conn: &DbConn) -> Vec<(bool, bool, bool)> {
-        if !CONFIG.org_groups_enabled() {
-            return Vec::new();
-        }
         conn.run(move |conn| {
             ciphers::table
                 .filter(ciphers::uuid.eq(&self.uuid))
@@ -1029,99 +1020,57 @@ impl Cipher {
         conn: &DbConn,
     ) -> Vec<Self> {
         // access_all and admin rights don't reach the items stored only in another member's My Items collection
-        if CONFIG.org_groups_enabled() {
-            conn.run(move |conn| {
-                let mut query = ciphers::table
-                    .left_join(ciphers_collections::table.on(ciphers::uuid.eq(ciphers_collections::cipher_uuid)))
-                    .left_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
-                    .left_join(
-                        users_organizations::table.on(ciphers::organization_uuid
-                            .eq(users_organizations::org_uuid.nullable())
-                            .and(users_organizations::user_uuid.eq(user_uuid))
-                            .and(users_organizations::status.eq(MembershipStatus::Confirmed as i32))),
-                    )
-                    .left_join(
-                        users_collections::table.on(ciphers_collections::collection_uuid
-                            .eq(users_collections::collection_uuid)
-                            // Ensure that users_collections::user_uuid is NULL for unconfirmed users.
-                            .and(users_organizations::user_uuid.eq(users_collections::user_uuid))),
-                    )
-                    .left_join(
-                        groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)),
-                    )
-                    .left_join(
-                        groups::table.on(groups::uuid
-                            .eq(groups_users::groups_uuid)
-                            // Ensure that group and membership belong to the same org
-                            .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
-                    )
-                    .left_join(
-                        collections_groups::table.on(collections_groups::collections_uuid
-                            .eq(ciphers_collections::collection_uuid)
-                            .and(collections_groups::groups_uuid.eq(groups::uuid))),
-                    )
-                    .filter(ciphers::user_uuid.eq(user_uuid)) // Cipher owner
-                    .or_filter(users_organizations::access_all.eq(true).and(collections::default_user_uuid.is_null())) // access_all in org
-                    .or_filter(users_collections::user_uuid.eq(user_uuid)) // Access to collection
-                    .or_filter(groups::access_all.eq(true).and(collections::default_user_uuid.is_null())) // Access via groups
-                    .or_filter(collections_groups::collections_uuid.is_not_null()) // Access via groups
-                    .into_boxed();
+        conn.run(move |conn| {
+            let mut query = ciphers::table
+                .left_join(ciphers_collections::table.on(ciphers::uuid.eq(ciphers_collections::cipher_uuid)))
+                .left_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
+                .left_join(
+                    users_organizations::table.on(ciphers::organization_uuid
+                        .eq(users_organizations::org_uuid.nullable())
+                        .and(users_organizations::user_uuid.eq(user_uuid))
+                        .and(users_organizations::status.eq(MembershipStatus::Confirmed as i32))),
+                )
+                .left_join(
+                    users_collections::table.on(ciphers_collections::collection_uuid
+                        .eq(users_collections::collection_uuid)
+                        // Ensure that users_collections::user_uuid is NULL for unconfirmed users.
+                        .and(users_organizations::user_uuid.eq(users_collections::user_uuid))),
+                )
+                .left_join(groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)))
+                .left_join(
+                    groups::table.on(groups::uuid
+                        .eq(groups_users::groups_uuid)
+                        // Ensure that group and membership belong to the same org
+                        .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
+                )
+                .left_join(
+                    collections_groups::table.on(collections_groups::collections_uuid
+                        .eq(ciphers_collections::collection_uuid)
+                        .and(collections_groups::groups_uuid.eq(groups::uuid))),
+                )
+                .filter(ciphers::user_uuid.eq(user_uuid)) // Cipher owner
+                .or_filter(users_organizations::access_all.eq(true).and(collections::default_user_uuid.is_null())) // access_all in org
+                .or_filter(users_collections::user_uuid.eq(user_uuid)) // Access to collection
+                .or_filter(groups::access_all.eq(true).and(collections::default_user_uuid.is_null())) // Access via groups
+                .or_filter(collections_groups::collections_uuid.is_not_null()) // Access via groups
+                .into_boxed();
 
-                if !visible_only {
-                    query = query.or_filter(
-                        users_organizations::atype
-                            .eq_any(ORG_ADMIN_ATYPES) // Org admin/owner
-                            .and(collections::default_user_uuid.is_null()),
-                    );
-                }
+            if !visible_only {
+                query = query.or_filter(
+                    users_organizations::atype
+                        .eq_any(ORG_ADMIN_ATYPES) // Org admin/owner
+                        .and(collections::default_user_uuid.is_null()),
+                );
+            }
 
-                // Only filter for one specific cipher
-                if !cipher_uuids.is_empty() {
-                    query = query.filter(ciphers::uuid.eq_any(cipher_uuids));
-                }
+            // Only filter for one specific cipher
+            if !cipher_uuids.is_empty() {
+                query = query.filter(ciphers::uuid.eq_any(cipher_uuids));
+            }
 
-                query.select(ciphers::all_columns).distinct().load::<Self>(conn).expect("Error loading ciphers")
-            })
-            .await
-        } else {
-            conn.run(move |conn| {
-                let mut query = ciphers::table
-                    .left_join(ciphers_collections::table.on(ciphers::uuid.eq(ciphers_collections::cipher_uuid)))
-                    .left_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
-                    .left_join(
-                        users_organizations::table.on(ciphers::organization_uuid
-                            .eq(users_organizations::org_uuid.nullable())
-                            .and(users_organizations::user_uuid.eq(user_uuid))
-                            .and(users_organizations::status.eq(MembershipStatus::Confirmed as i32))),
-                    )
-                    .left_join(
-                        users_collections::table.on(ciphers_collections::collection_uuid
-                            .eq(users_collections::collection_uuid)
-                            // Ensure that users_collections::user_uuid is NULL for unconfirmed users.
-                            .and(users_organizations::user_uuid.eq(users_collections::user_uuid))),
-                    )
-                    .filter(ciphers::user_uuid.eq(user_uuid)) // Cipher owner
-                    .or_filter(users_organizations::access_all.eq(true).and(collections::default_user_uuid.is_null())) // access_all in org
-                    .or_filter(users_collections::user_uuid.eq(user_uuid)) // Access to collection
-                    .into_boxed();
-
-                if !visible_only {
-                    query = query.or_filter(
-                        users_organizations::atype
-                            .eq_any(ORG_ADMIN_ATYPES) // Org admin/owner
-                            .and(collections::default_user_uuid.is_null()),
-                    );
-                }
-
-                // Only filter for one specific cipher
-                if !cipher_uuids.is_empty() {
-                    query = query.filter(ciphers::uuid.eq_any(cipher_uuids));
-                }
-
-                query.select(ciphers::all_columns).distinct().load::<Self>(conn).expect("Error loading ciphers")
-            })
-            .await
-        }
+            query.select(ciphers::all_columns).distinct().load::<Self>(conn).expect("Error loading ciphers")
+        })
+        .await
     }
 
     // Find all ciphers visible to the specified user.
@@ -1209,82 +1158,49 @@ impl Cipher {
     }
 
     pub async fn get_collections(&self, user_uuid: UserId, conn: &DbConn) -> Vec<CollectionId> {
-        if CONFIG.org_groups_enabled() {
-            conn.run(move |conn| {
-                ciphers_collections::table
-                    .filter(ciphers_collections::cipher_uuid.eq(&self.uuid))
-                    .inner_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
-                    .left_join(
-                        users_organizations::table.on(users_organizations::org_uuid
-                            .eq(collections::org_uuid)
-                            .and(users_organizations::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .left_join(
-                        users_collections::table.on(users_collections::collection_uuid
-                            .eq(ciphers_collections::collection_uuid)
-                            .and(users_collections::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .left_join(
-                        groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)),
-                    )
-                    .left_join(
-                        groups::table.on(groups::uuid
-                            .eq(groups_users::groups_uuid)
-                            .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
-                    )
-                    .left_join(
-                        collections_groups::table.on(collections_groups::collections_uuid
-                            .eq(ciphers_collections::collection_uuid)
-                            .and(collections_groups::groups_uuid.eq(groups::uuid))),
-                    )
-                    .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                    .filter(
-                        users_organizations::access_all
-                            .eq(true) // User has access all
-                            .and(collections::default_user_uuid.is_null())
-                            .or(users_collections::user_uuid
-                                .eq(user_uuid) // User has access to collection
-                                .and(users_collections::read_only.eq(false)))
-                            .or(groups::access_all.eq(true).and(collections::default_user_uuid.is_null())) // Access via groups
-                            .or(collections_groups::collections_uuid
-                                .is_not_null() // Access via groups
-                                .and(collections_groups::read_only.eq(false))),
-                    )
-                    .select(ciphers_collections::collection_uuid)
-                    .load::<CollectionId>(conn)
-                    .unwrap_or_default()
-            })
-            .await
-        } else {
-            conn.run(move |conn| {
-                ciphers_collections::table
-                    .filter(ciphers_collections::cipher_uuid.eq(&self.uuid))
-                    .inner_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
-                    .inner_join(
-                        users_organizations::table.on(users_organizations::org_uuid
-                            .eq(collections::org_uuid)
-                            .and(users_organizations::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .left_join(
-                        users_collections::table.on(users_collections::collection_uuid
-                            .eq(ciphers_collections::collection_uuid)
-                            .and(users_collections::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                    .filter(
-                        users_organizations::access_all
-                            .eq(true) // User has access all
-                            .and(collections::default_user_uuid.is_null())
-                            .or(users_collections::user_uuid
-                                .eq(user_uuid) // User has access to collection
-                                .and(users_collections::read_only.eq(false))),
-                    )
-                    .select(ciphers_collections::collection_uuid)
-                    .load::<CollectionId>(conn)
-                    .unwrap_or_default()
-            })
-            .await
-        }
+        conn.run(move |conn| {
+            ciphers_collections::table
+                .filter(ciphers_collections::cipher_uuid.eq(&self.uuid))
+                .inner_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
+                .left_join(
+                    users_organizations::table.on(users_organizations::org_uuid
+                        .eq(collections::org_uuid)
+                        .and(users_organizations::user_uuid.eq(user_uuid.clone()))),
+                )
+                .left_join(
+                    users_collections::table.on(users_collections::collection_uuid
+                        .eq(ciphers_collections::collection_uuid)
+                        .and(users_collections::user_uuid.eq(user_uuid.clone()))),
+                )
+                .left_join(groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)))
+                .left_join(
+                    groups::table.on(groups::uuid
+                        .eq(groups_users::groups_uuid)
+                        .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
+                )
+                .left_join(
+                    collections_groups::table.on(collections_groups::collections_uuid
+                        .eq(ciphers_collections::collection_uuid)
+                        .and(collections_groups::groups_uuid.eq(groups::uuid))),
+                )
+                .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                .filter(
+                    users_organizations::access_all
+                        .eq(true) // User has access all
+                        .and(collections::default_user_uuid.is_null())
+                        .or(users_collections::user_uuid
+                            .eq(user_uuid) // User has access to collection
+                            .and(users_collections::read_only.eq(false)))
+                        .or(groups::access_all.eq(true).and(collections::default_user_uuid.is_null())) // Access via groups
+                        .or(collections_groups::collections_uuid
+                            .is_not_null() // Access via groups
+                            .and(collections_groups::read_only.eq(false))),
+                )
+                .select(ciphers_collections::collection_uuid)
+                .load::<CollectionId>(conn)
+                .unwrap_or_default()
+        })
+        .await
     }
 
     /// The cipher's collections the user sees it in, whatever they may do there: its `collectionIds` in the user's
@@ -1304,94 +1220,55 @@ impl Cipher {
         scope: CipherAccessScope,
         conn: &DbConn,
     ) -> Vec<CollectionId> {
-        if CONFIG.org_groups_enabled() {
-            conn.run(move |conn| {
-                ciphers_collections::table
-                    .filter(ciphers_collections::cipher_uuid.eq(&self.uuid))
-                    .inner_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
-                    .left_join(
-                        users_organizations::table.on(users_organizations::org_uuid
-                            .eq(collections::org_uuid)
-                            .and(users_organizations::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .left_join(
-                        users_collections::table.on(users_collections::collection_uuid
-                            .eq(ciphers_collections::collection_uuid)
-                            .and(users_collections::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .left_join(
-                        groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)),
-                    )
-                    .left_join(
-                        groups::table.on(groups::uuid
-                            .eq(groups_users::groups_uuid)
-                            .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
-                    )
-                    .left_join(
-                        collections_groups::table.on(collections_groups::collections_uuid
-                            .eq(ciphers_collections::collection_uuid)
-                            .and(collections_groups::groups_uuid.eq(groups::uuid))),
-                    )
-                    .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                    .filter(
-                        users_organizations::access_all
-                            .eq(true) // User has access all
+        conn.run(move |conn| {
+            ciphers_collections::table
+                .filter(ciphers_collections::cipher_uuid.eq(&self.uuid))
+                .inner_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
+                .left_join(
+                    users_organizations::table.on(users_organizations::org_uuid
+                        .eq(collections::org_uuid)
+                        .and(users_organizations::user_uuid.eq(user_uuid.clone()))),
+                )
+                .left_join(
+                    users_collections::table.on(users_collections::collection_uuid
+                        .eq(ciphers_collections::collection_uuid)
+                        .and(users_collections::user_uuid.eq(user_uuid.clone()))),
+                )
+                .left_join(groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)))
+                .left_join(
+                    groups::table.on(groups::uuid
+                        .eq(groups_users::groups_uuid)
+                        .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
+                )
+                .left_join(
+                    collections_groups::table.on(collections_groups::collections_uuid
+                        .eq(ciphers_collections::collection_uuid)
+                        .and(collections_groups::groups_uuid.eq(groups::uuid))),
+                )
+                .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                .filter(
+                    users_organizations::access_all
+                        .eq(true) // User has access all
+                        .and(collections::default_user_uuid.is_null())
+                        .or(users_collections::user_uuid
+                            .eq(user_uuid) // User has access to collection
+                            .and(users_collections::read_only.eq(false)))
+                        .or(groups::access_all.eq(true).and(collections::default_user_uuid.is_null())) // Access via groups
+                        .or(collections_groups::collections_uuid
+                            .is_not_null() // Access via groups
+                            .and(collections_groups::read_only.eq(false)))
+                        .or(users_organizations::atype
+                            .eq_any(ORG_ADMIN_ATYPES) // User is admin or owner
+                            .and(collections::default_user_uuid.is_null()))
+                        .or(custom_edit_any_collection()
                             .and(collections::default_user_uuid.is_null())
-                            .or(users_collections::user_uuid
-                                .eq(user_uuid) // User has access to collection
-                                .and(users_collections::read_only.eq(false)))
-                            .or(groups::access_all.eq(true).and(collections::default_user_uuid.is_null())) // Access via groups
-                            .or(collections_groups::collections_uuid
-                                .is_not_null() // Access via groups
-                                .and(collections_groups::read_only.eq(false)))
-                            .or(users_organizations::atype
-                                .eq_any(ORG_ADMIN_ATYPES) // User is admin or owner
-                                .and(collections::default_user_uuid.is_null()))
-                            .or(custom_edit_any_collection()
-                                .and(collections::default_user_uuid.is_null())
-                                .and::<_, diesel::sql_types::Bool>(scope == CipherAccessScope::OrganizationAdmin)),
-                    )
-                    .select(ciphers_collections::collection_uuid)
-                    .load::<CollectionId>(conn)
-                    .unwrap_or_default()
-            })
-            .await
-        } else {
-            conn.run(move |conn| {
-                ciphers_collections::table
-                    .filter(ciphers_collections::cipher_uuid.eq(&self.uuid))
-                    .inner_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
-                    .inner_join(
-                        users_organizations::table.on(users_organizations::org_uuid
-                            .eq(collections::org_uuid)
-                            .and(users_organizations::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .left_join(
-                        users_collections::table.on(users_collections::collection_uuid
-                            .eq(ciphers_collections::collection_uuid)
-                            .and(users_collections::user_uuid.eq(user_uuid.clone()))),
-                    )
-                    .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                    .filter(
-                        users_organizations::access_all
-                            .eq(true) // User has access all
-                            .and(collections::default_user_uuid.is_null())
-                            .or(users_collections::user_uuid
-                                .eq(user_uuid) // User has access to collection
-                                .and(users_collections::read_only.eq(false)))
-                            .or(users_organizations::atype
-                                .eq_any(ORG_ADMIN_ATYPES) // User is admin or owner
-                                .and(collections::default_user_uuid.is_null()))
-                            .or(custom_edit_any_collection()
-                                .and(collections::default_user_uuid.is_null())
-                                .and::<_, diesel::sql_types::Bool>(scope == CipherAccessScope::OrganizationAdmin)),
-                    )
-                    .select(ciphers_collections::collection_uuid)
-                    .load::<CollectionId>(conn)
-                    .unwrap_or_default()
-            })
-            .await
-        }
+                            .and::<_, diesel::sql_types::Bool>(scope == CipherAccessScope::OrganizationAdmin)),
+                )
+                .select(ciphers_collections::collection_uuid)
+                .load::<CollectionId>(conn)
+                .unwrap_or_default()
+        })
+        .await
     }
 
     /// Return a Vec with (cipher_uuid, collection_uuid)
