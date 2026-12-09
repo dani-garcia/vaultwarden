@@ -33,6 +33,13 @@ pub struct Device {
 
     pub refresh_token: String,
     pub twofactor_remember: Option<String>,
+
+    /// Device private key encrypted with the device key (trusted-device / TDE).
+    pub encrypted_private_key: Option<String>,
+    /// Device public key encrypted with the user key.
+    pub encrypted_public_key: Option<String>,
+    /// User symmetric key encrypted with the device public key.
+    pub encrypted_user_key: Option<String>,
 }
 
 /// Local methods
@@ -53,6 +60,10 @@ impl Device {
             push_token: None,
             refresh_token: Self::generate_refresh_token(),
             twofactor_remember: None,
+
+            encrypted_private_key: None,
+            encrypted_public_key: None,
+            encrypted_user_key: None,
         }
     }
 
@@ -71,6 +82,19 @@ impl Device {
         format_date(&self.updated_at)
     }
 
+    /// Matches upstream `DeviceExtensions.IsTrusted` / device list responses.
+    pub fn is_trusted(&self) -> bool {
+        self.encrypted_user_key.is_some() && self.encrypted_public_key.is_some() && self.encrypted_private_key.is_some()
+    }
+
+    pub fn lost_trust(&mut self) -> bool {
+        let lost = self.is_trusted();
+        self.encrypted_private_key = None;
+        self.encrypted_public_key = None;
+        self.encrypted_user_key = None;
+        lost
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "id": self.uuid,
@@ -79,9 +103,18 @@ impl Device {
             "identifier": self.uuid,
             "creationDate": format_date(&self.created_at),
             "lastActivityDate": self.last_activity_date(),
-            "isTrusted": false,
+            "isTrusted": self.is_trusted(),
+            "encryptedUserKey": Self::enc_string_json(self.encrypted_user_key.as_ref()),
+            "encryptedPublicKey": Self::enc_string_json(self.encrypted_public_key.as_ref()),
             "object":"device"
         })
+    }
+
+    fn enc_string_json(v: Option<&String>) -> Value {
+        match v {
+            Some(s) if !s.is_empty() => Value::String(s.clone()),
+            _ => Value::Null,
+        }
     }
 
     pub fn refresh_twofactor_remember(&mut self) -> String {
@@ -112,7 +145,46 @@ impl Device {
     }
 
     pub fn is_mobile(&self) -> bool {
-        matches!(DeviceType::from_i32(self.atype), DeviceType::Android | DeviceType::Ios)
+        matches!(DeviceType::from_i32(self.atype), DeviceType::Android | DeviceType::Ios | DeviceType::AndroidAmazon)
+    }
+
+    pub fn is_browser(&self) -> bool {
+        matches!(
+            DeviceType::from_i32(self.atype),
+            DeviceType::ChromeBrowser
+                | DeviceType::DuckDuckGoBrowser
+                | DeviceType::EdgeBrowser
+                | DeviceType::FirefoxBrowser
+                | DeviceType::IEBrowser
+                | DeviceType::OperaBrowser
+                | DeviceType::SafariBrowser
+                | DeviceType::UnknownBrowser
+                | DeviceType::VivaldiBrowser
+        )
+    }
+
+    pub fn is_desktop(&self) -> bool {
+        matches!(
+            DeviceType::from_i32(self.atype),
+            DeviceType::WindowsDesktop | DeviceType::MacOsDesktop | DeviceType::LinuxDesktop | DeviceType::Uwp
+        )
+    }
+
+    pub fn is_extension(&self) -> bool {
+        matches!(
+            DeviceType::from_i32(self.atype),
+            DeviceType::ChromeExtension
+                | DeviceType::EdgeExtension
+                | DeviceType::FirefoxExtension
+                | DeviceType::OperaExtension
+                | DeviceType::SafariExtension
+                | DeviceType::VivaldiExtension
+        )
+    }
+
+    // https://github.com/bitwarden/server/blob/v2026.4.2/src/Identity/Utilities/LoginApprovingClientTypes.cs
+    pub fn can_approve_trusted_login(&self) -> bool {
+        self.is_browser() || self.is_extension() || self.is_desktop() || self.is_mobile()
     }
 }
 
@@ -135,9 +207,9 @@ impl DeviceWithAuthRequest {
             "creationDate": format_date(&self.device.created_at),
             "lastActivityDate": self.device.last_activity_date(),
             "devicePendingAuthRequest": auth_request,
-            "isTrusted": false,
-            "encryptedPublicKey": null,
-            "encryptedUserKey": null,
+            "isTrusted": self.device.is_trusted(),
+            "encryptedPublicKey": Device::enc_string_json(self.device.encrypted_public_key.as_ref()),
+            "encryptedUserKey": Device::enc_string_json(self.device.encrypted_user_key.as_ref()),
             "object": "device",
         })
     }

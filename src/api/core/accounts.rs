@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use num_traits::FromPrimitive;
@@ -8,6 +8,7 @@ use rocket::{
     serde::json::Json,
 };
 use serde_json::Value;
+use serde_valid::Validate;
 
 use crate::{
     CONFIG,
@@ -21,10 +22,10 @@ use crate::{
     db::{
         DbConn, DbPool,
         models::{
-            AuthRequest, AuthRequestId, Cipher, CipherId, Device, DeviceId, DeviceWithAuthRequest, EmergencyAccess,
-            EmergencyAccessId, EventType, Folder, FolderId, Invitation, KeyId, Membership, MembershipId, OrgPolicy,
-            OrgPolicyType, Organization, OrganizationId, Send, SendId, SignatureAlgorithm, SsoUser, User, UserId,
-            UserKdfType, UserSignatureKeyPair, WebauthnCredential,
+            AuthRequest, AuthRequestId, Cipher, CipherId, Device, DeviceId, DeviceType, DeviceWithAuthRequest,
+            EmergencyAccess, EmergencyAccessId, EventType, Folder, FolderId, Invitation, KeyId, Membership,
+            MembershipId, OrgPolicy, OrgPolicyType, Organization, OrganizationId, Send, SendId, SignatureAlgorithm,
+            SsoUser, User, UserId, UserKdfType, UserSignatureKeyPair, WebauthnCredential,
         },
     },
     mail,
@@ -70,10 +71,13 @@ pub fn routes() -> Vec<rocket::Route> {
         get_known_device,
         get_all_devices,
         get_device,
+        post_device_lost_trust,
         post_device_token,
+        post_devices_untrust,
         put_device_token,
         put_clear_device_token,
         post_clear_device_token,
+        put_device_keys,
         get_tasks,
         post_auth_request,
         get_auth_request,
@@ -1242,7 +1246,7 @@ struct MasterPasswordUnlockData {
     contained_key_id: Option<KeyId>,
 }
 
-/// The unlock data of both rotation endpoints. Device keys are ignored, as we don't support trusted devices.
+/// The unlock data of both rotation endpoints.
 ///
 /// Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Api/KeyManagement/Models/Requests/CommonUnlockDataRequestModel.cs#L7-L14>
 #[derive(Deserialize)]
@@ -1251,9 +1255,16 @@ struct CommonUnlockData {
     emergency_access_unlock_data: Vec<UpdateEmergencyAccessData>,
     organization_account_recovery_unlock_data: Vec<UpdateResetPasswordData>,
     passkey_unlock_data: Vec<super::webauthn_login::PasskeyUnlockData>,
-    #[expect(dead_code, reason = "Required like upstream, but unused")]
-    device_key_unlock_data: Vec<Value>,
+    device_key_unlock_data: Vec<UpdateDeviceKeysData>,
     v2_upgrade_token: Option<V2UpgradeTokenData>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateDeviceKeysData {
+    device_id: DeviceId,
+    encrypted_user_key: String,
+    encrypted_public_key: String,
 }
 
 /// Lets other sessions with the v1 user key unwrap the v2 one after an upgrade. Opaque to us. Stored on the user and
@@ -1379,6 +1390,7 @@ impl KDFData {
 fn validate_rotation_data(
     data: &RotateData,
     existing_ciphers: &[Cipher],
+    existing_devices: &[Device],
     existing_folders: &[Folder],
     existing_emergency_access: &[EmergencyAccess],
     existing_memberships: &[Membership],
@@ -1421,6 +1433,15 @@ fn validate_rotation_data(
         err!("All existing reset password keys must be included in the rotation")
     }
 
+    // Check that we're correctly rotating all the user's trusted device
+    let existing_trusted_device_ids =
+        existing_devices.iter().filter(|d| d.is_trusted()).map(|c| &c.uuid).collect::<HashSet<&DeviceId>>();
+    let provided_device_ids =
+        data.unlock_data.device_key_unlock_data.iter().map(|rp| &rp.device_id).collect::<HashSet<&DeviceId>>();
+    if !provided_device_ids.is_superset(&existing_trusted_device_ids) {
+        err!("All existing trusted device keys must be included in the rotation")
+    }
+
     // Check that we're correctly rotating all the user's sends
     let provided_send_ids = data.account_data.sends.iter().filter_map(|s| s.id.as_ref()).collect::<HashSet<&SendId>>();
     if existing_sends.iter().any(|s| !provided_send_ids.contains(&s.uuid)) {
@@ -1430,7 +1451,7 @@ fn validate_rotation_data(
     Ok(())
 }
 
-/// The keys a rotation re-shares the new user key with. The SDK needs all four lists, even when empty.
+/// The keys a rotation re-shares the new user key with.
 ///
 /// Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Core/KeyManagement/UserKey/Queries/KeyRotationDataQuery.cs#L14-L122>
 #[get("/accounts/key-management/key-rotation-data")]
@@ -1482,10 +1503,24 @@ async fn get_key_rotation_data(headers: Headers, conn: DbConn) -> JsonResult {
         }));
     }
 
+    let trusted_device_data: Vec<Value> = Device::find_by_user(user_id, &conn)
+        .await
+        .into_iter()
+        .filter(Device::is_trusted)
+        .map(|d| {
+            json!({
+                "id": d.uuid,
+                "encryptedPublicKey": d.encrypted_public_key,
+                "encryptedUserKey": d.encrypted_user_key,
+                "object": "trustedDeviceKeyData",
+            })
+        })
+        .collect();
+
     Ok(Json(json!({
         "organizationPasswordResetKeyData": organization_data,
         "emergencyAccessKeyData": emergency_access_data,
-        "trustedDeviceKeyData": [],
+        "trustedDeviceKeyData": trusted_device_data,
         "passkeyKeyData": super::webauthn_login::rotation_key_data(user_id, &conn).await,
         "object": "keyRotationData",
     })))
@@ -1640,6 +1675,7 @@ async fn post_rotatekey(data: Json<KeyData>, headers: Headers, conn: DbConn, nt:
 async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
     let user_id = &headers.user.uuid;
     let mut existing_ciphers = Cipher::find_owned_by_user(user_id, &conn).await;
+    let existing_devices = Device::find_by_user(user_id, &conn).await;
     let mut existing_folders = Folder::find_by_user(user_id, &conn).await;
     let mut existing_emergency_access = EmergencyAccess::find_all_confirmed_by_grantor_uuid(user_id, &conn).await;
     // Like upstream, only the ones with a key take part
@@ -1653,6 +1689,7 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
     validate_rotation_data(
         &data,
         &existing_ciphers,
+        &existing_devices,
         &existing_folders,
         &existing_emergency_access,
         &existing_memberships,
@@ -1756,6 +1793,17 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
 
     for (passkey, encrypted_user_key, encrypted_public_key) in rotated_passkeys {
         passkey.rotate_keys(encrypted_user_key, encrypted_public_key, &conn).await?;
+    }
+
+    // Update device
+    let mut device_updates: HashMap<DeviceId, UpdateDeviceKeysData> =
+        data.unlock_data.device_key_unlock_data.into_iter().map(|d| (d.device_id.clone(), d)).collect();
+    for mut device in existing_devices.into_iter().filter(Device::is_trusted) {
+        if let Some(update) = device_updates.remove(&device.uuid) {
+            device.encrypted_public_key = Some(update.encrypted_public_key);
+            device.encrypted_user_key = Some(update.encrypted_user_key);
+            device.save(true, &conn).await?;
+        }
     }
 
     // Update send data
@@ -2390,6 +2438,54 @@ async fn get_all_devices(headers: Headers, conn: DbConn) -> JsonResult {
     })))
 }
 
+/// Reported by a client that still holds a device key but did not get any keys back from us.
+#[post("/devices/lost-trust")]
+async fn post_device_lost_trust(headers: Headers, conn: DbConn) -> EmptyResult {
+    let mut device = headers.device;
+
+    warn!(
+        "Device {} ({}) of user {} still holds a device key, but has no trusted device keys on the server",
+        device.uuid,
+        DeviceType::from_i32(device.atype),
+        headers.user.uuid
+    );
+
+    // Still ensure that it's the case.
+    if device.lost_trust() {
+        device.save(true, &conn).await?;
+    }
+
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DevicesUntrusted {
+    devices: Vec<DeviceId>,
+}
+
+#[post("/devices/untrust", data = "<data>")]
+async fn post_devices_untrust(headers: Headers, data: Json<DevicesUntrusted>, conn: DbConn) -> EmptyResult {
+    let untrusted = data.into_inner();
+    if !untrusted.devices.is_empty() {
+        for device_id in untrusted.devices {
+            if let Some(mut device) = Device::find_by_uuid_and_user(&device_id, &headers.user.uuid, &conn).await {
+                if device.lost_trust() {
+                    device.save(true, &conn).await?;
+                }
+            } else {
+                warn!(
+                    "Cannot find device {} of user {} to untrust",
+                    device_id.to_string().escape_debug(),
+                    headers.user.email
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[get("/devices/identifier/<device_id>")]
 async fn get_device(device_id: DeviceId, headers: Headers, conn: DbConn) -> JsonResult {
     let Some(device) = Device::find_by_uuid_and_user(&device_id, &headers.user.uuid, &conn).await else {
@@ -2463,6 +2559,48 @@ async fn put_clear_device_token(device_id: DeviceId, ip: ClientIp, conn: DbConn)
 #[post("/devices/identifier/<device_id>/clear-token")]
 async fn post_clear_device_token(device_id: DeviceId, ip: ClientIp, conn: DbConn) -> EmptyResult {
     put_clear_device_token(device_id, ip, conn).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[derive(Validate)] // Length are approximate, would need to be calculated, cf: https://github.com/bitwarden/server/blob/v2026.11.3/src/Core/Utilities/EncryptedStringAttribute.cs#L161
+struct DeviceKeysData {
+    #[serde(alias = "EncryptedUserKey")]
+    #[validate(min_length = 52)] // AesCbc256_HmacSha256_B64: header (1) . iv (16) | ct (>0) | mac (32)
+    encrypted_user_key: String,
+    #[serde(alias = "EncryptedPublicKey")]
+    #[validate(min_length = 52)] // AesCbc256_HmacSha256_B64: header (1) . iv (16) | ct (>0) | mac (32)
+    encrypted_public_key: String,
+    #[serde(alias = "EncryptedPrivateKey")]
+    #[validate(min_length = 3)] // Rsa2048_OaepSha1_B64: header (1) . ct (>0)
+    encrypted_private_key: String,
+}
+
+// https://github.com/bitwarden/server/blob/v2026.3.1/src/Api/Controllers/DevicesController.cs
+#[put("/devices/<device_id>/keys", data = "<data>")]
+async fn put_device_keys(
+    device_id: DeviceId,
+    data: Json<DeviceKeysData>,
+    headers: Headers,
+    conn: DbConn,
+) -> JsonResult {
+    if headers.device.uuid != device_id {
+        err!("No device found");
+    }
+
+    let mut device = headers.device;
+    let data = data.into_inner();
+
+    if let Err(err) = data.validate() {
+        err_code!(format!("Unprocessable request: {:?}", err), Status::UnprocessableEntity.code);
+    }
+
+    device.encrypted_user_key = Some(data.encrypted_user_key);
+    device.encrypted_public_key = Some(data.encrypted_public_key);
+    device.encrypted_private_key = Some(data.encrypted_private_key);
+    device.save(true, &conn).await?;
+
+    Ok(Json(device.to_json()))
 }
 
 #[get("/tasks")]
