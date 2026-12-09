@@ -5,6 +5,12 @@ use std::num::NonZeroU32;
 
 use aws_lc_rs::{digest, hmac, pbkdf2};
 use data_encoding::{Encoding, HEXLOWER};
+use rsa::{
+    PrivateKey,
+    pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey, EncodeRsaPublicKey, LineEnding},
+};
+
+use crate::error::Error;
 
 const DIGEST_ALG: pbkdf2::Algorithm = pbkdf2::PBKDF2_HMAC_SHA256;
 const OUTPUT_LEN: usize = digest::SHA256_OUTPUT_LEN;
@@ -15,6 +21,32 @@ pub fn install_rustls_crypto_provider() {
             .install_default()
             .expect("failed to install rustls aws-lc-rs crypto provider");
     }
+}
+
+pub fn rsa_private_key() -> Result<PrivateKey, Error> {
+    PrivateKey::new(&mut rand::rngs::SysRng, 2048).map_err(Into::into)
+}
+
+pub fn rsa_from_pem(pem: &str) -> Result<PrivateKey, Error> {
+    PrivateKey::from_pkcs1_pem(pem).map_err(Into::into)
+}
+
+pub fn rsa_priv_pem(private_key: &PrivateKey) -> Result<String, Error> {
+    Ok(private_key.to_pkcs1_pem(LineEnding::LF)?.to_string())
+}
+
+pub fn rsa_priv_der(private_key: &PrivateKey) -> Result<rsa::pkcs8::SecretDocument, Error> {
+    private_key.to_pkcs1_der().map_err(Into::into)
+}
+
+#[cfg(feature = "unsafe_test_mode")]
+pub fn rsa_pkcs8_der(private_key: &PrivateKey) -> Result<rsa::pkcs8::SecretDocument, Error> {
+    use rsa::pkcs8::EncodePrivateKey;
+    private_key.to_pkcs8_der().map_err(Into::into)
+}
+
+pub fn rsa_pub_der(private_key: &PrivateKey) -> Result<rsa::pkcs8::Document, Error> {
+    private_key.as_public_key().to_pkcs1_der().map_err(Into::into)
 }
 
 pub fn hash_password(secret: &[u8], salt: &[u8], iterations: u32) -> Vec<u8> {

@@ -40,6 +40,7 @@ macro_rules! make_error {
     };
 }
 
+use aws_lc_rs::error::Unspecified as AwsLcUnspecified;
 use diesel::ConnectionError as DieselConErr;
 use diesel::r2d2::Error as R2d2Err;
 use diesel::r2d2::PoolError as R2d2PoolErr;
@@ -50,10 +51,12 @@ use lettre::address::AddressError as AddrErr;
 use lettre::error::Error as LettreErr;
 use lettre::transport::smtp::Error as SmtpErr;
 use opendal::Error as OpenDALErr;
-use openssl::error::ErrorStack as SSLErr;
 use regex::Error as RegexErr;
 use reqwest::Error as ReqErr;
 use rocket::error::Error as RocketErr;
+use rsa::Error as RsaError;
+use rsa::pkcs1::Error as RsaPkcs1Error;
+use rsa::pkcs8::Error as RsaPkcs8Error;
 use serde_json::{Error as SerdeErr, Value};
 use std::io::Error as IoErr;
 use std::time::SystemTimeError as TimeErr;
@@ -98,8 +101,12 @@ make_error! {
     Lettre(LettreErr): has_source, api_error,
     Address(AddrErr):  has_source, api_error,
     Smtp(SmtpErr):     has_source, api_error,
-    OpenSSL(SSLErr):   has_source, api_error,
     Rocket(RocketErr): has_source, api_error,
+
+    AwsLcUnspecified(AwsLcUnspecified): has_source, api_error,
+    RsaError(RsaError):                 has_source, api_error,
+    RsaPkcs1Error(RsaPkcs1Error):       has_source, api_error,
+    RsaPkcs8Error(RsaPkcs8Error):       has_source, api_error,
 
     DieselCon(DieselConErr): has_source, api_error,
     Webauthn(WebauthnErr):   has_source, api_error,
