@@ -96,7 +96,9 @@ RUN apt-get update && \
     apt-get install -y \
         --no-install-recommends \
         clang \
-        git && \
+        cmake \
+        git \
+        make && \
     xx-apt-get install -y \
         --no-install-recommends \
         libpq-dev \
