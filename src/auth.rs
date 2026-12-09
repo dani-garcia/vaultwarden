@@ -1636,4 +1636,29 @@ mod tests {
         // Stops at the malformed entry and keeps the closest proxy
         assert_eq!(client_ip(&["not-an-ip, 10.0.0.2"]), ip("10.0.0.2"));
     }
+
+    #[cfg(sqlite)]
+    use crate::db::{models::test_flag, test_db};
+
+    #[cfg(sqlite)]
+    #[test]
+    fn custom_member_may_tests() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let (org, _, mut member) = test_db::custom_member(&conn, CustomPermission::ManageUsers).await;
+            let collection = test_db::collection(&conn, &org.uuid).await;
+
+            for (enabled, status) in [(true, 2), (true, 1), (true, -126), (false, 2)] {
+                test_flag::CUSTOM_ROLES_ENABLED.set(Some(enabled));
+                member.status = status;
+
+                assert_eq!(
+                    custom_member_may(CollectionAction::Read, &member, &collection.uuid, &conn).await,
+                    enabled && status == 2
+                );
+                assert!(!custom_member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
+                assert!(!custom_member_may(CollectionAction::ReadAccess, &member, &collection.uuid, &conn).await);
+            }
+        });
+    }
 }
