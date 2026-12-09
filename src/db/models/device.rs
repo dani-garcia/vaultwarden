@@ -178,6 +178,7 @@ impl Device {
                 | DeviceType::FirefoxExtension
                 | DeviceType::OperaExtension
                 | DeviceType::SafariExtension
+                | DeviceType::VivaldiExtension
         )
     }
 
