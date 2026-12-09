@@ -73,7 +73,7 @@ impl FolderCipher {
 /// Database methods
 impl Folder {
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
-        User::try_update_uuid_revision(&self.user_uuid, conn).await?;
+        User::update_uuid_revision(&self.user_uuid, conn).await;
         self.updated_at = Utc::now().naive_utc();
 
         db_run! { conn:

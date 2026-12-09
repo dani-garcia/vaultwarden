@@ -2460,7 +2460,7 @@ async fn post_bulk_collections(data: Json<BulkCollectionsData>, headers: Headers
             // Moved into My Items, an unassigned cipher is taken away from the members with organization-wide access,
             // so they sync as well
             if my_items.is_some() {
-                cipher.update_users_revision(&conn).await?;
+                cipher.update_users_revision(&conn).await;
             }
             for collection in &data.collection_ids {
                 CollectionCipher::save(&cipher.uuid, collection, &conn).await?;

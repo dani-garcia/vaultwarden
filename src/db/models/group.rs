@@ -315,7 +315,7 @@ impl CollectionGroup {
     pub async fn save(&self, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
         let group_users = GroupUser::find_by_group(&self.groups_uuid, org_uuid, conn).await;
         for group_user in group_users {
-            group_user.update_user_revision(conn).await?;
+            group_user.update_user_revision(conn).await;
         }
 
         let values = (
@@ -412,7 +412,7 @@ impl CollectionGroup {
     pub async fn delete(&self, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
         let group_users = GroupUser::find_by_group(&self.groups_uuid, org_uuid, conn).await;
         for group_user in group_users {
-            group_user.update_user_revision(conn).await?;
+            group_user.update_user_revision(conn).await;
         }
 
         conn.run(move |conn| {
@@ -428,7 +428,7 @@ impl CollectionGroup {
     pub async fn delete_all_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
         let group_users = GroupUser::find_by_group(group_uuid, org_uuid, conn).await;
         for group_user in group_users {
-            group_user.update_user_revision(conn).await?;
+            group_user.update_user_revision(conn).await;
         }
 
         conn.run(move |conn| {
@@ -449,7 +449,7 @@ impl CollectionGroup {
         for collection_assigned_to_group in collection_assigned_to_groups {
             let group_users = GroupUser::find_by_group(&collection_assigned_to_group.groups_uuid, org_uuid, conn).await;
             for group_user in group_users {
-                group_user.update_user_revision(conn).await?;
+                group_user.update_user_revision(conn).await;
             }
         }
 
@@ -465,7 +465,7 @@ impl CollectionGroup {
 
 impl GroupUser {
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        self.update_user_revision(conn).await?;
+        self.update_user_revision(conn).await;
 
         let values = (
             groups_users::users_organizations_uuid.eq(&self.users_organizations_uuid),
@@ -563,18 +563,17 @@ impl GroupUser {
         .await
     }
 
-    pub async fn update_user_revision(&self, conn: &DbConn) -> EmptyResult {
+    pub async fn update_user_revision(&self, conn: &DbConn) {
         match Membership::find_by_uuid(&self.users_organizations_uuid, conn).await {
-            Some(member) => User::try_update_uuid_revision(&member.user_uuid, conn).await?,
+            Some(member) => User::update_uuid_revision(&member.user_uuid, conn).await,
             None => warn!("Member could not be found!"),
         }
-        Ok(())
     }
 
     pub async fn delete_all_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
         let group_users = Self::find_by_group(group_uuid, org_uuid, conn).await;
         for group_user in group_users {
-            group_user.update_user_revision(conn).await?;
+            group_user.update_user_revision(conn).await;
         }
 
         conn.run(move |conn| {
@@ -588,7 +587,7 @@ impl GroupUser {
 
     pub async fn delete_all_by_member(member_uuid: &MembershipId, conn: &DbConn) -> EmptyResult {
         match Membership::find_by_uuid(member_uuid, conn).await {
-            Some(member) => User::try_update_uuid_revision(&member.user_uuid, conn).await?,
+            Some(member) => User::update_uuid_revision(&member.user_uuid, conn).await,
             None => warn!("Member could not be found!"),
         }
 

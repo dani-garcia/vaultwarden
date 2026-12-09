@@ -389,15 +389,10 @@ impl DbConn {
         self.deferred_revisions.lock().expect("deferred revisions lock poisoned")
     }
 
-    /// Whether `transaction()` runs on this connection. A failed statement may have ended the transaction then, MySQL
-    /// rolls it back on a deadlock: its error must be returned, and the statement must not be tried again on its own.
-    pub fn in_transaction(&self) -> bool {
-        self.transaction_open.load(Ordering::Acquire)
-    }
-
-    /// How often a statement may be tried: only once in a transaction, see `in_transaction()`.
+    /// How often a statement may be tried: only once in `transaction()`. A failed statement may have ended the
+    /// transaction then, MySQL rolls it back on a deadlock: its error must be returned, not tried again on its own.
     pub fn max_tries(&self, tries: u32) -> u32 {
-        if self.in_transaction() {
+        if self.transaction_open.load(Ordering::Acquire) {
             1
         } else {
             tries

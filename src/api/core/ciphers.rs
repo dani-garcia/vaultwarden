@@ -759,7 +759,7 @@ async fn save_cipher_data(
         nt.send_cipher_update(
             ut,
             cipher,
-            &cipher.update_users_revision(conn).await?,
+            &cipher.update_users_revision(conn).await,
             &headers.device,
             shared_to_collections,
             conn,
@@ -1324,7 +1324,7 @@ async fn update_collections_by_scope(
             // Moved into a My Items collection, an unassigned cipher is taken away from the members with
             // organization-wide access, which the revisions of the changed collections don't cover, so they sync too
             if adds_my_items {
-                cipher.update_users_revision(&conn).await?;
+                cipher.update_users_revision(&conn).await;
             }
             // Every ID and permission has been checked. A database error rolls back links and revisions.
             for (id, add) in changes {
@@ -1334,7 +1334,7 @@ async fn update_collections_by_scope(
                     CollectionCipher::delete(&cipher.uuid, &id, &conn).await?;
                 }
             }
-            let affected_users = cipher.update_users_revision(&conn).await?;
+            let affected_users = cipher.update_users_revision(&conn).await;
             Ok((cipher, posted, org_uuid, affected_users))
         })
         .await?;
@@ -1647,7 +1647,7 @@ async fn share_cipher_by_uuid(
                 CollectionCipher::save(&cipher.uuid, col_id, conn).await?;
             }
             // Bulk sharing skips per-cipher pushes, but new group-derived recipients still need a revision update.
-            let affected_users = cipher.update_users_revision(conn).await?;
+            let affected_users = cipher.update_users_revision(conn).await;
             Ok((cipher, shared_to_collections, transfer_cipher, affected_users))
         })
         .await?;
@@ -1821,7 +1821,7 @@ async fn post_attachment_v2(
     let attachment =
         Attachment::new(attachment_id.clone(), cipher.uuid.clone(), data.file_name, file_size, Some(data.key));
     attachment.save(&conn).await?;
-    notify_attachment_created(&cipher, &headers, &conn, &nt).await?;
+    notify_attachment_created(&cipher, &headers, &conn, &nt).await;
 
     let url = format!("/ciphers/{}/attachment/{attachment_id}", cipher.uuid);
     let response_key = match scope {
@@ -1939,18 +1939,18 @@ async fn save_attachment(
 
     // With the v2 API, post_attachment_v2() already did this when it created the attachment record
     if attachment.is_none() {
-        notify_attachment_created(&cipher, headers, &conn, &nt).await?;
+        notify_attachment_created(&cipher, headers, &conn, &nt).await;
     }
 
     Ok((cipher, conn))
 }
 
 /// Sends the cipher update to the clients and logs the attachment event
-async fn notify_attachment_created(cipher: &Cipher, headers: &Headers, conn: &DbConn, nt: &Notify<'_>) -> EmptyResult {
+async fn notify_attachment_created(cipher: &Cipher, headers: &Headers, conn: &DbConn, nt: &Notify<'_>) {
     nt.send_cipher_update(
         UpdateType::SyncCipherUpdate,
         cipher,
-        &cipher.update_users_revision(conn).await?,
+        &cipher.update_users_revision(conn).await,
         &headers.device,
         None,
         conn,
@@ -1969,7 +1969,6 @@ async fn notify_attachment_created(cipher: &Cipher, headers: &Headers, conn: &Db
         )
         .await;
     }
-    Ok(())
 }
 
 /// v2 API for uploading the actual data content of an attachment.
@@ -2535,7 +2534,7 @@ async fn delete_cipher_by_uuid(
             nt.send_cipher_update(
                 UpdateType::SyncCipherUpdate,
                 &cipher,
-                &cipher.update_users_revision(conn).await?,
+                &cipher.update_users_revision(conn).await,
                 &headers.device,
                 None,
                 conn,
@@ -2545,7 +2544,7 @@ async fn delete_cipher_by_uuid(
     } else if *delete_options == CipherDeleteOptions::HardSingle {
         // Before the deletion removes the collections that decide who has to sync: without them, the cipher would
         // count as unassigned and reach everybody with organization-wide access, also for My Items.
-        let user_ids = cipher.update_users_revision(conn).await?;
+        let user_ids = cipher.update_users_revision(conn).await;
         cipher.delete(conn).await?;
         nt.send_cipher_update(UpdateType::SyncLoginDelete, &cipher, &user_ids, &headers.device, None, conn).await;
     } else {
@@ -2619,7 +2618,7 @@ async fn restore_cipher_by_uuid(
         nt.send_cipher_update(
             UpdateType::SyncCipherUpdate,
             &cipher,
-            &cipher.update_users_revision(conn).await?,
+            &cipher.update_users_revision(conn).await,
             &headers.device,
             None,
             conn,
@@ -2699,7 +2698,7 @@ async fn delete_cipher_attachment_by_id(
     nt.send_cipher_update(
         UpdateType::SyncCipherUpdate,
         &cipher,
-        &cipher.update_users_revision(conn).await?,
+        &cipher.update_users_revision(conn).await,
         &headers.device,
         None,
         conn,
@@ -2743,7 +2742,7 @@ async fn archive_cipher(
         nt.send_cipher_update(
             UpdateType::SyncCipherUpdate,
             &cipher,
-            &cipher.update_users_revision(conn).await?,
+            &cipher.update_users_revision(conn).await,
             &headers.device,
             None,
             conn,
@@ -2775,7 +2774,7 @@ async fn unarchive_cipher(
         nt.send_cipher_update(
             UpdateType::SyncCipherUpdate,
             &cipher,
-            &cipher.update_users_revision(conn).await?,
+            &cipher.update_users_revision(conn).await,
             &headers.device,
             None,
             conn,

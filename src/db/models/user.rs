@@ -537,21 +537,16 @@ impl User {
         .await
     }
 
-    /// Best effort: a failure is only logged. Code that may run in a transaction uses `try_update_uuid_revision()`.
     pub async fn update_uuid_revision(uuid: &UserId, conn: &DbConn) {
         if let Err(e) = Self::update_revision_impl(uuid, &Utc::now().naive_utc(), conn).await {
             warn!("Failed to update revision for {uuid}: {e:#?}");
         }
     }
 
-    /// Like `update_uuid_revision()`, but in a transaction a failure is returned, see `DbConn::in_transaction()`.
+    /// `update_uuid_revision()` for callers that return a result. It doesn't fail: a failure is only logged, and in
+    /// `DbConn::transaction()` the revision is only written after the commit.
     pub async fn try_update_uuid_revision(uuid: &UserId, conn: &DbConn) -> EmptyResult {
-        if let Err(e) = Self::update_revision_impl(uuid, &Utc::now().naive_utc(), conn).await {
-            if conn.in_transaction() {
-                return Err(e);
-            }
-            warn!("Failed to update revision for {uuid}: {e:#?}");
-        }
+        Self::update_uuid_revision(uuid, conn).await;
         Ok(())
     }
 
@@ -561,7 +556,6 @@ impl User {
             return Ok(());
         }
         let updated_at = Utc::now().naive_utc();
-        let tries = conn.max_tries(10);
         if let Err(e) = conn
             .run(move |conn| {
                 retry(
@@ -570,16 +564,13 @@ impl User {
                             .set(users::updated_at.eq(updated_at))
                             .execute(conn)
                     },
-                    tries,
+                    10,
                 )
                 .map(|_| ())
                 .map_res("Error updating user revisions")
             })
             .await
         {
-            if conn.in_transaction() {
-                return Err(e);
-            }
             warn!("Failed to update user revisions: {e:#?}");
         }
         Ok(())
@@ -605,7 +596,6 @@ impl User {
         if conn.defer_revisions(std::slice::from_ref(uuid)) {
             return Ok(());
         }
-        let tries = conn.max_tries(10);
         conn.run(move |conn| {
             retry(
                 || {
@@ -613,7 +603,7 @@ impl User {
                         .set(users::updated_at.eq(date))
                         .execute(conn)
                 },
-                tries,
+                10,
             )
             .map_res("Error updating user revision")
         })
