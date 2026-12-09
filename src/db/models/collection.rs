@@ -568,7 +568,7 @@ impl Collection {
 
             match result {
                 Ok(changed) => {
-                    User::update_uuid_revisions(changed, conn).await;
+                    User::try_update_uuid_revisions(changed, conn).await?;
                     return Ok(());
                 }
                 Err(DieselError::DatabaseError(

@@ -543,9 +543,17 @@ impl User {
         }
     }
 
-    pub async fn update_uuid_revisions(uuids: Vec<UserId>, conn: &DbConn) {
-        if uuids.is_empty() {
-            return;
+    /// `update_uuid_revision()` for callers that return a result. It doesn't fail: a failure is only logged, and in
+    /// `DbConn::transaction()` the revision is only written after the commit.
+    pub async fn try_update_uuid_revision(uuid: &UserId, conn: &DbConn) -> EmptyResult {
+        Self::update_uuid_revision(uuid, conn).await;
+        Ok(())
+    }
+
+    /// Like `try_update_uuid_revision()`, for several users.
+    pub async fn try_update_uuid_revisions(uuids: Vec<UserId>, conn: &DbConn) -> EmptyResult {
+        if uuids.is_empty() || conn.defer_revisions(&uuids) {
+            return Ok(());
         }
         let updated_at = Utc::now().naive_utc();
         if let Err(e) = conn
@@ -565,6 +573,7 @@ impl User {
         {
             warn!("Failed to update user revisions: {e:#?}");
         }
+        Ok(())
     }
 
     pub async fn update_all_revisions(conn: &DbConn) -> EmptyResult {
@@ -584,6 +593,9 @@ impl User {
     }
 
     async fn update_revision_impl(uuid: &UserId, date: &NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        if conn.defer_revisions(std::slice::from_ref(uuid)) {
+            return Ok(());
+        }
         conn.run(move |conn| {
             retry(
                 || {

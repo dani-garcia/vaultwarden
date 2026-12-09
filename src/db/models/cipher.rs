@@ -638,7 +638,7 @@ impl Cipher {
             if !my_items.is_empty() {
                 CollectionCipher::delete_all_shared_by_organization(org_uuid, conn).await?;
                 let members = Membership::find_by_org(org_uuid, conn).await;
-                User::update_uuid_revisions(members.into_iter().map(|m| m.user_uuid).collect(), conn).await;
+                User::try_update_uuid_revisions(members.into_iter().map(|m| m.user_uuid).collect(), conn).await?;
             }
             Ok(())
         })
