@@ -2763,7 +2763,7 @@ async fn put_policy(
             .await?;
     }
 
-    let policy_data = OrgPolicy::send_policy_data(pol_type_enum, data.data)?;
+    let policy_data = OrgPolicy::send_policy_data(pol_type_enum, data.enabled, data.data)?;
 
     let mut policy = match current_policy {
         Some(p) => p,
