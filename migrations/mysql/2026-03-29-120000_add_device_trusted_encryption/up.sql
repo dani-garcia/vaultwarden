@@ -1,6 +1,6 @@
 SELECT if (
     NOT EXISTS(
-        SELECT DISTINCT index_name FROM information_schema.statistics
+        SELECT DISTINCT column_name FROM information_schema.columns
             WHERE table_schema = DATABASE()
                 AND table_name = 'devices'
                 AND column_name = 'encrypted_private_key'

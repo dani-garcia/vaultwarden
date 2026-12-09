@@ -9,7 +9,7 @@ export async function landing(
     test: Test,
     page: Page,
     user: { email: string, name: string, password: string },
-    options: { noReset?: bool } = {}
+    options: { noReset?: boolean } = {}
 ){
     await test.step('Landing page', async () => {
         if( !options.noReset ) {

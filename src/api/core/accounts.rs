@@ -1245,7 +1245,7 @@ struct MasterPasswordUnlockData {
     contained_key_id: Option<KeyId>,
 }
 
-/// The unlock data of both rotation endpoints. Device keys are ignored, as we don't support trusted devices.
+/// The unlock data of both rotation endpoints.
 ///
 /// Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Api/KeyManagement/Models/Requests/CommonUnlockDataRequestModel.cs#L7-L14>
 #[derive(Deserialize)]
@@ -1450,7 +1450,7 @@ fn validate_rotation_data(
     Ok(())
 }
 
-/// The keys a rotation re-shares the new user key with. The SDK needs all four lists, even when empty.
+/// The keys a rotation re-shares the new user key with.
 ///
 /// Ref: <https://github.com/bitwarden/server/blob/9030c42bf7d8f9ac2ff9fee85c39588d5eb81499/src/Core/KeyManagement/UserKey/Queries/KeyRotationDataQuery.cs#L14-L122>
 #[get("/accounts/key-management/key-rotation-data")]
@@ -1502,10 +1502,24 @@ async fn get_key_rotation_data(headers: Headers, conn: DbConn) -> JsonResult {
         }));
     }
 
+    let trusted_device_data: Vec<Value> = Device::find_by_user(user_id, &conn)
+        .await
+        .into_iter()
+        .filter(Device::is_trusted)
+        .map(|d| {
+            json!({
+                "id": d.uuid,
+                "encryptedPublicKey": d.encrypted_public_key,
+                "encryptedUserKey": d.encrypted_user_key,
+                "object": "trustedDeviceKeyData",
+            })
+        })
+        .collect();
+
     Ok(Json(json!({
         "organizationPasswordResetKeyData": organization_data,
         "emergencyAccessKeyData": emergency_access_data,
-        "trustedDeviceKeyData": [],
+        "trustedDeviceKeyData": trusted_device_data,
         "passkeyKeyData": super::webauthn_login::rotation_key_data(user_id, &conn).await,
         "object": "keyRotationData",
     })))
@@ -1783,13 +1797,10 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
     // Update device
     let mut device_updates: HashMap<DeviceId, UpdateDeviceKeysData> =
         data.unlock_data.device_key_unlock_data.into_iter().map(|d| (d.device_id.clone(), d)).collect();
-    for mut device in existing_devices {
+    for mut device in existing_devices.into_iter().filter(Device::is_trusted) {
         if let Some(update) = device_updates.remove(&device.uuid) {
             device.encrypted_public_key = Some(update.encrypted_public_key);
             device.encrypted_user_key = Some(update.encrypted_user_key);
-            device.save(true, &conn).await?;
-        } else if device.is_trusted() {
-            device.lost_trust();
             device.save(true, &conn).await?;
         }
     }
@@ -2457,14 +2468,16 @@ async fn post_devices_untrust(headers: Headers, data: Json<DevicesUntrusted>, co
     let untrusted = data.into_inner();
     if !untrusted.devices.is_empty() {
         for device_id in untrusted.devices {
-            warn!("Cannot find user {} device {} to untrust", device_id, headers.user.email);
-
             if let Some(mut device) = Device::find_by_uuid_and_user(&device_id, &headers.user.uuid, &conn).await {
                 if device.lost_trust() {
                     device.save(true, &conn).await?;
                 }
             } else {
-                warn!("Cannot find user {} device {} to untrust", device_id, headers.user.email);
+                warn!(
+                    "Cannot find device {} of user {} to untrust",
+                    device_id.to_string().escape_debug(),
+                    headers.user.email
+                );
             }
         }
     }
@@ -2573,9 +2586,16 @@ async fn put_device_keys(
     let mut device = headers.device;
     let data = data.into_inner();
 
-    device.encrypted_user_key = Some(data.encrypted_user_key).filter(|k| !k.is_empty());
-    device.encrypted_public_key = Some(data.encrypted_public_key).filter(|k| !k.is_empty());
-    device.encrypted_private_key = Some(data.encrypted_private_key).filter(|k| !k.is_empty());
+    if data.encrypted_user_key.is_empty()
+        || data.encrypted_public_key.is_empty()
+        || data.encrypted_private_key.is_empty()
+    {
+        err!("All three device keys are required")
+    }
+
+    device.encrypted_user_key = Some(data.encrypted_user_key);
+    device.encrypted_public_key = Some(data.encrypted_public_key);
+    device.encrypted_private_key = Some(data.encrypted_private_key);
     device.save(true, &conn).await?;
 
     Ok(Json(device.to_json()))

@@ -152,19 +152,21 @@ impl Device {
         matches!(
             DeviceType::from_i32(self.atype),
             DeviceType::ChromeBrowser
-                | DeviceType::FirefoxBrowser
-                | DeviceType::OperaBrowser
-                | DeviceType::EdgeBrowser
-                | DeviceType::IEBrowser
-                | DeviceType::UnknownBrowser
                 | DeviceType::DuckDuckGoBrowser
+                | DeviceType::EdgeBrowser
+                | DeviceType::FirefoxBrowser
+                | DeviceType::IEBrowser
+                | DeviceType::OperaBrowser
+                | DeviceType::SafariBrowser
+                | DeviceType::UnknownBrowser
+                | DeviceType::VivaldiBrowser
         )
     }
 
     pub fn is_desktop(&self) -> bool {
         matches!(
             DeviceType::from_i32(self.atype),
-            DeviceType::WindowsDesktop | DeviceType::MacOsDesktop | DeviceType::LinuxDesktop
+            DeviceType::WindowsDesktop | DeviceType::MacOsDesktop | DeviceType::LinuxDesktop | DeviceType::Uwp
         )
     }
 
@@ -172,9 +174,10 @@ impl Device {
         matches!(
             DeviceType::from_i32(self.atype),
             DeviceType::ChromeExtension
+                | DeviceType::EdgeExtension
                 | DeviceType::FirefoxExtension
                 | DeviceType::OperaExtension
-                | DeviceType::EdgeExtension
+                | DeviceType::SafariExtension
         )
     }
 
