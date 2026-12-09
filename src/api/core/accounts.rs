@@ -8,6 +8,7 @@ use rocket::{
     serde::json::Json,
 };
 use serde_json::Value;
+use serde_valid::Validate;
 
 use crate::{
     CONFIG,
@@ -2562,12 +2563,16 @@ async fn post_clear_device_token(device_id: DeviceId, ip: ClientIp, conn: DbConn
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Validate)] // Length are approximate, would need to be calculated, cf: https://github.com/bitwarden/server/blob/v2026.11.3/src/Core/Utilities/EncryptedStringAttribute.cs#L161
 struct DeviceKeysData {
     #[serde(alias = "EncryptedUserKey")]
+    #[validate(min_length = 52)] // AesCbc256_HmacSha256_B64: header (1) . iv (16) | ct (>0) | mac (32)
     encrypted_user_key: String,
     #[serde(alias = "EncryptedPublicKey")]
+    #[validate(min_length = 52)] // AesCbc256_HmacSha256_B64: header (1) . iv (16) | ct (>0) | mac (32)
     encrypted_public_key: String,
     #[serde(alias = "EncryptedPrivateKey")]
+    #[validate(min_length = 3)] // Rsa2048_OaepSha1_B64: header (1) . ct (>0)
     encrypted_private_key: String,
 }
 
@@ -2586,11 +2591,8 @@ async fn put_device_keys(
     let mut device = headers.device;
     let data = data.into_inner();
 
-    if data.encrypted_user_key.is_empty()
-        || data.encrypted_public_key.is_empty()
-        || data.encrypted_private_key.is_empty()
-    {
-        err!("All three device keys are required")
+    if let Err(err) = data.validate() {
+        err_code!(format!("Unprocessable request: {:?}", err), Status::UnprocessableEntity.code);
     }
 
     device.encrypted_user_key = Some(data.encrypted_user_key);
