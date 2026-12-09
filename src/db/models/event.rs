@@ -1,5 +1,8 @@
 use chrono::{NaiveDateTime, TimeDelta, Utc};
-use diesel::prelude::*;
+use diesel::{
+    prelude::*,
+    sql_types::{Nullable, Timestamp},
+};
 use serde_json::Value;
 
 use crate::{
@@ -297,12 +300,17 @@ impl Event {
         org_uuid: &OrganizationId,
         start: &NaiveDateTime,
         end: &NaiveDateTime,
+        before: Option<NaiveDateTime>,
         conn: &DbConn,
     ) -> Vec<Self> {
         conn.run(move |conn| {
+            // Like upstream: up to `end` included, or with a continuation token only the events strictly before it
+            let before = before.into_sql::<Nullable<Timestamp>>();
             event::table
                 .filter(event::org_uuid.eq(org_uuid))
-                .filter(event::event_date.between(start, end))
+                .filter(event::event_date.ge(start))
+                .filter(before.is_not_null().or(event::event_date.le(end)))
+                .filter(before.is_null().or(event::event_date.nullable().lt(before)))
                 .order_by(event::event_date.desc())
                 .limit(Self::PAGE_SIZE)
                 .load::<Self>(conn)
@@ -323,16 +331,21 @@ impl Event {
         member_uuid: &MembershipId,
         start: &NaiveDateTime,
         end: &NaiveDateTime,
+        before: Option<NaiveDateTime>,
         conn: &DbConn,
     ) -> Vec<Self> {
         conn.run(move |conn| {
+            // Like upstream: up to `end` included, or with a continuation token only the events strictly before it
+            let before = before.into_sql::<Nullable<Timestamp>>();
             event::table
                 .inner_join(
                     users_organizations::table
                         .on(users_organizations::uuid.eq(member_uuid).and(users_organizations::org_uuid.eq(org_uuid))),
                 )
                 .filter(event::org_uuid.eq(org_uuid))
-                .filter(event::event_date.between(start, end))
+                .filter(event::event_date.ge(start))
+                .filter(before.is_not_null().or(event::event_date.le(end)))
+                .filter(before.is_null().or(event::event_date.nullable().lt(before)))
                 .filter(
                     event::act_user_uuid.eq(users_organizations::user_uuid.nullable()).or(
                         // Like upstream, Send events are only listed for whoever did them, so not the accesses to
@@ -358,13 +371,18 @@ impl Event {
         org_uuid: &OrganizationId,
         start: &NaiveDateTime,
         end: &NaiveDateTime,
+        before: Option<NaiveDateTime>,
         conn: &DbConn,
     ) -> Vec<Self> {
         conn.run(move |conn| {
+            // Like upstream: up to `end` included, or with a continuation token only the events strictly before it
+            let before = before.into_sql::<Nullable<Timestamp>>();
             event::table
                 .filter(event::cipher_uuid.eq(cipher_uuid))
                 .filter(event::org_uuid.eq(org_uuid))
-                .filter(event::event_date.between(start, end))
+                .filter(event::event_date.ge(start))
+                .filter(before.is_not_null().or(event::event_date.le(end)))
+                .filter(before.is_null().or(event::event_date.nullable().lt(before)))
                 .order_by(event::event_date.desc())
                 .limit(Self::PAGE_SIZE)
                 .load::<Self>(conn)
@@ -379,13 +397,18 @@ impl Event {
         send_uuid: &SendId,
         start: &NaiveDateTime,
         end: &NaiveDateTime,
+        before: Option<NaiveDateTime>,
         conn: &DbConn,
     ) -> Vec<Self> {
         conn.run(move |conn| {
+            // Like upstream: up to `end` included, or with a continuation token only the events strictly before it
+            let before = before.into_sql::<Nullable<Timestamp>>();
             event::table
                 .filter(event::send_uuid.eq(send_uuid))
                 .filter(event::org_uuid.eq(org_uuid))
-                .filter(event::event_date.between(start, end))
+                .filter(event::event_date.ge(start))
+                .filter(before.is_not_null().or(event::event_date.le(end)))
+                .filter(before.is_null().or(event::event_date.nullable().lt(before)))
                 .order_by(event::event_date.desc())
                 .limit(Self::PAGE_SIZE)
                 .load::<Self>(conn)
