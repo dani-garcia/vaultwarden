@@ -1195,8 +1195,9 @@ fn check_role_manageable(caller_type: MembershipType, target_type: i32) -> Empty
     }
 }
 
-/// Checks what a Custom member with Manage users gives a member: only permissions they have themselves, and access to
-/// collections and groups in their organization. As in Bitwarden, Manage users may change any group membership.
+/// Check member invite/edit
+///  Ensure that the caller only grant permissions they have themselves.
+///  Ensure collections and groups are part of the correct organization.
 async fn check_member_grants(
     headers: &ManageUsersHeaders,
     membership: Option<&Membership>,
@@ -1242,7 +1243,9 @@ async fn check_member_grants(
             && permissions.get("deleteAnyCollection") == Some(&json!(true))
             && permissions.get("createNewCollections") == Some(&json!(true)));
 
-    let posted_collections = if !access_all && !collections.is_empty() {
+    let posted_collections = if collections.is_empty() {
+        Vec::new()
+    } else {
         let org_collections: HashMap<CollectionId, Collection> = Collection::find_by_organization(org_id, conn)
             .await
             .into_iter()
@@ -1267,8 +1270,6 @@ async fn check_member_grants(
             }
         }
         out
-    } else {
-        Vec::new()
     };
 
     if !groups.is_empty() {
@@ -1893,7 +1894,7 @@ async fn edit_member(
     GroupUser::delete_all_by_member(&member_to_edit.uuid, &conn).await?;
 
     for group_id in data.groups {
-        let group_entry = GroupUser::new(group_id.clone(), member_to_edit.uuid.clone());
+        let group_entry = GroupUser::new(group_id, member_to_edit.uuid.clone());
         group_entry.save(&conn).await?;
     }
 
@@ -3262,7 +3263,7 @@ impl GroupRequest {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CollectionData {
     id: CollectionId,
@@ -4210,7 +4211,7 @@ mod tests {
             }
 
             let escalated =
-                HashMap::from([(CustomPermission::EditAnyCollection.json_key().to_string(), Value::Bool(true))]);
+                HashMap::from([(CustomPermission::EditAnyCollection.json_key().to_owned(), Value::Bool(true))]);
             assert!(
                 check_member_grants(
                     &headers,
