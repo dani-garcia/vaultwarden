@@ -23,8 +23,8 @@ use crate::{
         models::{
             AuthRequest, AuthRequestId, Cipher, CipherId, Device, DeviceId, DeviceWithAuthRequest, EmergencyAccess,
             EmergencyAccessId, EventType, Folder, FolderId, Invitation, KeyId, Membership, MembershipId, OrgPolicy,
-            OrgPolicyType, Organization, OrganizationId, Send, SendId, SignatureAlgorithm, User, UserId, UserKdfType,
-            UserSignatureKeyPair, WebauthnCredential,
+            OrgPolicyType, Organization, OrganizationId, Send, SendId, SignatureAlgorithm, SsoUser, User, UserId,
+            UserKdfType, UserSignatureKeyPair, WebauthnCredential,
         },
     },
     mail,
@@ -594,11 +594,12 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
     enforce_password_hint_setting(password_hint.as_ref())?;
     let account_keys = ValidatedAccountKeys::for_registration(data.account_keys, data.keys)?;
 
-    let existing_user = User::find_by_mail(&email, &conn).await;
+    let existing_user = SsoUser::find_by_mail(&email, &conn).await;
     let is_new_user = existing_user.is_none();
     let mut user = match existing_user {
-        Some(user) => {
-            if !user.password_hash.is_empty() {
+        Some((user, sso_user)) => {
+            // An account that an identity provider is linked to gets its master password after logging in with SSO
+            if !user.password_hash.is_empty() || sso_user.is_some() {
                 err!("Registration not allowed or user already exists")
             }
 
