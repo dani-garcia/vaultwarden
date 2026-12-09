@@ -750,7 +750,36 @@ async fn put_organization_collection_update(
     }
     collection.external_id = data.external_id.filter(|e| !e.trim().is_empty());
 
-    collection.save(&conn).await?;
+    // In one transaction, since the access is removed and added again row by row: a failure must not leave it half
+    // replaced. Like upstream, the update is only logged once it is stored.
+    conn.transaction(async || {
+        collection.save(&conn).await?;
+
+        CollectionGroup::delete_all_by_collection(&col_id, &org_id, &conn).await?;
+
+        for group in data.groups {
+            CollectionGroup::new(col_id.clone(), group.id, group.read_only, group.hide_passwords, group.manage)
+                .save(&org_id, &conn)
+                .await?;
+        }
+
+        CollectionUser::delete_all_by_collection(&col_id, &conn).await?;
+
+        for user in data.users {
+            let Some(member) = Membership::find_by_uuid_and_org(&user.id, &org_id, &conn).await else {
+                err!("User is not part of organization")
+            };
+
+            if member.access_all {
+                continue;
+            }
+
+            CollectionUser::save(&member.user_uuid, &col_id, user.read_only, user.hide_passwords, user.manage, &conn)
+                .await?;
+        }
+        Ok(())
+    })
+    .await?;
 
     log_event(
         EventType::CollectionUpdated,
@@ -762,29 +791,6 @@ async fn put_organization_collection_update(
         &conn,
     )
     .await;
-
-    CollectionGroup::delete_all_by_collection(&col_id, &org_id, &conn).await?;
-
-    for group in data.groups {
-        CollectionGroup::new(col_id.clone(), group.id, group.read_only, group.hide_passwords, group.manage)
-            .save(&org_id, &conn)
-            .await?;
-    }
-
-    CollectionUser::delete_all_by_collection(&col_id, &conn).await?;
-
-    for user in data.users {
-        let Some(member) = Membership::find_by_uuid_and_org(&user.id, &org_id, &conn).await else {
-            err!("User is not part of organization")
-        };
-
-        if member.access_all {
-            continue;
-        }
-
-        CollectionUser::save(&member.user_uuid, &col_id, user.read_only, user.hide_passwords, user.manage, &conn)
-            .await?;
-    }
 
     Ok(Json(collection.to_json_details(&headers.user.uuid, None, &conn).await))
 }
@@ -1859,29 +1865,46 @@ async fn edit_member(
     let demoted = member_to_edit.atype >= MembershipType::Admin && new_type < MembershipType::Admin;
     member_to_edit.change_type(new_type, access_all, custom_permissions.as_ref(), &conn).await?;
 
-    // Delete all the odd collections, but keep the member's My Items
-    CollectionUser::delete_all_but_my_items_by_user_and_org(&member_to_edit.user_uuid, &org_id, &conn).await?;
+    // In one transaction, since the access is removed and added again row by row: a failure must not leave the member
+    // half updated. Like upstream, the update is only logged once it is stored.
+    conn.transaction(async || {
+        // Delete all the odd collections, but keep the member's My Items
+        CollectionUser::delete_all_but_my_items_by_user_and_org(&member_to_edit.user_uuid, &org_id, &conn).await?;
 
-    // If no accessAll, add the collections received
-    if !member_to_edit.access_all {
-        for col in posted_collections {
-            CollectionUser::save(
-                &member_to_edit.user_uuid,
-                &col.id,
-                col.read_only,
-                col.hide_passwords,
-                col.manage,
-                &conn,
-            )
-            .await?;
+        // If no accessAll, add the collections received
+        if !member_to_edit.access_all {
+            for col in posted_collections {
+                CollectionUser::save(
+                    &member_to_edit.user_uuid,
+                    &col.id,
+                    col.read_only,
+                    col.hide_passwords,
+                    col.manage,
+                    &conn,
+                )
+                .await?;
+            }
         }
-    }
 
-    GroupUser::delete_all_by_member(&member_to_edit.uuid, &conn).await?;
+        GroupUser::delete_all_by_member(&member_to_edit.uuid, &conn).await?;
 
-    for group_id in data.groups {
-        let group_entry = GroupUser::new(group_id, member_to_edit.uuid.clone());
-        group_entry.save(&conn).await?;
+        for group_id in data.groups {
+            let group_entry = GroupUser::new(group_id, member_to_edit.uuid.clone());
+            group_entry.save(&conn).await?;
+        }
+
+        member_to_edit.save(&conn).await
+    })
+    .await?;
+
+    // Only once the demotion is stored, like upstream, see `confirm_invite_impl()`
+    if demoted {
+        Collection::create_default_user_collection(
+            &member_to_edit,
+            data.default_user_collection_name.as_deref(),
+            &conn,
+        )
+        .await?;
     }
 
     log_event(
@@ -1895,16 +1918,6 @@ async fn edit_member(
     )
     .await;
 
-    member_to_edit.save(&conn).await?;
-    // Only once the demotion is stored, like upstream, see `confirm_invite_impl()`
-    if demoted {
-        Collection::create_default_user_collection(
-            &member_to_edit,
-            data.default_user_collection_name.as_deref(),
-            &conn,
-        )
-        .await?;
-    }
     Ok(())
 }
 
@@ -3318,10 +3331,15 @@ async fn post_groups(
     group_request.validate(&org_id, &conn).await?;
 
     let group = group_request.to_group(&org_id);
+    let group_id = group.uuid.clone();
+
+    let response =
+        add_update_group(group, group_request.collections, group_request.users, org_id.clone(), &headers, &conn)
+            .await?;
 
     log_event(
         EventType::GroupCreated,
-        &group.uuid,
+        &group_id,
         &org_id,
         &headers.user.uuid,
         headers.device.atype,
@@ -3330,7 +3348,7 @@ async fn post_groups(
     )
     .await;
 
-    add_update_group(group, group_request.collections, group_request.users, org_id, &headers, &conn).await
+    Ok(response)
 }
 
 #[put("/organizations/<org_id>/groups/<group_id>", data = "<data>")]
@@ -3360,12 +3378,19 @@ async fn put_group(
 
     let updated_group = group_request.update_group(group);
 
-    CollectionGroup::delete_all_by_group(&group_id, &org_id, &conn).await?;
-    GroupUser::delete_all_by_group(&group_id, &org_id, &conn).await?;
+    let response = add_update_group(
+        updated_group,
+        group_request.collections,
+        group_request.users,
+        org_id.clone(),
+        &headers,
+        &conn,
+    )
+    .await?;
 
     log_event(
         EventType::GroupUpdated,
-        &updated_group.uuid,
+        &group_id,
         &org_id,
         &headers.user.uuid,
         headers.device.atype,
@@ -3374,7 +3399,7 @@ async fn put_group(
     )
     .await;
 
-    add_update_group(updated_group, group_request.collections, group_request.users, org_id, &headers, &conn).await
+    Ok(response)
 }
 
 async fn add_update_group(
@@ -3385,17 +3410,28 @@ async fn add_update_group(
     headers: &ManageGroupsHeaders,
     conn: &DbConn,
 ) -> JsonResult {
-    group.save(conn).await?;
+    // In one transaction, since the access is removed and added again row by row: a failure must not leave the group
+    // half replaced. Like upstream, the changes are only logged once they are stored.
+    conn.transaction(async || {
+        group.save(conn).await?;
 
-    for col_selection in collections {
-        let collection_group = col_selection.to_collection_group(group.uuid.clone());
-        collection_group.save(&org_id, conn).await?;
-    }
+        CollectionGroup::delete_all_by_group(&group.uuid, &org_id, conn).await?;
+        GroupUser::delete_all_by_group(&group.uuid, &org_id, conn).await?;
+
+        for col_selection in collections {
+            let collection_group = col_selection.to_collection_group(group.uuid.clone());
+            collection_group.save(&org_id, conn).await?;
+        }
+
+        for assigned_member in &members {
+            let user_entry = GroupUser::new(group.uuid.clone(), assigned_member.clone());
+            user_entry.save(conn).await?;
+        }
+        Ok(())
+    })
+    .await?;
 
     for assigned_member in members {
-        let user_entry = GroupUser::new(group.uuid.clone(), assigned_member.clone());
-        user_entry.save(conn).await?;
-
         log_event(
             EventType::OrganizationUserUpdatedGroups,
             &assigned_member,
