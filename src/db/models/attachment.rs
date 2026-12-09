@@ -121,10 +121,11 @@ impl Attachment {
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
+        let tries = conn.max_tries(10);
         conn.run(move |conn| {
             crate::util::retry(
                 || diesel::delete(attachments::table.filter(attachments::id.eq(&self.id))).execute(conn),
-                10,
+                tries,
             )
             .map(|_| ())
             .map_res("Error deleting attachment")

@@ -213,7 +213,7 @@ impl Collection {
 /// Database methods
 impl Collection {
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        self.update_users_revision(conn).await;
+        self.update_users_revision(conn).await?;
 
         if self.is_default_user_collection() {
             // Only ever updated here. They are created by `create_default_user_collections()`: on MySQL, the upsert
@@ -252,7 +252,7 @@ impl Collection {
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
-        self.update_users_revision(conn).await;
+        self.update_users_revision(conn).await?;
         CollectionCipher::delete_all_by_collection(&self.uuid, conn).await?;
         CollectionUser::delete_all_by_collection(&self.uuid, conn).await?;
         CollectionGroup::delete_all_by_collection(&self.uuid, &self.org_uuid, conn).await?;
@@ -272,16 +272,17 @@ impl Collection {
         Ok(())
     }
 
-    pub async fn update_users_revision(&self, conn: &DbConn) {
+    pub async fn update_users_revision(&self, conn: &DbConn) -> EmptyResult {
         if let Some(owner) = &self.default_user_uuid {
             if Membership::find_confirmed_by_user_and_org(owner, &self.org_uuid, conn).await.is_some() {
-                User::update_uuid_revision(owner, conn).await;
+                User::try_update_uuid_revision(owner, conn).await?;
             }
-            return;
+            return Ok(());
         }
         for member in &Membership::find_by_collection_and_org(&self.uuid, &self.org_uuid, conn).await {
-            User::update_uuid_revision(&member.user_uuid, conn).await;
+            User::try_update_uuid_revision(&member.user_uuid, conn).await?;
         }
+        Ok(())
     }
 
     pub async fn find_by_uuid(uuid: &CollectionId, conn: &DbConn) -> Option<Self> {
@@ -568,7 +569,7 @@ impl Collection {
 
             match result {
                 Ok(changed) => {
-                    User::update_uuid_revisions(changed, conn).await;
+                    User::try_update_uuid_revisions(changed, conn).await?;
                     return Ok(());
                 }
                 Err(DieselError::DatabaseError(
@@ -1016,7 +1017,7 @@ impl CollectionUser {
         manage: bool,
         conn: &DbConn,
     ) -> EmptyResult {
-        User::update_uuid_revision(user_uuid, conn).await;
+        User::try_update_uuid_revision(user_uuid, conn).await?;
 
         let values = (
             users_collections::user_uuid.eq(user_uuid),
@@ -1138,7 +1139,7 @@ impl CollectionUser {
 
     pub async fn delete_all_by_collection(collection_uuid: &CollectionId, conn: &DbConn) -> EmptyResult {
         for collection in &Self::find_by_collection(collection_uuid, conn).await {
-            User::update_uuid_revision(&collection.user_uuid, conn).await;
+            User::try_update_uuid_revision(&collection.user_uuid, conn).await?;
         }
 
         conn.run(move |conn| {
@@ -1181,7 +1182,7 @@ impl CollectionUser {
         org_uuid: &OrganizationId,
         conn: &DbConn,
     ) -> EmptyResult {
-        User::update_uuid_revision(user_uuid, conn).await;
+        User::try_update_uuid_revision(user_uuid, conn).await?;
 
         conn.run(move |conn| {
             diesel::delete(
@@ -1213,7 +1214,7 @@ impl CollectionUser {
 /// Database methods
 impl CollectionCipher {
     pub async fn save(cipher_uuid: &CipherId, collection_uuid: &CollectionId, conn: &DbConn) -> EmptyResult {
-        Self::update_users_revision(collection_uuid, conn).await;
+        Self::update_users_revision(collection_uuid, conn).await?;
 
         db_run! { conn:
             mysql {
@@ -1242,7 +1243,7 @@ impl CollectionCipher {
     }
 
     pub async fn delete(cipher_uuid: &CipherId, collection_uuid: &CollectionId, conn: &DbConn) -> EmptyResult {
-        Self::update_users_revision(collection_uuid, conn).await;
+        Self::update_users_revision(collection_uuid, conn).await?;
 
         conn.run(move |conn| {
             diesel::delete(
@@ -1274,10 +1275,11 @@ impl CollectionCipher {
         .await
     }
 
-    pub async fn update_users_revision(collection_uuid: &CollectionId, conn: &DbConn) {
+    pub async fn update_users_revision(collection_uuid: &CollectionId, conn: &DbConn) -> EmptyResult {
         if let Some(collection) = Collection::find_by_uuid(collection_uuid, conn).await {
-            collection.update_users_revision(conn).await;
+            collection.update_users_revision(conn).await?;
         }
+        Ok(())
     }
 
     /// The organizations' ciphers that are in My Items collections only.

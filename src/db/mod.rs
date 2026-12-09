@@ -361,6 +361,21 @@ impl DbConn {
         result
     }
 
+    /// Whether `transaction()` runs on this connection. A failed statement may have ended the transaction then, MySQL
+    /// rolls it back on a deadlock: its error must be returned, and the statement must not be tried again on its own.
+    pub fn in_transaction(&self) -> bool {
+        self.transaction_open.load(Ordering::Acquire)
+    }
+
+    /// How often a statement may be tried: only once in a transaction, see `in_transaction()`.
+    pub fn max_tries(&self, tries: u32) -> u32 {
+        if self.in_transaction() {
+            1
+        } else {
+            tries
+        }
+    }
+
     pub async fn run<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&mut DbConnInner) -> R + Send,

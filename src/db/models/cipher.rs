@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::{
     CONFIG,
     api::{
-        EmptyResult,
+        ApiResult, EmptyResult,
         core::{CipherData, CipherSyncData, CipherSyncType},
     },
     db::{
@@ -533,11 +533,11 @@ impl Cipher {
         type_data_json
     }
 
-    pub async fn update_users_revision(&self, conn: &DbConn) -> Vec<UserId> {
+    pub async fn update_users_revision(&self, conn: &DbConn) -> ApiResult<Vec<UserId>> {
         let mut user_uuids = Vec::new();
         match self.user_uuid {
             Some(ref user_uuid) => {
-                User::update_uuid_revision(user_uuid, conn).await;
+                User::try_update_uuid_revision(user_uuid, conn).await?;
                 user_uuids.push(user_uuid.clone());
             }
             None => {
@@ -548,11 +548,11 @@ impl Cipher {
                     if let Some(owners) = CollectionCipher::find_my_items_owners_if_only(&self.uuid, conn).await {
                         for owner in owners {
                             if Membership::find_confirmed_by_user_and_org(&owner, org_uuid, conn).await.is_some() {
-                                User::update_uuid_revision(&owner, conn).await;
+                                User::try_update_uuid_revision(&owner, conn).await?;
                                 user_uuids.push(owner);
                             }
                         }
-                        return user_uuids;
+                        return Ok(user_uuids);
                     }
 
                     // users having access to the collection
@@ -564,17 +564,17 @@ impl Cipher {
                         collection_users.extend(group_users);
                     }
                     for member in collection_users {
-                        User::update_uuid_revision(&member.user_uuid, conn).await;
+                        User::try_update_uuid_revision(&member.user_uuid, conn).await?;
                         user_uuids.push(member.user_uuid.clone());
                     }
                 }
             }
         }
-        user_uuids
+        Ok(user_uuids)
     }
 
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
-        self.update_users_revision(conn).await;
+        self.update_users_revision(conn).await?;
         self.updated_at = Utc::now().naive_utc();
 
         db_run! { conn:
@@ -600,7 +600,7 @@ impl Cipher {
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
-        self.update_users_revision(conn).await;
+        self.update_users_revision(conn).await?;
 
         FolderCipher::delete_all_by_cipher(&self.uuid, conn).await?;
         CollectionCipher::delete_all_by_cipher(&self.uuid, conn).await?;
@@ -638,7 +638,7 @@ impl Cipher {
             if !my_items.is_empty() {
                 CollectionCipher::delete_all_shared_by_organization(org_uuid, conn).await?;
                 let members = Membership::find_by_org(org_uuid, conn).await;
-                User::update_uuid_revisions(members.into_iter().map(|m| m.user_uuid).collect(), conn).await;
+                User::try_update_uuid_revisions(members.into_iter().map(|m| m.user_uuid).collect(), conn).await?;
             }
             Ok(())
         })
@@ -679,7 +679,7 @@ impl Cipher {
         user_uuid: &UserId,
         conn: &DbConn,
     ) -> EmptyResult {
-        User::update_uuid_revision(user_uuid, conn).await;
+        User::try_update_uuid_revision(user_uuid, conn).await?;
         self.move_to_folder_without_revision_update(folder_uuid, user_uuid, conn).await
     }
 

@@ -537,17 +537,31 @@ impl User {
         .await
     }
 
+    /// Best effort: a failure is only logged. Code that may run in a transaction uses `try_update_uuid_revision()`.
     pub async fn update_uuid_revision(uuid: &UserId, conn: &DbConn) {
         if let Err(e) = Self::update_revision_impl(uuid, &Utc::now().naive_utc(), conn).await {
             warn!("Failed to update revision for {uuid}: {e:#?}");
         }
     }
 
-    pub async fn update_uuid_revisions(uuids: Vec<UserId>, conn: &DbConn) {
+    /// Like `update_uuid_revision()`, but in a transaction a failure is returned, see `DbConn::in_transaction()`.
+    pub async fn try_update_uuid_revision(uuid: &UserId, conn: &DbConn) -> EmptyResult {
+        if let Err(e) = Self::update_revision_impl(uuid, &Utc::now().naive_utc(), conn).await {
+            if conn.in_transaction() {
+                return Err(e);
+            }
+            warn!("Failed to update revision for {uuid}: {e:#?}");
+        }
+        Ok(())
+    }
+
+    /// Like `try_update_uuid_revision()`, for several users.
+    pub async fn try_update_uuid_revisions(uuids: Vec<UserId>, conn: &DbConn) -> EmptyResult {
         if uuids.is_empty() {
-            return;
+            return Ok(());
         }
         let updated_at = Utc::now().naive_utc();
+        let tries = conn.max_tries(10);
         if let Err(e) = conn
             .run(move |conn| {
                 retry(
@@ -556,15 +570,19 @@ impl User {
                             .set(users::updated_at.eq(updated_at))
                             .execute(conn)
                     },
-                    10,
+                    tries,
                 )
                 .map(|_| ())
                 .map_res("Error updating user revisions")
             })
             .await
         {
+            if conn.in_transaction() {
+                return Err(e);
+            }
             warn!("Failed to update user revisions: {e:#?}");
         }
+        Ok(())
     }
 
     pub async fn update_all_revisions(conn: &DbConn) -> EmptyResult {
@@ -584,6 +602,7 @@ impl User {
     }
 
     async fn update_revision_impl(uuid: &UserId, date: &NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        let tries = conn.max_tries(10);
         conn.run(move |conn| {
             retry(
                 || {
@@ -591,7 +610,7 @@ impl User {
                         .set(users::updated_at.eq(date))
                         .execute(conn)
                 },
-                10,
+                tries,
             )
             .map_res("Error updating user revision")
         })

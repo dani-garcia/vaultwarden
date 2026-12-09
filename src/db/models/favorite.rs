@@ -40,7 +40,7 @@ impl Favorite {
         let (old, new) = (Self::is_favorite(cipher_uuid, user_uuid, conn).await, favorite);
         match (old, new) {
             (false, true) => {
-                User::update_uuid_revision(user_uuid, conn).await;
+                User::try_update_uuid_revision(user_uuid, conn).await?;
                 conn.run(move |conn| {
                     diesel::insert_into(favorites::table)
                         .values((favorites::user_uuid.eq(user_uuid), favorites::cipher_uuid.eq(cipher_uuid)))
@@ -50,7 +50,7 @@ impl Favorite {
                 .await
             }
             (true, false) => {
-                User::update_uuid_revision(user_uuid, conn).await;
+                User::try_update_uuid_revision(user_uuid, conn).await?;
                 conn.run(move |conn| {
                     diesel::delete(
                         favorites::table

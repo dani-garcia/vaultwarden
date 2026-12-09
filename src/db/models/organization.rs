@@ -1073,7 +1073,7 @@ impl Membership {
             err!("A Custom role membership can't have access to all collections")
         }
 
-        User::update_uuid_revision(&self.user_uuid, conn).await;
+        User::try_update_uuid_revision(&self.user_uuid, conn).await?;
 
         db_run! { conn:
             mysql {
@@ -1151,7 +1151,7 @@ impl Membership {
 
         // The members that now reach the former My Items collection sync it
         for collection_uuid in &converted {
-            CollectionCipher::update_users_revision(collection_uuid, conn).await;
+            CollectionCipher::update_users_revision(collection_uuid, conn).await?;
         }
         Ok(())
     }
