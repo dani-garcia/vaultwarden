@@ -1,6 +1,7 @@
 mod query_logger;
 
 use std::{
+    collections::HashSet,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -25,6 +26,7 @@ use tokio::{
 
 use crate::{
     CONFIG,
+    db::models::{User, UserId},
     error::{Error, MapResult},
 };
 
@@ -127,6 +129,8 @@ pub struct DbConn {
     conn: Arc<Mutex<Option<PooledConnection<DbConnManager>>>>,
     permit: Option<OwnedSemaphorePermit>,
     transaction_open: AtomicBool,
+    /// Inside `transaction`, the users whose revision it bumps once it commits.
+    deferred_revisions: std::sync::Mutex<Option<HashSet<UserId>>>,
 }
 
 #[derive(Debug)]
@@ -260,6 +264,7 @@ impl DbPool {
             conn: Arc::new(Mutex::new(Some(c))),
             permit: Some(permit),
             transaction_open: AtomicBool::new(false),
+            deferred_revisions: std::sync::Mutex::default(),
         })
     }
 }
@@ -340,6 +345,8 @@ impl DbConnType {
 impl DbConn {
     /// Run asynchronous model calls on this request's pooled connection in one transaction.
     /// Send external notifications only after this returns successfully.
+    ///
+    /// User revision bumps made inside are written once per user after the commit, and dropped if it rolls back.
     pub async fn transaction<F, Fut, T>(&self, operation: F) -> Result<T, Error>
     where
         F: FnOnce() -> Fut,
@@ -347,7 +354,9 @@ impl DbConn {
     {
         self.run(|conn| conn.batch_execute("BEGIN")).await.map_res("Error starting database transaction")?;
         self.transaction_open.store(true, Ordering::Release);
+        self.deferred_revisions().get_or_insert_default();
         let result = operation().await;
+        let revisions = self.deferred_revisions().take();
         if result.is_ok() {
             let committed = self.run(|conn| conn.batch_execute("COMMIT")).await;
             let closed = committed.is_ok() || self.run(|conn| conn.batch_execute("ROLLBACK")).await.is_ok();
@@ -355,10 +364,29 @@ impl DbConn {
                 self.transaction_open.store(false, Ordering::Release);
             }
             committed.map_res("Error committing database transaction")?;
+            if let Some(users) = revisions {
+                User::try_update_uuid_revisions(users.into_iter().collect(), self).await?;
+            }
         } else if self.run(|conn| conn.batch_execute("ROLLBACK")).await.is_ok() {
             self.transaction_open.store(false, Ordering::Release);
         }
         result
+    }
+
+    /// Inside `transaction`, records the users whose revision to bump once it commits, so that clients only sync
+    /// again when the change is stored, and returns true. Outside, returns false.
+    pub(crate) fn defer_revisions(&self, users: &[UserId]) -> bool {
+        match self.deferred_revisions().as_mut() {
+            Some(deferred) => {
+                deferred.extend(users.iter().cloned());
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn deferred_revisions(&self) -> std::sync::MutexGuard<'_, Option<HashSet<UserId>>> {
+        self.deferred_revisions.lock().expect("deferred revisions lock poisoned")
     }
 
     /// Whether `transaction()` runs on this connection. A failed statement may have ended the transaction then, MySQL
@@ -621,6 +649,7 @@ pub mod test_db {
                 conn: Arc::new(Mutex::new(Some(self.pool.get().unwrap()))),
                 permit: None,
                 transaction_open: AtomicBool::new(false),
+                deferred_revisions: std::sync::Mutex::default(),
             }
         }
     }
@@ -784,6 +813,35 @@ pub mod test_db {
                 // The same live connection must accept another transaction, before DbConn::drop can help.
                 conn.run(|c| c.batch_execute("BEGIN; ROLLBACK")).await.unwrap();
             }
+        });
+    }
+
+    #[test]
+    fn transactions_bump_revisions_once_committed() {
+        run(async |db| {
+            let conn = db.conn();
+            let org = organization(&conn).await;
+            let (user, _) = member(&conn, &org.uuid, MembershipType::User, &[]).await;
+            let revision = async || User::find_by_uuid(&user.uuid, &conn).await.unwrap().updated_at;
+            let before = revision().await;
+
+            let rolled_back: Result<(), super::Error> = conn
+                .transaction(async || {
+                    User::try_update_uuid_revision(&user.uuid, &conn).await?;
+                    err!("Refused")
+                })
+                .await;
+            assert!(rolled_back.is_err());
+            assert_eq!(revision().await, before);
+
+            conn.transaction(async || {
+                User::try_update_uuid_revision(&user.uuid, &conn).await?;
+                assert_eq!(revision().await, before);
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert!(revision().await > before);
         });
     }
 

@@ -557,7 +557,7 @@ impl User {
 
     /// Like `try_update_uuid_revision()`, for several users.
     pub async fn try_update_uuid_revisions(uuids: Vec<UserId>, conn: &DbConn) -> EmptyResult {
-        if uuids.is_empty() {
+        if uuids.is_empty() || conn.defer_revisions(&uuids) {
             return Ok(());
         }
         let updated_at = Utc::now().naive_utc();
@@ -602,6 +602,9 @@ impl User {
     }
 
     async fn update_revision_impl(uuid: &UserId, date: &NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        if conn.defer_revisions(std::slice::from_ref(uuid)) {
+            return Ok(());
+        }
         let tries = conn.max_tries(10);
         conn.run(move |conn| {
             retry(
