@@ -18,7 +18,6 @@ use chrono::{DateTime, TimeDelta, Utc};
 use ipnet::IpNet;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, errors::ErrorKind};
 use num_traits::FromPrimitive;
-use openssl::rsa::Rsa;
 use serde::{de::DeserializeOwned, ser::Serialize};
 
 use rocket::{
@@ -30,6 +29,7 @@ use crate::{
     CONFIG,
     api::ApiResult,
     config::PathType,
+    crypto::{rsa_from_pem, rsa_priv_der, rsa_priv_pem, rsa_private_key, rsa_pub_der},
     db::{
         DbConn,
         models::{
@@ -89,17 +89,17 @@ pub async fn initialize_keys() -> Result<(), Error> {
 
     let (priv_key, priv_key_buffer) = if let Some(priv_key_buffer) = priv_key_buffer {
         let pem = priv_key_buffer.to_vec();
-        (Rsa::private_key_from_pem(&pem)?, pem)
+        (rsa_from_pem(&String::from_utf8_lossy(pem.as_slice()))?, pem)
     } else {
-        let rsa_key = Rsa::generate(2048)?;
-        let priv_key_buffer = rsa_key.private_key_to_pem()?;
-        operator.write(&rsa_key_filename, priv_key_buffer.clone()).await?;
+        let rsa_key = rsa_private_key()?;
+        let pem = rsa_priv_pem(&rsa_key)?;
+        operator.write(&rsa_key_filename, pem.clone()).await?;
         info!("Private key '{}' created correctly", CONFIG.private_rsa_key());
-        (rsa_key, priv_key_buffer)
+        (rsa_key, pem.into_bytes())
     };
 
-    let enc = EncodingKey::from_rsa_der(&priv_key.private_key_to_der()?);
-    let dec = DecodingKey::from_rsa_der(&priv_key.public_key_to_der_pkcs1()?);
+    let enc = EncodingKey::from_rsa_der(rsa_priv_der(&priv_key)?.as_bytes());
+    let dec = DecodingKey::from_rsa_der(rsa_pub_der(&priv_key)?.as_bytes());
     if PRIVATE_RSA_KEY.set(enc).is_err() {
         err!("PRIVATE_RSA_KEY must only be initialized once")
     }

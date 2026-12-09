@@ -33,8 +33,6 @@ mysql = ["diesel/mysql", "diesel_migrations/mysql"]
 postgresql = ["diesel/postgres", "diesel_migrations/postgres"]
 sqlite_system = ["diesel/sqlite", "diesel_migrations/sqlite"] # Dynamically link SQLite
 sqlite = ["sqlite_system", "libsqlite3-sys/bundled"] # Statically link SQLite into the binary instead of dynamically.
-# Enable to use a vendored and statically linked openssl
-vendored_openssl = ["openssl/vendored"]
 # Enable MiMalloc memory allocator to replace the default malloc
 # This can improve performance for Alpine builds
 enable_mimalloc = ["dep:mimalloc"]
@@ -130,6 +128,7 @@ libsqlite3-sys = { version = "0.40.0", optional = true }
 aws-lc-rs = "1.19.0"
 rand = "0.10.4"
 rustls = { version = "0.23.48", features = ["aws-lc-rs", "std"], default-features = false }
+rsa = { version = "0.10.0", features = ["encoding"], default-features = false }
 subtle = "2.6.1"
 
 # UUID generation
@@ -221,10 +220,6 @@ svg-hush = "0.9.7"
 # Used for custom short lived cookie jar during favicon extraction
 cookie = "0.18.3"
 cookie_store = "0.22.1"
-
-# Used by U2F, JWT and PostgreSQL
-# Pinned to a `rev` to prevent duplicate `aws-lc-sys`
-openssl = { git="https://github.com/rust-openssl/rust-openssl", rev = "b11b3beed5de75e8630aaff701c723fd560b47ef", features = ["aws-lc"], default-features = false }
 
 # CLI argument parsing
 pico-args = "0.5.0"
