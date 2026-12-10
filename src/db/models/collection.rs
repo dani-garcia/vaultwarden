@@ -25,7 +25,7 @@ use macros::UuidFromParam;
 
 use super::{
     CipherId, CollectionGroup, GroupUser, Membership, MembershipId, MembershipStatus, MembershipType, OrgPolicy,
-    OrganizationId, User, UserId, custom_roles_enabled, organization::ORG_ADMIN_ATYPES,
+    OrganizationId, User, UserId, organization::ORG_ADMIN_ATYPES,
 };
 
 // See (v2026.7.0): https://github.com/bitwarden/server/blob/5d4461aa42cadbacfef8fe2166c5453a5c52773a/src/Core/AdminConsole/Entities/Collection.cs
@@ -61,6 +61,13 @@ pub struct CollectionUser {
 pub struct CollectionCipher {
     pub cipher_uuid: CipherId,
     pub collection_uuid: CollectionId,
+}
+
+/// Upstream's PermissionRank of an access assignment, given as (read only, hide passwords, manage): Manage counts 4,
+/// Edit 2 and View password 1. Where several assignments give access, upstream takes the highest ranked one as a
+/// whole and never combines the flags of different ones.
+pub fn access_rank((read_only, hide_passwords, manage): (bool, bool, bool)) -> u8 {
+    u8::from(manage) * 4 + u8::from(!read_only) * 2 + u8::from(!hide_passwords)
 }
 
 /// Local methods
@@ -140,24 +147,21 @@ impl Collection {
                 // Owners and Admins always have true. Users are not able to have full access
                 Some(m) if m.has_full_access() => (false, false, m.atype >= MembershipType::Manager),
                 Some(m) => {
-                    // Only let a manager manage collections when the have full read/write access.
-                    // A Custom member only manages a collection with the manage option.
+                    // Like upstream, every member manages a collection with the manage option.
+                    // A manager also manages collections they have full read/write access to.
                     // The owner of a My Items collection, its only member, manages it whatever their type, like upstream.
                     let is_manager = m.atype == MembershipType::Manager || self.is_default_user_collection();
-                    let is_custom = m.has_type(MembershipType::Custom) && custom_roles_enabled();
                     if let Some(cu) = cipher_sync_data.user_collections.get(&self.uuid) {
                         (
                             cu.read_only,
                             cu.hide_passwords,
-                            (is_manager && (cu.manage || (!cu.read_only && !cu.hide_passwords)))
-                                || (is_custom && cu.manage),
+                            cu.manage || (is_manager && !cu.read_only && !cu.hide_passwords),
                         )
                     } else if let Some(cg) = cipher_sync_data.user_collections_groups.get(&self.uuid) {
                         (
                             cg.read_only,
                             cg.hide_passwords,
-                            (is_manager && (cg.manage || (!cg.read_only && !cg.hide_passwords)))
-                                || (is_custom && cg.manage),
+                            cg.manage || (is_manager && !cg.read_only && !cg.hide_passwords),
                         )
                     } else {
                         (false, false, false)
@@ -171,23 +175,16 @@ impl Collection {
                 Some(m) if m.atype == MembershipType::Manager && self.is_manageable_by_user(user_uuid, conn).await => {
                     (false, false, true)
                 }
-                // A Custom member reads and writes every collection with Edit any collection in the Admin Console, but
-                // only manages a collection with the manage option on it
-                Some(m) if m.has_type(MembershipType::Custom) && custom_roles_enabled() => {
-                    let manage = self.is_explicitly_manageable_by_user(user_uuid, conn).await;
-                    if manage || m.can_edit_any_collection() {
-                        (false, false, manage)
-                    } else {
-                        let read_only = !self.is_writable_by_user(user_uuid, conn).await;
-                        (read_only, self.hide_passwords_for_user(user_uuid, conn).await, false)
+                // Like upstream's Collection_ReadByIdWithPermissions, the highest ranked of the member's own or else
+                // their groups' assignments, as in the sync above. A collection they aren't assigned to has neither
+                // restrictions nor the manage option.
+                Some(m) => match self.assigned_access(user_uuid, conn).await {
+                    Some((read_only, hide_passwords, manage)) => {
+                        let is_manager = m.atype == MembershipType::Manager || self.is_default_user_collection();
+                        (read_only, hide_passwords, manage || (is_manager && !read_only && !hide_passwords))
                     }
-                }
-                Some(m) => {
-                    let is_manager = m.atype == MembershipType::Manager || self.is_default_user_collection();
-                    let read_only = !self.is_writable_by_user(user_uuid, conn).await;
-                    let hide_passwords = self.hide_passwords_for_user(user_uuid, conn).await;
-                    (read_only, hide_passwords, is_manager && !read_only && !hide_passwords)
-                }
+                    None => (false, false, false),
+                },
                 _ => (true, true, false),
             }
         };
@@ -735,7 +732,9 @@ impl Collection {
                             .or(groups::access_all.eq(true)) // access_all via group
                             .or(collections_groups::collections_uuid
                                 .is_not_null() // write access given via group
-                                .and(collections_groups::read_only.eq(false))),
+                                .and(collections_groups::read_only.eq(false))
+                                // Like upstream's CollectionCipher_UpdateCollections, only without an own assignment
+                                .and(users_collections::user_uuid.is_null())),
                     )
                     .count()
                     .first::<i64>(conn)
@@ -777,63 +776,21 @@ impl Collection {
         }
     }
 
-    pub async fn hide_passwords_for_user(&self, user_uuid: &UserId, conn: &DbConn) -> bool {
-        let user_uuid = user_uuid.to_string();
-        conn.run(move |conn| {
-            collections::table
-                .left_join(
-                    users_collections::table.on(users_collections::collection_uuid
-                        .eq(collections::uuid)
-                        .and(users_collections::user_uuid.eq(user_uuid.clone()))),
-                )
-                .left_join(
-                    users_organizations::table.on(collections::org_uuid
-                        .eq(users_organizations::org_uuid)
-                        .and(users_organizations::user_uuid.eq(user_uuid))),
-                )
-                .left_join(groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)))
-                .left_join(
-                    groups::table.on(groups::uuid
-                        .eq(groups_users::groups_uuid)
-                        .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
-                )
-                .left_join(
-                    collections_groups::table.on(collections_groups::groups_uuid
-                        .eq(groups_users::groups_uuid)
-                        .and(collections_groups::collections_uuid.eq(collections::uuid))),
-                )
-                .filter(collections::uuid.eq(&self.uuid))
-                .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                .filter(
-                    users_collections::collection_uuid
-                        .eq(&self.uuid)
-                        .and(users_collections::hide_passwords.eq(true))
-                        .or(
-                            // Directly accessed collection
-                            users_organizations::access_all.eq(true).or(
-                                // access_all in Organization
-                                users_organizations::atype.eq_any(ORG_ADMIN_ATYPES), // Org admin or owner
-                            ),
-                        )
-                        .or(
-                            groups::access_all.eq(true), // access_all in groups
-                        )
-                        .or(
-                            // access via groups
-                            groups_users::users_organizations_uuid.eq(users_organizations::uuid).and(
-                                collections_groups::collections_uuid
-                                    .is_not_null()
-                                    .and(collections_groups::hide_passwords.eq(true)),
-                            ),
-                        ),
-                )
-                .count()
-                .first::<i64>(conn)
-                .ok()
-                .unwrap_or(0)
-                != 0
-        })
-        .await
+    /// The access the user is assigned to this collection with, as (read only, hide passwords, manage), like upstream's
+    /// UserCollectionDetails: their own assignment, or else the highest ranked one of their groups. `None` if they are
+    /// assigned neither way. The caller checks that the user is a confirmed member of the organization.
+    pub async fn assigned_access(&self, user_uuid: &UserId, conn: &DbConn) -> Option<(bool, bool, bool)> {
+        if let Some(cu) = CollectionUser::find_by_collection_and_user(&self.uuid, user_uuid, conn).await {
+            return Some((cu.read_only, cu.hide_passwords, cu.manage));
+        }
+        if !CONFIG.org_groups_enabled() {
+            return None;
+        }
+        CollectionGroup::find_by_user(user_uuid, Some(&self.uuid), conn)
+            .await
+            .into_iter()
+            .map(|cg| (cg.read_only, cg.hide_passwords, cg.manage))
+            .max_by_key(|&access| access_rank(access))
     }
 
     pub async fn is_coll_manageable_by_user(uuid: &CollectionId, user_uuid: &UserId, conn: &DbConn) -> bool {
@@ -908,10 +865,6 @@ impl Collection {
         conn: &DbConn,
     ) -> bool {
         !Self::find_explicitly_manageable_by_user(org_uuid, user_uuid, conn).await.is_empty()
-    }
-
-    pub async fn is_explicitly_manageable_by_user(&self, user_uuid: &UserId, conn: &DbConn) -> bool {
-        Self::find_explicitly_manageable_by_user(&self.org_uuid, user_uuid, conn).await.contains(&self.uuid)
     }
 
     // The collections of the org the user has manage access to by the manage option, directly or via a group.

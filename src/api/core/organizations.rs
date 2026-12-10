@@ -14,8 +14,8 @@ use crate::{
     auth::{
         AccessImportExportHeaders, AdminHeaders, CollectionAction, CollectionDeleteHeaders, CollectionReadHeaders,
         CollectionUsersReadHeaders, Headers, ManageGroupsHeaders, ManagePoliciesHeaders, ManageResetPasswordHeaders,
-        ManageUsersHeaders, ManagerHeaders, ManagerHeadersLoose, OrgMemberHeaders, OwnerHeaders, custom_member_may,
-        decode_invite,
+        ManageUsersHeaders, ManagerHeaders, ManagerHeadersLoose, OrgMemberHeaders, OwnerHeaders, decode_invite,
+        member_may,
     },
     crypto::{rsa_private_key, rsa_pub_der},
     db::{
@@ -404,8 +404,8 @@ async fn get_org_collections(org_id: OrganizationId, headers: ManagerHeadersLoos
 
     let collections = if headers.membership.can_list_all_collections() {
         get_org_collections_impl(&org_id, &conn).await
-    } else if headers.membership.has_type(MembershipType::Custom) {
-        // A Custom member gets the collections they may manage
+    } else if headers.membership.atype < MembershipType::Manager {
+        // A User or Custom member gets the collections they may manage, like upstream
         let manageable =
             Collection::find_explicitly_manageable_by_user(&org_id, &headers.membership.user_uuid, &conn).await;
         Collection::find_by_organization(&org_id, &conn)
@@ -446,8 +446,9 @@ async fn get_org_collections_details(org_id: OrganizationId, headers: ManagerHea
     // check if current user has full access to the organization (either directly or via any group)
     let has_full_access_to_org = member.has_full_access()
         || (CONFIG.org_groups_enabled() && GroupUser::has_full_access_by_member(&org_id, &member.uuid, &conn).await);
-    // Manage users and Manage groups may read collection access details without editing collection metadata.
-    let custom_collections = if member.has_type(MembershipType::Custom)
+    // Like upstream, a User or Custom member only gets the collections they manage. Manage users and Manage groups may
+    // read collection access details without editing collection metadata.
+    let manageable_collections = if member.atype < MembershipType::Manager
         && !member.can_view_all_collection_access_details()
         && !member.has_custom_permission(CustomPermission::ManageGroups)
     {
@@ -483,8 +484,8 @@ async fn get_org_collections_details(org_id: OrganizationId, headers: ManagerHea
                 && GroupUser::has_access_to_collection_by_member(&col.uuid, &member.uuid, &conn).await);
 
         // If the user is a manager, and is not assigned to this collection, skip this and continue with the next collection
-        let listed = if member.has_type(MembershipType::Custom) {
-            custom_collections.as_ref().is_none_or(|manageable| manageable.contains(&col.uuid))
+        let listed = if member.atype < MembershipType::Manager {
+            manageable_collections.as_ref().is_none_or(|manageable| manageable.contains(&col.uuid))
         } else {
             assigned
         };
@@ -554,8 +555,9 @@ async fn post_organization_collections(
     let data: FullCollectionData = data.into_inner();
     data.validate(&org_id, &conn).await?;
 
+    // Below Manager only the Custom permission creates collections, managing one doesn't
     if (headers.membership.atype == MembershipType::Manager && !headers.membership.access_all)
-        || (headers.membership.has_type(MembershipType::Custom)
+        || (headers.membership.atype < MembershipType::Manager
             && !headers.membership.has_custom_permission(CustomPermission::CreateNewCollections))
     {
         err!("You don't have permission to create collections")
@@ -646,13 +648,9 @@ async fn post_bulk_access_collections(
             err_code!("One or more collections not found.", Status::NotFound.code)
         };
 
-        let manageable = if headers.membership.has_type(MembershipType::Custom) {
-            custom_member_may(CollectionAction::Edit, &headers.membership, &collection.uuid, &conn).await
-                || (headers.membership.has_custom_permission(CustomPermission::ManageUsers)
-                    && headers.membership.has_custom_permission(CustomPermission::ManageGroups))
-        } else {
-            collection.is_manageable_by_user(&headers.membership.user_uuid, &conn).await
-        };
+        let manageable = member_may(CollectionAction::Edit, &headers.membership, &collection.uuid, &conn).await
+            || (headers.membership.has_custom_permission(CustomPermission::ManageUsers)
+                && headers.membership.has_custom_permission(CustomPermission::ManageGroups));
         if !manageable {
             err_code!(
                 "Resource not found.",
@@ -2147,7 +2145,10 @@ async fn validate_org_import_collections(
             // write to, which for a My Items collection is only its owner
             if membership.atype < MembershipType::Admin && !membership.can_edit_any_collection() {
                 let can_import = if let Some(manageable) = &manageable {
+                    // My Items is absent from the shared manage assignments, but its owner manages it like upstream
                     manageable.contains(&collection.uuid)
+                        || (collection.is_default_user_collection()
+                            && collection.is_writable_by_user(&membership.user_uuid, conn).await)
                 } else {
                     collection.is_writable_by_user(&membership.user_uuid, conn).await
                 };
@@ -2407,35 +2408,48 @@ async fn post_bulk_collections(data: Json<BulkCollectionsData>, headers: Headers
         .filter_map(|c| data.collection_ids.contains(&c.uuid).then(|| (c.uuid.clone(), c)))
         .collect();
 
+    // Like upstream's CanEditItemsInCollections, the highest ranked assignment to a collection must write to it, unless
+    // the member writes to every one: who may edit any collection, or as before has access to all through a group
+    let writes_all = can_edit_any_collection
+        || (CONFIG.org_groups_enabled()
+            && GroupUser::has_full_access_by_member(&data.organization_id, &member.uuid, &conn).await);
     // Verify if all the collections requested exists and are writable for the user, else abort
     for collection_uuid in &data.collection_ids {
         match user_collections.get(collection_uuid) {
             Some(collection)
-                if can_edit_any_collection || collection.is_writable_by_user(&headers.user.uuid, &conn).await => {}
+                if writes_all
+                    || collection
+                        .assigned_access(&headers.user.uuid, &conn)
+                        .await
+                        .is_some_and(|(read_only, _hide_passwords, _manage)| !read_only) => {}
             _ => err_code!("Resource not found", "User does not have access to a collection", 404),
         }
     }
 
     let mut ciphers = Vec::with_capacity(data.cipher_ids.len());
     for cipher_id in &data.cipher_ids {
-        // Only act on existing cipher uuid's
-        // Do not abort the operation just ignore it, it could be a cipher was just deleted for example
-        if let Some(cipher) = Cipher::find_by_uuid_and_org(cipher_id, &data.organization_id, &conn).await
-            && cipher
-                .is_in_editable_collection_by_user(&headers.user.uuid, CipherAccessScope::OrganizationAdmin, &conn)
-                .await
+        // Like upstream's ValidateBulkCollectionAssignmentAsync and CanModifyCipherCollectionsAsync, every cipher must
+        // be one of the organization whose highest ranked assignment edits and shows passwords, else nothing changes
+        let Some(cipher) = Cipher::find_by_uuid_and_org(cipher_id, &data.organization_id, &conn).await else {
+            err_code!("Resource not found", "Cipher not found in the organization", 404)
+        };
+        if !cipher
+            .get_access_restrictions(&headers.user.uuid, CipherAccessScope::OrganizationAdmin, None, &conn)
+            .await
+            .is_some_and(|(read_only, hide_passwords, _manage)| !read_only && !hide_passwords)
         {
-            // Upstream rejects sharing an item held only in somebody else's My Items,
-            // even when all destination collections are ordinary shared collections.
-            if !data.remove_collections
-                && CollectionCipher::find_my_items_owners_if_only(&cipher.uuid, &conn)
-                    .await
-                    .is_some_and(|owners| owners.iter().any(|owner| owner != &headers.user.uuid))
-            {
-                err_code!("Resource not found", "Cannot share another member's My Items", 404)
-            }
-            ciphers.push(cipher);
+            err_code!("Resource not found", "User may not change the collections of a cipher", 404)
         }
+        // Upstream rejects sharing an item held only in somebody else's My Items,
+        // even when all destination collections are ordinary shared collections.
+        if !data.remove_collections
+            && CollectionCipher::find_my_items_owners_if_only(&cipher.uuid, &conn)
+                .await
+                .is_some_and(|owners| owners.iter().any(|owner| owner != &headers.user.uuid))
+        {
+            err_code!("Resource not found", "Cannot share another member's My Items", 404)
+        }
+        ciphers.push(cipher);
     }
 
     // Only the user's own My Items collection can be among them, check all ciphers before changing any
@@ -2450,26 +2464,30 @@ async fn post_bulk_collections(data: Json<BulkCollectionsData>, headers: Headers
         }
     }
 
-    for cipher in ciphers {
-        // When selecting a specific collection from the left filter list, and use the bulk option, you can remove an item from that collection
-        // In these cases the client will call this endpoint twice, once for adding the new collections and a second for deleting.
-        if data.remove_collections {
-            for collection in &data.collection_ids {
-                CollectionCipher::delete(&cipher.uuid, collection, &conn).await?;
-            }
-        } else {
-            // Moved into My Items, an unassigned cipher is taken away from the members with organization-wide access,
-            // so they sync as well
-            if my_items.is_some() {
-                cipher.update_users_revision(&conn).await;
-            }
-            for collection in &data.collection_ids {
-                CollectionCipher::save(&cipher.uuid, collection, &conn).await?;
+    // Like upstream changes them for all the ciphers together, in one transaction: a failure must not leave them
+    // half changed
+    conn.transaction(async || {
+        for cipher in &ciphers {
+            // When selecting a specific collection from the left filter list, and use the bulk option, you can remove an item from that collection
+            // In these cases the client will call this endpoint twice, once for adding the new collections and a second for deleting.
+            if data.remove_collections {
+                for collection in &data.collection_ids {
+                    CollectionCipher::delete(&cipher.uuid, collection, &conn).await?;
+                }
+            } else {
+                // Moved into My Items, an unassigned cipher is taken away from the members with organization-wide access,
+                // so they sync as well
+                if my_items.is_some() {
+                    cipher.update_users_revision(&conn).await;
+                }
+                for collection in &data.collection_ids {
+                    CollectionCipher::save(&cipher.uuid, collection, &conn).await?;
+                }
             }
         }
-    }
-
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// Bitwarden renamed collections to shared folders in its API (bitwarden/server#8753)
@@ -3173,10 +3191,11 @@ async fn get_groups_data(
     // The details view (group→collection/user mappings) needs full org access; the plain list only
     // needs manage access to a collection, so a manager of a collection (directly or via a group)
     // can load it to assign groups.
-    // A group with access to all collections gives a Custom member access to them, but not to the Admin Console.
+    // A group with access to all collections gives a User or Custom member access to them, but not to the Admin
+    // Console.
     let has_full_access = headers.membership.has_full_access()
         || (CONFIG.org_groups_enabled()
-            && !headers.membership.has_type(MembershipType::Custom)
+            && headers.membership.atype >= MembershipType::Manager
             && GroupUser::has_full_access_by_member(&org_id, &headers.membership.uuid, &conn).await);
     let allowed = if details {
         has_full_access
@@ -4357,7 +4376,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(request.validate(&org.uuid, &conn).await.is_ok(), org_id == &org.uuid);
                 assert!(!Collection::can_access_collection(&member, &collection.uuid, &conn).await);
-                assert!(!custom_member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
+                assert!(!member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
             }
             let group = Group::new(org.uuid.clone(), "Group".into(), true, None);
             let omitted: GroupRequest =

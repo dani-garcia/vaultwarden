@@ -1,0 +1,100 @@
+name: Release dry run
+permissions: {}
+
+# Builds the containers just like the release workflow does, but without secrets or publishing. This can help validate
+# that container or dependency changes will work on release builds. This is a slow workflow, so it needs to be opted in
+# using the `release-dryrun` label.
+# Keep the matrix and the build steps in line with the docker-build job of release.yml.
+
+concurrency:
+  group: >-
+    ${{ github.workflow }}-${{ github.ref }}-${{ github.event.action == 'labeled' &&
+    github.event.label.name != 'release-dryrun' && github.run_id || 'build' }}
+  cancel-in-progress: true
+
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  docker-build:
+    name: Build Vaultwarden containers
+    # Adding any other label doesn't start it again
+    if: >-
+      ${{ github.repository == 'dani-garcia/vaultwarden' &&
+        contains(github.event.pull_request.labels.*.name, 'release-dryrun') &&
+        (github.event.action != 'labeled' || github.event.label.name == 'release-dryrun') }}
+    permissions:
+      contents: read
+    runs-on: ${{ contains(matrix.arch, 'arm') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ["amd64", "arm64", "arm/v7", "arm/v6"]
+        base_image: ["debian","alpine"]
+
+    steps:
+      - name: Initialize QEMU binfmt support
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: "arm64,arm"
+
+      # Start Docker Buildx
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        # https://github.com/moby/buildkit/issues/3969
+        # Also set max parallelism to 2, the default of 4 breaks GitHub Actions and causes OOMKills
+        with:
+          cache-binary: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 2
+          driver-opts: |
+            network=host
+
+      # The build reads its version from the git tags, so it needs all of them like a release
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # The *-multi targets push to the registries by default, `cacheonly` builds without exporting anything
+      - name: Bake ${{ matrix.base_image }} containers
+        uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        env:
+          # The bake file's labels need a version, any value does for a build that isn't published
+          SOURCE_VERSION: dryrun
+        with:
+          pull: true
+          source: .
+          files: docker/docker-bake.hcl
+          targets: "${{ matrix.base_image }}-multi"
+          set: |
+            *.platform=linux/${{ matrix.arch }}
+            *.tags=vaultwarden-dryrun:${{ matrix.base_image }}
+            *.output=type=docker
+
+      - name: Start the ${{ matrix.base_image }} container
+        env:
+          IMAGE: vaultwarden-dryrun:${{ matrix.base_image }}
+          PLATFORM: linux/${{ matrix.arch }}
+        run: |
+          docker run --detach --name vaultwarden --platform "${PLATFORM}" --env I_REALLY_WANT_VOLATILE_STORAGE=true \
+            --publish 127.0.0.1:8080:80 "${IMAGE}"
+          trap 'docker logs vaultwarden' EXIT
+          for _ in $(seq 1 30); do
+            if [[ "$(docker inspect --format '{{.State.Running}}' vaultwarden)" != "true" ]]; then
+              echo "::error::The container stopped"
+              exit 1
+            fi
+            curl --fail --silent --max-time 5 --output /dev/null http://127.0.0.1:8080/api/config && break
+            sleep 2
+          done
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/api/config \
+            | jq --exit-status '.server.name == "Vaultwarden"'

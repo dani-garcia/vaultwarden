@@ -1127,10 +1127,10 @@ mod http_date_tests {
 
     #[test]
     fn format_datetime_http_uses_two_digit_day() {
-        let day_7 = chrono::Utc.with_ymd_and_hms(2026, 12, 7, 5, 30, 0).unwrap().with_timezone(&Local);
-        assert_eq!(format_datetime_http(&day_7), "Mon, 07 Dec 2026 05:30:00 GMT");
+        let day_single = chrono::Utc.with_ymd_and_hms(2026, 12, 7, 5, 30, 0).unwrap().with_timezone(&Local);
+        assert_eq!(format_datetime_http(&day_single), "Mon, 07 Dec 2026 05:30:00 GMT");
 
-        let day_17 = chrono::Utc.with_ymd_and_hms(2026, 12, 17, 23, 5, 9).unwrap().with_timezone(&Local);
-        assert_eq!(format_datetime_http(&day_17), "Thu, 17 Dec 2026 23:05:09 GMT");
+        let day_two = chrono::Utc.with_ymd_and_hms(2026, 12, 17, 23, 5, 9).unwrap().with_timezone(&Local);
+        assert_eq!(format_datetime_http(&day_two), "Thu, 17 Dec 2026 23:05:09 GMT");
     }
 }
