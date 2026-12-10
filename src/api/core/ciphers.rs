@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{NaiveDateTime, Utc};
+
 use rocket::{
     Route,
     form::{Form, FromForm},
@@ -12,7 +13,7 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{self, ApiResult, EmptyResult, JsonResult, Notify, PasswordOrOtpData, UpdateType, core::log_event},
+    api::{self, EmptyResult, JsonResult, Notify, PasswordOrOtpData, UpdateType, core::log_event},
     auth::ClientVersion,
     auth::{Headers, OrgIdGuard, OwnerHeaders},
     config::PathType,
@@ -23,7 +24,7 @@ use crate::{
             Archive, Attachment, AttachmentId, Cipher, CipherAccessScope, CipherId, Collection, CollectionCipher,
             CollectionGroup, CollectionId, CollectionUser, CustomPermission, EventType, Favorite, Folder, FolderCipher,
             FolderId, Group, KeyId, Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId, RepromptType,
-            Send, User, UserId, is_data_blob_encrypted,
+            Send, User, UserId, access_rank, is_data_blob_encrypted,
         },
     },
     util::{NumberOrString, deser_opt_nonempty_str, save_temp_file},
@@ -98,6 +99,9 @@ pub fn routes() -> Vec<Route> {
         post_collections_update,
         post_collections_admin,
         put_collections_admin,
+        put_shared_folders2_update,
+        put_shared_folders_update,
+        put_shared_folders_admin,
         archive_cipher_put,
         archive_cipher_selected,
         unarchive_cipher_put,
@@ -173,36 +177,7 @@ async fn sync(data: SyncData, headers: Headers, client_version: Option<ClientVer
         api::core::get_eq_domains(&headers, true).into_inner()
     };
 
-    // This is very similar to the userDecryptionOptions sent in connect/token,
-    // but as of 2025-12-19 they're both using different casing conventions.
-    let has_master_password = !headers.user.password_hash.is_empty();
-    let master_password_unlock = if has_master_password {
-        json!({
-            "kdf": {
-                "kdfType": headers.user.client_kdf_type,
-                "iterations": headers.user.client_kdf_iter,
-                "memory": headers.user.client_kdf_memory,
-                "parallelism": headers.user.client_kdf_parallelism
-            },
-            // This field is named inconsistently and will be removed and replaced by the "wrapped" variant in the apps.
-            // https://github.com/bitwarden/android/blob/release/2025.12-rc41/network/src/main/kotlin/com/bitwarden/network/model/MasterPasswordUnlockDataJson.kt#L22-L26
-            "masterKeyEncryptedUserKey": headers.user.akey,
-            "masterKeyWrappedUserKey": headers.user.akey,
-            "salt": headers.user.master_password_salt(),
-            "containedKeyId": headers.user.key_id,
-        })
-    } else {
-        Value::Null
-    };
-
-    // Upstream omits these when unset rather than sending null
-    let mut user_decryption = json!({ "masterPasswordUnlock": master_password_unlock });
-    if let Some(key_id) = &headers.user.key_id {
-        user_decryption["userKeyId"] = json!(key_id);
-    }
-    if let Some(v2_upgrade_token) = headers.user.v2_upgrade_token_json() {
-        user_decryption["v2UpgradeToken"] = v2_upgrade_token;
-    }
+    let user_decryption = api::user_decryption::build_sync_user_decryption(&headers.user, &headers.device, &conn).await;
 
     Ok(Json(json!({
         "profile": user_json,
@@ -280,7 +255,31 @@ async fn cipher_json_for_scope(
         CipherAccessScope::User => {
             cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, conn).await
         }
-        CipherAccessScope::OrganizationAdmin => cipher.to_json_org_admin(&headers.host, &headers.user.uuid, conn).await,
+        CipherAccessScope::OrganizationAdmin => {
+            let mut response = cipher.to_json_org_admin(&headers.host, &headers.user.uuid, conn).await?;
+            add_my_items_collection_ids(&mut response, cipher, headers, conn).await;
+            Ok(response)
+        }
+    }
+}
+
+/// Like upstream's administrative cipher responses, those to members with organization-wide cipher authority also
+/// list the members' My Items collections the cipher is in, which they don't see otherwise.
+async fn add_my_items_collection_ids(response: &mut Value, cipher: &Cipher, headers: &Headers, conn: &DbConn) {
+    let Some(org_uuid) = &cipher.organization_uuid else {
+        return;
+    };
+    let member = Membership::find_confirmed_by_user_and_org(&headers.user.uuid, org_uuid, conn).await;
+    if CipherAccessScope::for_member(member.as_ref()) != CipherAccessScope::OrganizationAdmin {
+        return;
+    }
+    if let Some(collection_ids) = response["collectionIds"].as_array_mut() {
+        for my_items in CollectionCipher::find_my_items_of_cipher(&cipher.uuid, conn).await {
+            let my_items = json!(my_items);
+            if !collection_ids.contains(&my_items) {
+                collection_ids.push(my_items);
+            }
+        }
     }
 }
 
@@ -842,7 +841,7 @@ pub async fn seed_cipher(
     user_id: &UserId,
     folder_ids: &HashMap<FolderId, FolderId>,
     conn: &DbConn,
-) -> ApiResult<CipherId> {
+) -> api::ApiResult<CipherId> {
     // Not in the request model, but a trashed cipher has to stay trashed
     let deleted_at = encrypted.get("deletedDate").and_then(Value::as_str).map(parse_seed_date).transpose()?;
     let mut data: CipherData = serde_json::from_value(encrypted)?;
@@ -889,7 +888,7 @@ pub async fn seed_cipher(
 }
 
 #[cfg(feature = "unsafe_test_mode")]
-fn parse_seed_date(date: &str) -> ApiResult<NaiveDateTime> {
+fn parse_seed_date(date: &str) -> api::ApiResult<NaiveDateTime> {
     match chrono::DateTime::parse_from_rfc3339(date) {
         Ok(date) => Ok(date.naive_utc()),
         Err(e) => err!(format!("Invalid date {}: {e}", date.escape_debug())),
@@ -925,33 +924,12 @@ async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbC
     // TODO: See if we can optimize the whole cipher adding/importing and prevent duplicate code and checks.
     Cipher::validate_cipher_data(&data.ciphers)?;
 
-    // Read and create the folders
-    let existing_folders: HashSet<Option<FolderId>> =
-        Folder::find_by_user(&headers.user.uuid, &conn).await.into_iter().map(|f| Some(f.uuid)).collect();
-    let mut folders: Vec<FolderId> = Vec::with_capacity(data.folders.len());
-    for folder in data.folders {
-        let folder_id = if existing_folders.contains(&folder.id) {
-            folder.id.unwrap()
-        } else {
-            let mut new_folder = Folder::new(headers.user.uuid.clone(), folder.name);
-            new_folder.save(&conn).await?;
-            new_folder.uuid
-        };
-
-        folders.push(folder_id);
-    }
-
-    // Read the relations between folders and ciphers
-    // Ciphers can only be in one folder at the same time
-    let mut relations_map = HashMap::with_capacity(data.folder_relationships.len());
-    for relation in data.folder_relationships {
-        relations_map.insert(relation.key, relation.value);
-    }
+    let relations = data.folder_relationships.into_iter().map(|r| (r.key, r.value));
+    let cipher_folders = import_folders(data.folders, relations, &headers.user.uuid, &conn).await?;
 
     // Read and create the ciphers
     for (index, mut cipher_data) in data.ciphers.into_iter().enumerate() {
-        let folder_id = relations_map.get(&index).and_then(|i| folders.get(*i).cloned());
-        cipher_data.folder_id = folder_id;
+        cipher_data.folder_id = cipher_folders.get(&index).cloned();
         // A personal import always creates personal ciphers, the organization ID is ignored instead of rejected
         // Upstream: https://github.com/bitwarden/server/blob/b06b81c1fb33ce9c9872b96397ba2b4d879b66af/src/Api/Tools/Controllers/ImportCiphersController.cs#L58
         cipher_data.organization_id = None;
@@ -966,6 +944,32 @@ async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbC
     nt.send_user_update(UpdateType::SyncVault, &user, headers.device.push_uuid.as_ref(), &conn).await;
 
     Ok(())
+}
+
+/// Creates the imported folders the user doesn't have yet and returns the folder of each imported cipher, by index.
+/// `relations` are the (cipher index, folder index) pairs of the import, a cipher can only be in one folder.
+pub async fn import_folders(
+    folders: Vec<FolderData>,
+    relations: impl Iterator<Item = (usize, usize)>,
+    user_id: &UserId,
+    conn: &DbConn,
+) -> Result<HashMap<usize, FolderId>, crate::Error> {
+    let existing_folders: HashSet<Option<FolderId>> =
+        Folder::find_by_user(user_id, conn).await.into_iter().map(|f| Some(f.uuid)).collect();
+    let mut folder_ids: Vec<FolderId> = Vec::with_capacity(folders.len());
+    for folder in folders {
+        let folder_id = if existing_folders.contains(&folder.id) {
+            folder.id.unwrap()
+        } else {
+            let mut new_folder = Folder::new(user_id.clone(), folder.name);
+            new_folder.save(conn).await?;
+            new_folder.uuid
+        };
+
+        folder_ids.push(folder_id);
+    }
+
+    Ok(relations.filter_map(|(cipher, folder)| Some((cipher, folder_ids.get(folder)?.clone()))).collect())
 }
 
 /// Called when an org admin modifies an existing org cipher.
@@ -1104,6 +1108,30 @@ struct CollectionsAdminData {
     collection_ids: Vec<CollectionId>,
 }
 
+/// Bitwarden renamed collections to shared folders in its API (bitwarden/server#8753)
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SharedFoldersData {
+    #[serde(alias = "SharedFolderIds")]
+    shared_folder_ids: Vec<CollectionId>,
+}
+
+impl From<SharedFoldersData> for CollectionsAdminData {
+    fn from(data: SharedFoldersData) -> Self {
+        Self {
+            collection_ids: data.shared_folder_ids,
+        }
+    }
+}
+
+/// Bitwarden answers the shared folder routes with `sharedFolderIds` instead of `collectionIds`. The SDK that calls
+/// these routes still reads `collectionIds` from the answer, so both are sent.
+fn add_shared_folder_ids(cipher: &mut Value) {
+    if let Some(collection_ids) = cipher.get("collectionIds").cloned() {
+        cipher["sharedFolderIds"] = collection_ids;
+    }
+}
+
 #[put("/ciphers/<cipher_id>/collections_v2", data = "<data>")]
 async fn put_collections2_update(
     cipher_id: CipherId,
@@ -1123,10 +1151,11 @@ async fn post_collections2_update(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
-    let cipher_details = post_collections_update(cipher_id, data, headers, conn, nt).await?;
+    let cipher_details =
+        update_collections_by_scope(cipher_id, data.into_inner(), headers, CipherAccessScope::User, conn, nt).await?;
     Ok(Json(json!({ // AttachmentUploadDataResponseModel
         "object": "optionalCipherDetails",
-        "unavailable": false,
+        "unavailable": cipher_details.is_null(),
         "cipher": *cipher_details
     })))
 }
@@ -1150,7 +1179,13 @@ async fn post_collections_update(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
-    update_collections_by_scope(cipher_id, data.into_inner(), headers, CipherAccessScope::User, conn, nt).await
+    let cipher_details =
+        update_collections_by_scope(cipher_id, data.into_inner(), headers, CipherAccessScope::User, conn, nt).await?;
+    // Only the v2 routes can tell that the change made the cipher unavailable, upstream fails here as well
+    if cipher_details.is_null() {
+        err!("The cipher is no longer accessible after changing its collections")
+    }
+    Ok(cipher_details)
 }
 
 #[put("/ciphers/<cipher_id>/collections-admin", data = "<data>")]
@@ -1176,6 +1211,47 @@ async fn post_collections_admin(
         .await
 }
 
+// The shared folder routes run the collection routes above, which stay for older clients.
+// Like Bitwarden, they only exist as PUT.
+#[put("/ciphers/<cipher_id>/shared-folders_v2", data = "<data>")]
+async fn put_shared_folders2_update(
+    cipher_id: CipherId,
+    data: Json<SharedFoldersData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> JsonResult {
+    let mut response = post_collections2_update(cipher_id, Json(data.into_inner().into()), headers, conn, nt).await?;
+    add_shared_folder_ids(&mut response["cipher"]);
+    Ok(response)
+}
+
+#[put("/ciphers/<cipher_id>/shared-folders", data = "<data>")]
+async fn put_shared_folders_update(
+    cipher_id: CipherId,
+    data: Json<SharedFoldersData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> JsonResult {
+    let mut response = post_collections_update(cipher_id, Json(data.into_inner().into()), headers, conn, nt).await?;
+    add_shared_folder_ids(&mut response);
+    Ok(response)
+}
+
+#[put("/ciphers/<cipher_id>/shared-folders-admin", data = "<data>")]
+async fn put_shared_folders_admin(
+    cipher_id: CipherId,
+    data: Json<SharedFoldersData>,
+    headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> JsonResult {
+    let mut response = post_collections_admin(cipher_id, Json(data.into_inner().into()), headers, conn, nt).await?;
+    add_shared_folder_ids(&mut response);
+    Ok(response)
+}
+
 async fn update_collections_by_scope(
     cipher_id: CipherId,
     data: CollectionsAdminData,
@@ -1195,6 +1271,14 @@ async fn update_collections_by_scope(
             let Some(org_uuid) = cipher.organization_uuid.clone() else {
                 err!("Cipher is not owned by an organization")
             };
+            // Like upstream's `SaveCollectionsAsync`, on both routes: another member's personal cipher, one that is
+            // only in their My Items collection, may not be shared, even by an admin
+            if CollectionCipher::find_my_items_owners_if_only(&cipher.uuid, &conn)
+                .await
+                .is_some_and(|owners| owners.iter().any(|owner| owner != &headers.user.uuid))
+            {
+                err_code!("Resource not found", "Cannot share another member's My Items", Status::NotFound.code)
+            }
             let posted = HashSet::<CollectionId>::from_iter(data.collection_ids);
             let current = HashSet::<CollectionId>::from_iter(match scope {
                 CipherAccessScope::User => cipher.get_collections(headers.user.uuid.clone(), &conn).await,
@@ -1213,15 +1297,46 @@ async fn update_collections_by_scope(
                     err!("Invalid collection ID provided")
                 }
             }
+            // The My Items rule looks at every collection the user sees the cipher in, not only the writable ones
+            let visible = HashSet::<CollectionId>::from_iter(
+                cipher.get_accessible_collections(headers.user.uuid.clone(), &conn).await,
+            );
+            // Only looked up when the cipher is to be added to a My Items collection
+            let mut cipher_my_items = None;
             let mut changes = Vec::new();
+            let mut adds_my_items = false;
             for id in posted.symmetric_difference(&current) {
                 let Some(collection) = Collection::find_by_uuid_and_org(id, &org_uuid, &conn).await else {
                     err!("Invalid collection ID provided")
                 };
+                // Like upstream, the administrative route never adds to or removes from a My Items collection. The
+                // admin console doesn't list them, so it never sends the one of the acting member either.
+                if scope == CipherAccessScope::OrganizationAdmin && collection.is_default_user_collection() {
+                    continue;
+                }
+                let add = posted.contains(id);
+                if add && collection.is_default_user_collection() {
+                    let my_items = match cipher_my_items.take() {
+                        Some(my_items) => my_items,
+                        None => CollectionCipher::find_my_items_of_cipher(&cipher.uuid, &conn).await,
+                    };
+                    collection.check_cipher_assignment(&visible, cipher_my_items.insert(my_items))?;
+                }
                 if !admin_edit_any && !collection.is_writable_by_user(&headers.user.uuid, &conn).await {
+                    // Like upstream's CollectionCipher_UpdateCollections, the personal route leaves the collections the
+                    // user may not change as they are, after the My Items rule above
+                    if scope == CipherAccessScope::User {
+                        continue;
+                    }
                     err!("No rights to modify the collection")
                 }
-                changes.push((collection.uuid, posted.contains(id)));
+                adds_my_items |= add && collection.is_default_user_collection();
+                changes.push((collection.uuid, add));
+            }
+            // Moved into a My Items collection, an unassigned cipher is taken away from the members with
+            // organization-wide access, which the revisions of the changed collections don't cover, so they sync too
+            if adds_my_items {
+                cipher.update_users_revision(&conn).await;
             }
             // Every ID and permission has been checked. A database error rolls back links and revisions.
             for (id, add) in changes {
@@ -1255,12 +1370,22 @@ async fn update_collections_by_scope(
         &conn,
     )
     .await;
+    // Like upstream, the cipher isn't sent back once the change took the member's last access to it away: the v2 routes
+    // answer that it is unavailable, the others fail
+    if !cipher.is_accessible_to_user(&headers.user.uuid, scope, &conn).await {
+        if scope == CipherAccessScope::User {
+            return Ok(Json(Value::Null));
+        }
+        err!("The cipher is no longer accessible after changing its collections")
+    }
     let response = match scope {
         CipherAccessScope::User => {
             cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?
         }
         CipherAccessScope::OrganizationAdmin => {
-            cipher.to_json_org_admin_collections(&headers.host, &headers.user.uuid, &conn).await?
+            let mut response = cipher.to_json_org_admin_collections(&headers.host, &headers.user.uuid, &conn).await?;
+            add_my_items_collection_ids(&mut response, &cipher, &headers, &conn).await;
+            response
         }
     };
     Ok(Json(response))
@@ -1490,6 +1615,14 @@ async fn share_cipher_by_uuid(
                 if response_scope == CipherAccessScope::OrganizationAdmin && !admin_edit_any {
                     err!("Cipher is not write accessible")
                 }
+                let (current_collections, cipher_my_items) = if cipher.organization_uuid.is_some() {
+                    (
+                        HashSet::from_iter(cipher.get_accessible_collections(headers.user.uuid.clone(), conn).await),
+                        CollectionCipher::find_my_items_of_cipher(&cipher.uuid, conn).await,
+                    )
+                } else {
+                    (HashSet::new(), HashSet::new())
+                };
                 for col_id in HashSet::<CollectionId>::from_iter(data.collection_ids) {
                     let Some(collection) = Collection::find_by_uuid_and_org(&col_id, organization_id, conn).await
                     else {
@@ -1498,6 +1631,11 @@ async fn share_cipher_by_uuid(
                     if !admin_edit_any && !collection.is_writable_by_user(&headers.user.uuid, conn).await {
                         err!("No rights to modify the collection")
                     }
+                    // "Edit any collection" doesn't reach into another member's My Items
+                    if collection.default_user_uuid.as_ref().is_some_and(|owner| owner != &headers.user.uuid) {
+                        err!("You do not have permissions to edit this.")
+                    }
+                    collection.check_cipher_assignment(&current_collections, &cipher_my_items)?;
                     shared_to_collections.push(collection.uuid);
                 }
             }
@@ -1518,6 +1656,13 @@ async fn share_cipher_by_uuid(
                 false,
             )
             .await?;
+            // The moved attachments now count against the organization's limit
+            if transfer_cipher {
+                let moved: i64 = Attachment::find_by_cipher(&cipher.uuid, conn).await.iter().map(|a| a.file_size).sum();
+                if moved > 0 {
+                    check_attachment_space(&cipher, moved, moved, conn).await?;
+                }
+            }
             for col_id in &shared_to_collections {
                 CollectionCipher::save(&cipher.uuid, col_id, conn).await?;
             }
@@ -1619,17 +1764,17 @@ enum FileUploadType {
     // Azure = 1, // only used upstream
 }
 
-/// Remaining attachment storage in bytes for the cipher's owner, `None` when unlimited.
-/// `size_adjust` credits a v2 attachment whose record already counts as used.
-async fn attachment_size_limit(cipher: &Cipher, size_adjust: i64, conn: &DbConn) -> ApiResult<Option<i64>> {
+/// Fails when `size` more bytes don't fit in the attachment storage of the cipher's owner.
+/// `size_adjust` credits bytes already counted as used, such as a v2 attachment's reserved record.
+async fn check_attachment_space(cipher: &Cipher, size: i64, size_adjust: i64, conn: &DbConn) -> EmptyResult {
     let (limit_kb, already_used) = if let Some(ref user_id) = cipher.user_uuid {
         let Some(limit_kb) = CONFIG.user_attachment_limit() else {
-            return Ok(None);
+            return Ok(());
         };
         (limit_kb, Attachment::size_by_user(user_id, conn).await)
     } else if let Some(ref org_id) = cipher.organization_uuid {
         let Some(limit_kb) = CONFIG.org_attachment_limit() else {
-            return Ok(None);
+            return Ok(());
         };
         (limit_kb, Attachment::size_by_org(org_id, conn).await)
     } else {
@@ -1649,8 +1794,11 @@ async fn attachment_size_limit(cipher: &Cipher, size_adjust: i64, conn: &DbConn)
     if left <= 0 {
         err!("Attachment storage limit reached! Delete some attachments to free up space")
     }
+    if size > left {
+        err!("Attachment storage limit exceeded with this file");
+    }
 
-    Ok(Some(left))
+    Ok(())
 }
 
 /// v2 API for creating an attachment associated with a cipher.
@@ -1667,7 +1815,6 @@ async fn post_attachment_v2(
 ) -> JsonResult {
     let data: AttachmentRequestData = data.into_inner();
 
-    // `adminRequest` picks the check, the administrative one still needs a member who may edit any collection
     let scope = CipherAccessScope::requested(data.admin_request);
 
     let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
@@ -1688,11 +1835,7 @@ async fn post_attachment_v2(
         err!("Max file size is 525 MB.")
     }
 
-    if let Some(size_limit) = attachment_size_limit(&cipher, 0, &conn).await?
-        && file_size > size_limit
-    {
-        err!("Attachment storage limit exceeded with this file");
-    }
+    check_attachment_space(&cipher, file_size, 0, &conn).await?;
 
     let attachment_id = crypto::generate_attachment_id();
     let attachment =
@@ -1762,11 +1905,7 @@ async fn save_attachment(
         Some(a) => a.file_size, // v2 API
     };
 
-    if let Some(size_limit) = attachment_size_limit(&cipher, size_adjust, &conn).await?
-        && size > size_limit
-    {
-        err!("Attachment storage limit exceeded with this file");
-    }
+    check_attachment_space(&cipher, size, size_adjust, &conn).await?;
 
     let file_id = match &attachment {
         Some(attachment) => attachment.id.clone(), // v2 API
@@ -2308,7 +2447,7 @@ async fn purge_org_vault(
 
     match Membership::find_confirmed_by_user_and_org(&user.uuid, &organization.org_id, &conn).await {
         Some(member) if member.atype == MembershipType::Owner => {
-            Cipher::delete_all_by_organization(&organization.org_id, &conn).await?;
+            Cipher::purge_organization(&organization.org_id, &conn).await?;
             nt.send_user_update(UpdateType::SyncVault, &user, headers.device.push_uuid.as_ref(), &conn).await;
 
             log_event(
@@ -2404,7 +2543,7 @@ async fn delete_cipher_by_uuid(
         err!("Cipher doesn't exist")
     };
 
-    if !cipher.is_write_accessible_to_user(&headers.user.uuid, scope, conn).await {
+    if !cipher.is_deletable_by_user(&headers.user.uuid, scope, conn).await {
         err!("Cipher can't be deleted by user")
     }
 
@@ -2422,19 +2561,14 @@ async fn delete_cipher_by_uuid(
             )
             .await;
         }
+    } else if *delete_options == CipherDeleteOptions::HardSingle {
+        // Before the deletion removes the collections that decide who has to sync: without them, the cipher would
+        // count as unassigned and reach everybody with organization-wide access, also for My Items.
+        let user_ids = cipher.update_users_revision(conn).await;
+        cipher.delete(conn).await?;
+        nt.send_cipher_update(UpdateType::SyncLoginDelete, &cipher, &user_ids, &headers.device, None, conn).await;
     } else {
         cipher.delete(conn).await?;
-        if *delete_options == CipherDeleteOptions::HardSingle {
-            nt.send_cipher_update(
-                UpdateType::SyncLoginDelete,
-                &cipher,
-                &cipher.update_users_revision(conn).await,
-                &headers.device,
-                None,
-                conn,
-            )
-            .await;
-        }
     }
 
     if let Some(org_id) = cipher.organization_uuid {
@@ -2493,7 +2627,7 @@ async fn restore_cipher_by_uuid(
         err!("Cipher doesn't exist")
     };
 
-    if !cipher.is_write_accessible_to_user(&headers.user.uuid, scope, conn).await {
+    if !cipher.is_deletable_by_user(&headers.user.uuid, scope, conn).await {
         err!("Cipher can't be restored by user")
     }
 
@@ -2575,7 +2709,7 @@ async fn delete_cipher_attachment_by_id(
         err!("Cipher doesn't exist")
     };
 
-    if !cipher.is_write_accessible_to_user(&headers.user.uuid, scope, conn).await {
+    if !cipher.is_deletable_by_user(&headers.user.uuid, scope, conn).await {
         err!("Cipher cannot be deleted by user")
     }
 
@@ -2737,6 +2871,7 @@ pub struct CipherSyncData {
     pub user_collections: HashMap<CollectionId, CollectionUser>,
     pub user_collections_groups: HashMap<CollectionId, CollectionGroup>,
     pub user_group_full_access_for_organizations: HashSet<OrganizationId>,
+    pub my_items_only_ciphers: HashSet<CipherId>,
 }
 
 #[derive(Eq, PartialEq)]
@@ -2787,7 +2922,7 @@ impl CipherSyncData {
         }
 
         // Generate a HashMap with the Cipher UUID as key and one or more Collection UUID's
-        let user_cipher_collections = Cipher::get_collections_with_cipher_by_user(user_id.clone(), conn).await;
+        let user_cipher_collections = Cipher::get_collections_with_cipher_by_user(user_id.clone(), None, conn).await;
         let mut cipher_collections: HashMap<CipherId, Vec<CollectionId>> =
             HashMap::with_capacity(user_cipher_collections.len());
         for (cipher, collection) in user_cipher_collections {
@@ -2803,16 +2938,19 @@ impl CipherSyncData {
 
         // Generate a HashMap with the collections_uuid as key and the CollectionGroup record
         let user_collections_groups: HashMap<CollectionId, CollectionGroup> = if CONFIG.org_groups_enabled() {
-            CollectionGroup::find_by_user(user_id, conn).await.into_iter().fold(
+            CollectionGroup::find_by_user(user_id, None, conn).await.into_iter().fold(
                 HashMap::new(),
                 |mut combined_permissions, cg| {
                     combined_permissions
                         .entry(cg.collections_uuid.clone())
                         .and_modify(|existing| {
-                            // Combine permissions: take the most permissive settings.
-                            existing.read_only &= cg.read_only; // false if ANY group allows write
-                            existing.hide_passwords &= cg.hide_passwords; // false if ANY group allows password view
-                            existing.manage |= cg.manage; // true if ANY group allows manage
+                            // Like upstream, the highest ranked assignment of the groups, not the flags of several
+                            let access = (cg.read_only, cg.hide_passwords, cg.manage);
+                            if access_rank(access)
+                                > access_rank((existing.read_only, existing.hide_passwords, existing.manage))
+                            {
+                                (existing.read_only, existing.hide_passwords, existing.manage) = access;
+                            }
                         })
                         .or_insert(cg);
                     combined_permissions
@@ -2829,6 +2967,20 @@ impl CipherSyncData {
             HashSet::new()
         };
 
+        // Only organization-wide access has to leave out the items stored only in a member's My Items, and only
+        // the user's vault checks the access restrictions at all
+        let my_items_only_ciphers = match sync_type {
+            CipherSyncType::User => {
+                let full_access_orgs = members
+                    .values()
+                    .filter(|m| m.has_full_access() || user_group_full_access_for_organizations.contains(&m.org_uuid))
+                    .map(|m| m.org_uuid.clone())
+                    .collect();
+                CollectionCipher::find_my_items_only_by_orgs(full_access_orgs, conn).await
+            }
+            CipherSyncType::Organization => HashSet::new(),
+        };
+
         Self {
             cipher_attachments,
             cipher_folders,
@@ -2839,6 +2991,7 @@ impl CipherSyncData {
             user_collections,
             user_collections_groups,
             user_group_full_access_for_organizations,
+            my_items_only_ciphers,
         }
     }
 }

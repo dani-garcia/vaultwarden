@@ -14,22 +14,22 @@ use crate::{
     auth::{
         AccessImportExportHeaders, AdminHeaders, CollectionAction, CollectionDeleteHeaders, CollectionReadHeaders,
         CollectionUsersReadHeaders, Headers, ManageGroupsHeaders, ManagePoliciesHeaders, ManageResetPasswordHeaders,
-        ManageUsersHeaders, ManagerHeaders, ManagerHeadersLoose, OrgMemberHeaders, OwnerHeaders, custom_member_may,
-        decode_invite,
+        ManageUsersHeaders, ManagerHeaders, ManagerHeadersLoose, OrgMemberHeaders, OwnerHeaders, decode_invite,
+        member_may,
     },
     db::{
-        DbConn,
+        DbConn, DbPool,
         models::{
             Cipher, CipherAccessScope, CipherId, Collection, CollectionCipher, CollectionGroup, CollectionId,
             CollectionUser, CustomPermission, Device, EventType, FillAssistPolicyData, Group, GroupId, GroupUser,
-            Invitation, KeyId, Membership, MembershipId, MembershipStatus, MembershipType, OrgPolicy, OrgPolicyType,
-            Organization, OrganizationApiKey, OrganizationId, TwoFactor, TwoFactorType, User, UserId,
-            custom_roles_enabled,
+            Invitation, KeyId, MasterPasswordPolicyData, Membership, MembershipId, MembershipStatus, MembershipType,
+            OrgPolicy, OrgPolicyType, Organization, OrganizationApiKey, OrganizationId, ResetPasswordDataModel,
+            SendOptionsPolicyData, TwoFactor, TwoFactorType, User, UserId, custom_roles_enabled,
         },
     },
     mail,
     sso::FAKE_SSO_IDENTIFIER,
-    util::{NumberOrString, convert_json_key_lcase_first},
+    util::{NumberOrString, convert_json_key_lcase_first, is_valid_enc_string},
 };
 
 use super::accounts::{AuthenticationData, UnlockData, V2UpgradeTokenData};
@@ -52,6 +52,7 @@ pub fn routes() -> Vec<Route> {
         delete_organization_collection,
         bulk_delete_organization_collections,
         post_bulk_collections,
+        post_bulk_shared_folders,
         get_org_details,
         get_assigned_org_details,
         get_org_domain_sso_verified,
@@ -80,6 +81,7 @@ pub fn routes() -> Vec<Route> {
         get_organization_public_key,
         bulk_public_keys,
         revoke_member,
+        revoke_self,
         bulk_revoke_members,
         restore_member,
         restore_member_vnext,
@@ -98,6 +100,7 @@ pub fn routes() -> Vec<Route> {
         get_pending_v2_upgrades,
         post_v2_upgrades,
         get_organization_private_key,
+        post_organization_key_id,
         put_recover_account,
         get_org_export,
         post_api_key,
@@ -120,17 +123,19 @@ struct OrgData {
     plan_type: NumberOrString,
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OrganizationUpdateData {
     billing_email: String,
     name: String,
+    keys: Option<OrgKeyData>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FullCollectionData {
-    name: String,
+    // Optional on updates only: the clients send none for a former My Items collection, like upstream
+    name: Option<String>,
     groups: Vec<CollectionGroupData>,
     users: Vec<CollectionMembershipData>,
     external_id: Option<String>,
@@ -160,18 +165,24 @@ impl FullCollectionData {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CollectionGroupData {
+    #[serde(default)]
     hide_passwords: bool,
     id: GroupId,
+    #[serde(default)]
     read_only: bool,
+    #[serde(default)]
     manage: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CollectionMembershipData {
+    #[serde(default)]
     hide_passwords: bool,
     id: MembershipId,
+    #[serde(default)]
     read_only: bool,
+    #[serde(default)]
     manage: bool,
 }
 
@@ -309,6 +320,16 @@ async fn put_organization(
     org.name = data.name;
     org.billing_email = data.billing_email.to_lowercase();
 
+    if let Some(keys) = data.keys
+        && !keys.public_key.trim().is_empty()
+        && !keys.encrypted_private_key.trim().is_empty()
+        && org.public_key.as_deref().is_none_or(|k| k.trim().is_empty())
+        && org.private_key.as_deref().is_none_or(|k| k.trim().is_empty())
+    {
+        org.public_key = Some(keys.public_key);
+        org.private_key = Some(keys.encrypted_private_key);
+    }
+
     org.save(&conn).await?;
 
     log_event(
@@ -350,7 +371,12 @@ async fn get_auto_enroll_status(identifier: &str, headers: Headers, conn: DbConn
             None => None,
         }
     } else {
-        Organization::find_by_uuid(&identifier.into(), &conn).await
+        match Organization::find_by_uuid(&identifier.into(), &conn).await {
+            Some(org) if Membership::find_by_user_and_org(&headers.user.uuid, &org.uuid, &conn).await.is_none() => {
+                err_code!("Resource not found.", Status::NotFound.code)
+            }
+            org => org,
+        }
     };
 
     let (id, identifier, rp_auto_enroll) = match org {
@@ -377,8 +403,8 @@ async fn get_org_collections(org_id: OrganizationId, headers: ManagerHeadersLoos
 
     let collections = if headers.membership.can_list_all_collections() {
         get_org_collections_impl(&org_id, &conn).await
-    } else if headers.membership.has_type(MembershipType::Custom) {
-        // A Custom member gets the collections they may manage
+    } else if headers.membership.atype < MembershipType::Manager {
+        // A User or Custom member gets the collections they may manage, like upstream
         let manageable =
             Collection::find_explicitly_manageable_by_user(&org_id, &headers.membership.user_uuid, &conn).await;
         Collection::find_by_organization(&org_id, &conn)
@@ -419,8 +445,9 @@ async fn get_org_collections_details(org_id: OrganizationId, headers: ManagerHea
     // check if current user has full access to the organization (either directly or via any group)
     let has_full_access_to_org = member.has_full_access()
         || (CONFIG.org_groups_enabled() && GroupUser::has_full_access_by_member(&org_id, &member.uuid, &conn).await);
-    // Manage users and Manage groups may read collection access details without editing collection metadata.
-    let custom_collections = if member.has_type(MembershipType::Custom)
+    // Like upstream, a User or Custom member only gets the collections they manage. Manage users and Manage groups may
+    // read collection access details without editing collection metadata.
+    let manageable_collections = if member.atype < MembershipType::Manager
         && !member.can_view_all_collection_access_details()
         && !member.has_custom_permission(CustomPermission::ManageGroups)
     {
@@ -445,7 +472,10 @@ async fn get_org_collections_details(org_id: OrganizationId, headers: ManagerHea
         .collect();
 
     let mut data = Vec::new();
-    for col in Collection::find_by_organization(&org_id, &conn).await {
+    // Like upstream, the members' My Items collections are not managed here
+    for col in
+        Collection::find_by_organization(&org_id, &conn).await.into_iter().filter(|c| !c.is_default_user_collection())
+    {
         // check whether the current user has access to the given collection
         let assigned = has_full_access_to_org
             || CollectionUser::has_access_to_collection_by_user(&col.uuid, &member.user_uuid, &conn).await
@@ -453,8 +483,8 @@ async fn get_org_collections_details(org_id: OrganizationId, headers: ManagerHea
                 && GroupUser::has_access_to_collection_by_member(&col.uuid, &member.uuid, &conn).await);
 
         // If the user is a manager, and is not assigned to this collection, skip this and continue with the next collection
-        let listed = if member.has_type(MembershipType::Custom) {
-            custom_collections.as_ref().is_none_or(|manageable| manageable.contains(&col.uuid))
+        let listed = if member.atype < MembershipType::Manager {
+            manageable_collections.as_ref().is_none_or(|manageable| manageable.contains(&col.uuid))
         } else {
             assigned
         };
@@ -501,8 +531,14 @@ async fn get_org_collections_details(org_id: OrganizationId, headers: ManagerHea
     })))
 }
 
+// The shared collections only, like upstream
 async fn get_org_collections_impl(org_id: &OrganizationId, conn: &DbConn) -> Value {
-    Collection::find_by_organization(org_id, conn).await.iter().map(Collection::to_json).collect::<Value>()
+    Collection::find_by_organization(org_id, conn)
+        .await
+        .iter()
+        .filter(|c| !c.is_default_user_collection())
+        .map(Collection::to_json)
+        .collect::<Value>()
 }
 
 #[post("/organizations/<org_id>/collections", data = "<data>")]
@@ -518,14 +554,18 @@ async fn post_organization_collections(
     let data: FullCollectionData = data.into_inner();
     data.validate(&org_id, &conn).await?;
 
+    // Below Manager only the Custom permission creates collections, managing one doesn't
     if (headers.membership.atype == MembershipType::Manager && !headers.membership.access_all)
-        || (headers.membership.has_type(MembershipType::Custom)
+        || (headers.membership.atype < MembershipType::Manager
             && !headers.membership.has_custom_permission(CustomPermission::CreateNewCollections))
     {
         err!("You don't have permission to create collections")
     }
 
-    let collection = Collection::new(org_id.clone(), data.name, data.external_id);
+    let Some(name) = data.name else {
+        err!("The Name field is required.")
+    };
+    let collection = Collection::new(org_id.clone(), name, data.external_id);
     collection.save(&conn).await?;
 
     log_event(
@@ -607,19 +647,19 @@ async fn post_bulk_access_collections(
             err_code!("One or more collections not found.", Status::NotFound.code)
         };
 
-        let manageable = if headers.membership.has_type(MembershipType::Custom) {
-            custom_member_may(CollectionAction::Edit, &headers.membership, &collection.uuid, &conn).await
-                || (headers.membership.has_custom_permission(CustomPermission::ManageUsers)
-                    && headers.membership.has_custom_permission(CustomPermission::ManageGroups))
-        } else {
-            collection.is_manageable_by_user(&headers.membership.user_uuid, &conn).await
-        };
+        let manageable = member_may(CollectionAction::Edit, &headers.membership, &collection.uuid, &conn).await
+            || (headers.membership.has_custom_permission(CustomPermission::ManageUsers)
+                && headers.membership.has_custom_permission(CustomPermission::ManageGroups));
         if !manageable {
             err_code!(
                 "Resource not found.",
                 "The current user isn't a manager for this collection",
                 Status::NotFound.code
             )
+        }
+
+        if collection.is_default_user_collection() {
+            err!("You cannot add access to collections with the type as DefaultUserCollection.")
         }
 
         collections.push(collection);
@@ -696,9 +736,48 @@ async fn put_organization_collection_update(
         err!("Collection not found")
     };
 
-    collection.name = data.name;
+    if collection.is_default_user_collection() {
+        err!("You cannot edit a collection with the type as DefaultUserCollection.")
+    }
+
+    // A former My Items collection is shown by its former owner's email address, its name stays as it is
+    if collection.default_user_collection_email.is_none()
+        && let Some(name) = data.name.filter(|n| !n.trim().is_empty())
+    {
+        collection.name = name;
+    }
     collection.external_id = data.external_id.filter(|e| !e.trim().is_empty());
-    collection.save(&conn).await?;
+
+    // In one transaction, since the access is removed and added again row by row: a failure must not leave it half
+    // replaced. Like upstream, the update is only logged once it is stored.
+    conn.transaction(async || {
+        collection.save(&conn).await?;
+
+        CollectionGroup::delete_all_by_collection(&col_id, &org_id, &conn).await?;
+
+        for group in data.groups {
+            CollectionGroup::new(col_id.clone(), group.id, group.read_only, group.hide_passwords, group.manage)
+                .save(&org_id, &conn)
+                .await?;
+        }
+
+        CollectionUser::delete_all_by_collection(&col_id, &conn).await?;
+
+        for user in data.users {
+            let Some(member) = Membership::find_by_uuid_and_org(&user.id, &org_id, &conn).await else {
+                err!("User is not part of organization")
+            };
+
+            if member.access_all {
+                continue;
+            }
+
+            CollectionUser::save(&member.user_uuid, &col_id, user.read_only, user.hide_passwords, user.manage, &conn)
+                .await?;
+        }
+        Ok(())
+    })
+    .await?;
 
     log_event(
         EventType::CollectionUpdated,
@@ -710,29 +789,6 @@ async fn put_organization_collection_update(
         &conn,
     )
     .await;
-
-    CollectionGroup::delete_all_by_collection(&col_id, &org_id, &conn).await?;
-
-    for group in data.groups {
-        CollectionGroup::new(col_id.clone(), group.id, group.read_only, group.hide_passwords, group.manage)
-            .save(&org_id, &conn)
-            .await?;
-    }
-
-    CollectionUser::delete_all_by_collection(&col_id, &conn).await?;
-
-    for user in data.users {
-        let Some(member) = Membership::find_by_uuid_and_org(&user.id, &org_id, &conn).await else {
-            err!("User is not part of organization")
-        };
-
-        if member.access_all {
-            continue;
-        }
-
-        CollectionUser::save(&member.user_uuid, &col_id, user.read_only, user.hide_passwords, user.manage, &conn)
-            .await?;
-    }
 
     Ok(Json(collection.to_json_details(&headers.user.uuid, None, &conn).await))
 }
@@ -749,6 +805,9 @@ async fn delete_organization_collection_impl(
     let Some(collection) = Collection::find_by_uuid_and_org(col_id, org_id, conn).await else {
         err!("Collection not found", "Collection does not exist or does not belong to this organization")
     };
+    if collection.is_default_user_collection() {
+        err!("You cannot delete a collection with the type as DefaultUserCollection.")
+    }
     log_event(
         EventType::CollectionDeleted,
         &collection.uuid,
@@ -793,6 +852,16 @@ async fn bulk_delete_organization_collections(
     let collections = data.ids;
 
     let headers = CollectionDeleteHeaders::from_loose(headers, &collections, &conn).await?;
+
+    // Like upstream, reject them all before deleting any
+    for col_id in &collections {
+        if Collection::find_by_uuid_and_org(col_id, &org_id, &conn)
+            .await
+            .is_some_and(|c| c.is_default_user_collection())
+        {
+            err!("You cannot delete collections with the type as DefaultUserCollection.")
+        }
+    }
 
     for col_id in collections {
         delete_organization_collection_impl(&org_id, &col_id, &headers, &conn).await?;
@@ -904,18 +973,29 @@ struct OrgIdData {
     organization_id: OrganizationId,
 }
 
+#[derive(FromForm)]
+struct OrgDetailsData {
+    #[field(name = "organizationId")]
+    organization_id: OrganizationId,
+    // Set by the organization reports, which also cover the members' My Items
+    #[field(name = "includeMemberItems", default = false)]
+    include_member_items: bool,
+}
+
 #[get("/ciphers/organization-details?<data..>")]
-async fn get_org_details(data: OrgIdData, headers: ManagerHeadersLoose, conn: DbConn) -> JsonResult {
+async fn get_org_details(data: OrgDetailsData, headers: ManagerHeadersLoose, conn: DbConn) -> JsonResult {
     if data.organization_id != headers.membership.org_uuid {
         err_code!("Resource not found.", "Organization id's do not match", Status::NotFound.code);
     }
 
+    // The organization-wide cipher authority upstream requires, which also lets the reports include the members' My
+    // Items
     if !headers.membership.can_list_all_ciphers() {
         err_code!("Resource not found.", "User does not have full access", Status::NotFound.code);
     }
 
     Ok(Json(json!({
-        "data": get_org_details_impl(&data.organization_id, &headers.host, &headers.user.uuid, &conn).await?,
+        "data": get_org_details_impl(&data.organization_id, &headers.host, &headers.user.uuid, data.include_member_items, &conn).await?,
         "object": "list",
         "continuationToken": null,
     })))
@@ -925,11 +1005,19 @@ async fn get_org_details_impl(
     org_id: &OrganizationId,
     host: &str,
     user_id: &UserId,
+    include_member_items: bool,
     conn: &DbConn,
 ) -> Result<Value, crate::Error> {
-    let ciphers = Cipher::find_by_org(org_id, conn).await;
+    let mut ciphers = Cipher::find_by_org(org_id, conn).await;
+    if !include_member_items {
+        // Like upstream, leave out the items that are only in the members' My Items collections
+        let my_items_only = CollectionCipher::find_my_items_only_by_orgs(vec![org_id.clone()], conn).await;
+        ciphers.retain(|c| !my_items_only.contains(&c.uuid));
+    }
+    let my_items = CollectionCipher::find_my_items_by_org(org_id, conn).await;
     let mut cipher_sync_data = CipherSyncData::new(user_id, CipherSyncType::Organization, conn).await;
-    // Every cipher of the organization is listed, so list every collection of them too
+    // Every cipher of the organization is listed, so list every collection of them too. The My Items ones are
+    // sorted out below.
     cipher_sync_data.cipher_collections = HashMap::new();
     for (cipher_id, collection_id) in Cipher::get_collections_with_cipher_by_organization(org_id, conn).await {
         cipher_sync_data.cipher_collections.entry(cipher_id).or_default().push(collection_id);
@@ -937,7 +1025,18 @@ async fn get_org_details_impl(
 
     let mut ciphers_json = Vec::with_capacity(ciphers.len());
     for c in ciphers {
-        ciphers_json.push(c.to_json(host, user_id, Some(&cipher_sync_data), CipherSyncType::Organization, conn).await?);
+        let mut details = c.to_json(host, user_id, Some(&cipher_sync_data), CipherSyncType::Organization, conn).await?;
+        // Like upstream, the members' items list all their collections, including the My Items ones, and the
+        // organization's items none of those
+        if let Some(cipher_my_items) = my_items.get(&c.uuid)
+            && let Some(collection_ids) = details["collectionIds"].as_array_mut()
+        {
+            collection_ids.retain(|id| id.as_str().is_none_or(|id| !cipher_my_items.iter().any(|c| c.as_ref() == id)));
+            if include_member_items {
+                collection_ids.extend(cipher_my_items.iter().map(|c| json!(c)));
+            }
+        }
+        ciphers_json.push(details);
     }
     Ok(json!(ciphers_json))
 }
@@ -1079,32 +1178,13 @@ async fn post_org_keys(
 #[serde(rename_all = "camelCase")]
 struct InviteData {
     emails: Vec<String>,
+    #[serde(default)]
     groups: Vec<GroupId>,
     r#type: NumberOrString,
-    collections: Option<Vec<CollectionData>>,
+    #[serde(default)]
+    collections: Vec<CollectionData>,
     #[serde(default)]
     permissions: HashMap<String, Value>,
-}
-
-impl InviteData {
-    async fn validate(&self, org_id: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        let org_collections = Collection::find_by_organization(org_id, conn).await;
-        let org_collection_ids: HashSet<&CollectionId> = org_collections.iter().map(|c| &c.uuid).collect();
-        if let Some(e) = self.collections.iter().flatten().find(|c| !org_collection_ids.contains(&c.id)) {
-            err!(
-                "Invalid collection",
-                format!("Collection {} does not belong to organization {}!", e.id.escape_debug(), org_id)
-            )
-        }
-
-        let org_groups = Group::find_by_organization(org_id, conn).await;
-        let org_group_ids: HashSet<&GroupId> = org_groups.iter().map(|c| &c.uuid).collect();
-        if let Some(e) = self.groups.iter().find(|g| !org_group_ids.contains(g)) {
-            err!("Invalid group", format!("Group {} does not belong to organization {}!", e.escape_debug(), org_id))
-        }
-
-        Ok(())
-    }
 }
 
 /// Whether a Custom member with Manage users may manage the members of `target_type`: only Users and Custom members.
@@ -1124,40 +1204,98 @@ fn check_role_manageable(caller_type: MembershipType, target_type: i32) -> Empty
     }
 }
 
-/// Manage users controls member access to any collection in their organization, separately from editing its metadata.
-fn custom_member_may_assign_collection(caller: &Membership, collection: &Collection) -> bool {
-    caller.org_uuid == collection.org_uuid && caller.has_custom_permission(CustomPermission::ManageUsers)
-}
-
-/// Checks what a Custom member with Manage users gives a member: only permissions they have themselves, and access to
-/// collections and groups in their organization. As in Bitwarden, Manage users may change any group membership.
-async fn check_custom_member_grants(
-    caller: &Membership,
-    permissions: Option<&HashSet<CustomPermission>>,
-    collections: &[&CollectionId],
-    groups: &HashSet<GroupId>,
+/// Check member invite/edit
+///  Ensure that the caller only grant permissions they have themselves.
+///  Ensure collections and groups are part of the correct organization.
+async fn check_member_grants(
+    headers: &ManageUsersHeaders,
+    membership: Option<&Membership>,
+    raw_type: String,
+    permissions: HashMap<String, Value>,
+    collections: Vec<CollectionData>,
+    groups: Vec<&GroupId>,
     conn: &DbConn,
-) -> EmptyResult {
-    if !caller.has_custom_permission(CustomPermission::ManageUsers) {
-        err!("You need Manage users to change member access")
-    }
-    if permissions.is_some_and(|permissions| permissions.iter().any(|p| !caller.has_custom_permission(*p))) {
+) -> ApiResult<(MembershipType, bool, Option<HashSet<CustomPermission>>, Vec<CollectionData>)> {
+    let is_invite = membership.is_none();
+    let caller = &headers.membership;
+    let org_id = &headers.org_id;
+
+    let Some(requested_type) = MembershipType::from_str(&raw_type) else {
+        err!("Invalid type")
+    };
+
+    let custom_permissions = if requested_type == MembershipType::Custom && custom_roles_enabled() {
+        Some(CustomPermission::requested(&permissions)?)
+    } else {
+        None
+    };
+
+    let new_type = MembershipType::requested(requested_type, membership, custom_permissions.as_ref());
+
+    check_role_manageable(headers.membership_type, new_type as i32)?;
+
+    if headers.membership_type == MembershipType::Custom
+        && custom_permissions
+            .as_ref()
+            .is_some_and(|permissions| permissions.iter().any(|p| !caller.has_custom_permission(*p)))
+    {
         err!("Custom users can only grant the same custom permissions that they have")
     }
-    for collection_id in collections {
-        let Some(collection) = Collection::find_by_uuid_and_org(collection_id, &caller.org_uuid, conn).await else {
-            err!("Collection not found in Organization")
-        };
-        if !custom_member_may_assign_collection(caller, &collection) {
-            err!("You can only give access to collections in your organization")
+
+    // HACK: This converts the Custom role which has the `Manage all collections` box checked into an access_all flag
+    // Since the parent checkbox is not sent to the server we need to check and verify the child checkboxes
+    // If the box is not checked, the user will still be a manager, but not with the access_all permission
+    let access_all = new_type >= MembershipType::Admin
+        || (new_type == MembershipType::Manager
+            && raw_type.eq("4")
+            && permissions.get("editAnyCollection") == Some(&json!(true))
+            && permissions.get("deleteAnyCollection") == Some(&json!(true))
+            && permissions.get("createNewCollections") == Some(&json!(true)));
+
+    let posted_collections = if collections.is_empty() {
+        Vec::new()
+    } else {
+        let org_collections: HashMap<CollectionId, Collection> = Collection::find_by_organization(org_id, conn)
+            .await
+            .into_iter()
+            .filter(|c| !is_invite || !Collection::is_default_user_collection(c))
+            .map(|c| (c.uuid.clone(), c))
+            .collect();
+
+        let mut out: Vec<CollectionData> = Vec::with_capacity(collections.len());
+        for col in collections {
+            if let Some(c) = org_collections.get(&col.id) {
+                // Like upstream, My Items collection handling:
+                // On invite, can't be assigned, already filtered to fails like a collection of another organization
+                // On edit: the posted access leaves it out, before it is authorized: they are no member's to give. The member keeps their own one.
+                if is_invite || !Collection::is_default_user_collection(c) {
+                    out.push(col);
+                }
+            } else {
+                err!(
+                    "Invalid collection",
+                    format!("Collection {} does not belong to organization {}!", col.id.escape_debug(), org_id)
+                );
+            }
+        }
+        out
+    };
+
+    if !groups.is_empty() {
+        let org_groups: HashSet<GroupId> =
+            Group::find_by_organization(org_id, conn).await.into_iter().map(|g| g.uuid).collect();
+
+        for group_id in groups {
+            if !org_groups.contains(group_id) {
+                err!(
+                    "Invalid group",
+                    format!("Group {} does not belong to organization {}!", group_id.escape_debug(), org_id)
+                )
+            }
         }
     }
-    for group_id in groups {
-        if Group::find_by_uuid_and_org(group_id, &caller.org_uuid, conn).await.is_none() {
-            err!("Group not found in Organization")
-        }
-    }
-    Ok(())
+
+    Ok((new_type, access_all, custom_permissions, posted_collections))
 }
 
 #[post("/organizations/<org_id>/users/invite", data = "<data>")]
@@ -1171,39 +1309,17 @@ async fn send_invite(
         err!("Organization not found", "Organization id's do not match");
     }
     let data: InviteData = data.into_inner();
-    data.validate(&org_id, &conn).await?;
 
-    // HACK: We need the raw user-type to be sure custom role is selected to determine the access_all permission
-    // Unless Custom roles are enabled, a custom role (4) is converted to a manager role (3)
-    let raw_type = &data.r#type.into_string();
-    let Some(requested_type) = MembershipType::from_str(raw_type) else {
-        err!("Invalid type")
-    };
-    // Checked before anything is created, so a rejected permission leaves nothing behind
-    let custom_permissions = if requested_type == MembershipType::Custom && custom_roles_enabled() {
-        Some(CustomPermission::requested(&data.permissions)?)
-    } else {
-        None
-    };
-    let new_type = MembershipType::requested(requested_type, None, custom_permissions.as_ref());
-
-    check_role_manageable(headers.membership_type, new_type as i32)?;
-    if headers.membership_type == MembershipType::Custom {
-        let collections: Vec<&CollectionId> = data.collections.iter().flatten().map(|c| &c.id).collect();
-        let groups = data.groups.iter().cloned().collect();
-        check_custom_member_grants(&headers.membership, custom_permissions.as_ref(), &collections, &groups, &conn)
-            .await?;
-    }
-
-    // HACK: This converts the Custom role which has the `Manage all collections` box checked into an access_all flag
-    // Since the parent checkbox is not sent to the server we need to check and verify the child checkboxes
-    // If the box is not checked, the user will still be a manager, but not with the access_all permission
-    let access_all = new_type >= MembershipType::Admin
-        || (new_type == MembershipType::Manager
-            && raw_type.eq("4")
-            && data.permissions.get("editAnyCollection") == Some(&json!(true))
-            && data.permissions.get("deleteAnyCollection") == Some(&json!(true))
-            && data.permissions.get("createNewCollections") == Some(&json!(true)));
+    let (new_type, access_all, custom_permissions, posted_collections) = check_member_grants(
+        &headers,
+        None,
+        data.r#type.into_string(),
+        data.permissions,
+        data.collections,
+        data.groups.iter().collect(),
+        &conn,
+    )
+    .await?;
 
     let mut user_created: bool;
     for email in &data.emails {
@@ -1294,28 +1410,12 @@ async fn send_invite(
 
         // If no accessAll, add the collections received
         if !access_all {
-            for col in data.collections.iter().flatten() {
-                match Collection::find_by_uuid_and_org(&col.id, &org_id, &conn).await {
-                    None => err!("Collection not found in Organization"),
-                    Some(collection) => {
-                        CollectionUser::save(
-                            &user.uuid,
-                            &collection.uuid,
-                            col.read_only,
-                            col.hide_passwords,
-                            col.manage,
-                            &conn,
-                        )
-                        .await?;
-                    }
-                }
+            for col in &posted_collections {
+                CollectionUser::save(&user.uuid, &col.id, col.read_only, col.hide_passwords, col.manage, &conn).await?;
             }
         }
 
         for group_id in &data.groups {
-            if Group::find_by_uuid_and_org(group_id, &org_id, &conn).await.is_none() {
-                err!("Group not found in Organization")
-            }
             let group_entry = GroupUser::new(group_id.clone(), new_member.uuid.clone());
             group_entry.save(&conn).await?;
         }
@@ -1485,12 +1585,30 @@ async fn accept_invite(
 struct ConfirmData {
     id: Option<MembershipId>,
     key: Option<String>,
+    // The encrypted name of the member's My Items collection, sent by the clients whenever they confirm or restore
+    // a member, and when they demote one from Owner or Admin
+    default_user_collection_name: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BulkConfirmData {
     keys: Option<Vec<ConfirmData>>,
+    default_user_collection_name: Option<String>,
+}
+
+/// Like upstream's `[EncryptedString]` and `[EncryptedStringLength(1000)]`, the name of a My Items collection has to
+/// be an encrypted string: the collection can't be renamed afterwards.
+fn check_default_user_collection_name(name: Option<&str>) -> EmptyResult {
+    if let Some(name) = name {
+        if name.len() > 1000 {
+            err!("The field DefaultUserCollectionName exceeds the maximum encrypted value length of 1000 characters.")
+        }
+        if !is_valid_enc_string(name) {
+            err!("DefaultUserCollectionName is not a valid encrypted string.")
+        }
+    }
+    Ok(())
 }
 
 #[post("/organizations/<org_id>/users/confirm", data = "<data>")]
@@ -1505,6 +1623,7 @@ async fn bulk_confirm_invite(
         err!("Organization not found", "Organization id's do not match");
     }
     let data = data.into_inner();
+    check_default_user_collection_name(data.default_user_collection_name.as_deref())?;
 
     let mut bulk_response = Vec::new();
     match data.keys {
@@ -1514,13 +1633,17 @@ async fn bulk_confirm_invite(
                     err!("Member id is required")
                 };
                 let user_key = invite.key.unwrap_or_default();
-                let err_msg = match confirm_invite_impl(&org_id, &member_id, &user_key, &headers, &conn, &nt).await {
-                    Ok(()) => String::new(),
-                    Err(e) => {
-                        warn!("Unable to confirm member {}: {e:?}", member_id.escape_debug());
-                        e.message().to_owned()
-                    }
-                };
+                let collection_name = data.default_user_collection_name.as_deref();
+                let err_msg =
+                    match confirm_invite_impl(&org_id, &member_id, &user_key, collection_name, &headers, &conn, &nt)
+                        .await
+                    {
+                        Ok(()) => String::new(),
+                        Err(e) => {
+                            warn!("Unable to confirm member {}: {e:?}", member_id.escape_debug());
+                            e.message().to_owned()
+                        }
+                    };
 
                 bulk_response.push(json!(
                     {
@@ -1551,14 +1674,25 @@ async fn confirm_invite(
     nt: Notify<'_>,
 ) -> EmptyResult {
     let data = data.into_inner();
+    check_default_user_collection_name(data.default_user_collection_name.as_deref())?;
     let user_key = data.key.unwrap_or_default();
-    confirm_invite_impl(&org_id, &member_id, &user_key, &headers, &conn, &nt).await
+    confirm_invite_impl(
+        &org_id,
+        &member_id,
+        &user_key,
+        data.default_user_collection_name.as_deref(),
+        &headers,
+        &conn,
+        &nt,
+    )
+    .await
 }
 
 async fn confirm_invite_impl(
     org_id: &OrganizationId,
     member_id: &MembershipId,
     key: &str,
+    default_collection_name: Option<&str>,
     headers: &ManageUsersHeaders,
     conn: &DbConn,
     nt: &Notify<'_>,
@@ -1583,7 +1717,6 @@ async fn confirm_invite_impl(
     member_to_confirm.status = MembershipStatus::Confirmed as i32;
     member_to_confirm.akey = key.to_owned();
 
-    // This check is also done at accept_invite, _confirm_invite, _activate_member, edit_member, admin::update_membership_type
     OrgPolicy::check_user_allowed(&member_to_confirm, "confirm", conn).await?;
 
     log_event(
@@ -1611,13 +1744,18 @@ async fn confirm_invite_impl(
         mail::send_invite_confirmed(&address, &org_name).await?;
     }
 
-    let save_result = member_to_confirm.save(conn).await;
+    let mut result = member_to_confirm.save(conn).await;
+    // Only once the membership is stored as confirmed, like upstream: a concurrent policy update then either
+    // finds this member confirmed or this check finds the policy enabled, so the member always gets one.
+    if result.is_ok() {
+        result = Collection::create_default_user_collection(&member_to_confirm, default_collection_name, conn).await;
+    }
 
     if let Some(user) = User::find_by_uuid(&member_to_confirm.user_uuid, conn).await {
         nt.send_user_update(UpdateType::SyncOrgKeys, &user, headers.device.push_uuid.as_ref(), conn).await;
     }
 
-    save_result
+    result
 }
 
 #[get("/organizations/<org_id>/users/mini-details", rank = 1)]
@@ -1672,10 +1810,13 @@ async fn get_user(
 #[serde(rename_all = "camelCase")]
 struct EditUserData {
     r#type: NumberOrString,
-    collections: Option<Vec<CollectionData>>,
-    groups: Option<Vec<GroupId>>,
+    #[serde(default)]
+    collections: Vec<CollectionData>,
+    #[serde(default)]
+    groups: Vec<GroupId>,
     #[serde(default)]
     permissions: HashMap<String, Value>,
+    default_user_collection_name: Option<String>,
 }
 
 #[put("/organizations/<org_id>/users/<member_id>", data = "<data>", rank = 1)]
@@ -1690,24 +1831,26 @@ async fn edit_member(
         err!("Organization not found", "Organization id's do not match");
     }
     let data: EditUserData = data.into_inner();
-
-    // HACK: We need the raw user-type to be sure custom role is selected to determine the access_all permission
-    // Unless Custom roles are enabled, a custom role (4) is converted to a manager role (3)
-    let raw_type = &data.r#type.into_string();
-    let Some(requested_type) = MembershipType::from_str(raw_type) else {
-        err!("Invalid type")
-    };
+    check_default_user_collection_name(data.default_user_collection_name.as_deref())?;
 
     let Some(mut member_to_edit) = Membership::find_by_uuid_and_org(&member_id, &org_id, &conn).await else {
         err!("The specified user isn't member of the organization")
     };
-    // While Custom roles are disabled, a Custom member keeps their stored permissions untouched
-    let custom_permissions = if requested_type == MembershipType::Custom && custom_roles_enabled() {
-        Some(CustomPermission::requested(&data.permissions)?)
-    } else {
-        None
-    };
-    let new_type = MembershipType::requested(requested_type, Some(&member_to_edit), custom_permissions.as_ref());
+
+    // The current role must be one the caller may manage
+    check_role_manageable(headers.membership_type, member_to_edit.atype)?;
+
+    let (new_type, access_all, custom_permissions, posted_collections) = check_member_grants(
+        &headers,
+        Some(&member_to_edit),
+        data.r#type.into_string(),
+        data.permissions,
+        data.collections,
+        data.groups.iter().collect(),
+        &conn,
+    )
+    .await?;
+
     // A Manager whose permissions are changed only becomes a Custom member if that keeps what they may do
     if new_type == MembershipType::Custom
         && let Some(permissions) = &custom_permissions
@@ -1716,88 +1859,50 @@ async fn edit_member(
         err!(loss)
     }
 
-    // HACK: This converts the Custom role which has the `Manage all collections` box checked into an access_all flag
-    // Since the parent checkbox is not sent to the server we need to check and verify the child checkboxes
-    // If the box is not checked, the user will still be a manager, but not with the access_all permission
-    let access_all = new_type >= MembershipType::Admin
-        || (new_type == MembershipType::Manager
-            && raw_type.eq("4")
-            && data.permissions.get("editAnyCollection") == Some(&json!(true))
-            && data.permissions.get("deleteAnyCollection") == Some(&json!(true))
-            && data.permissions.get("createNewCollections") == Some(&json!(true)));
+    // Upstream creates the My Items collection of a member demoted from Owner or Admin
+    let demoted = member_to_edit.atype >= MembershipType::Admin && new_type < MembershipType::Admin;
+    member_to_edit.change_type(new_type, access_all, custom_permissions.as_ref(), &conn).await?;
 
-    // Both the current and the requested role must be one the caller may manage
-    check_role_manageable(headers.membership_type, member_to_edit.atype)?;
-    check_role_manageable(headers.membership_type, new_type as i32)?;
+    // In one transaction, since the access is removed and added again row by row: a failure must not leave the member
+    // half updated. Like upstream, the update is only logged once it is stored.
+    conn.transaction(async || {
+        // Delete all the odd collections, but keep the member's My Items
+        CollectionUser::delete_all_but_my_items_by_user_and_org(&member_to_edit.user_uuid, &org_id, &conn).await?;
 
-    if member_to_edit.atype == MembershipType::Owner
-        && new_type != MembershipType::Owner
-        && member_to_edit.status == MembershipStatus::Confirmed as i32
-    {
-        // Removing owner permission, check that there is at least one other confirmed owner
-        if Membership::count_confirmed_by_org_and_type(&org_id, MembershipType::Owner, &conn).await <= 1 {
-            err!("Can't delete the last owner")
+        // If no accessAll, add the collections received
+        if !member_to_edit.access_all {
+            for col in posted_collections {
+                CollectionUser::save(
+                    &member_to_edit.user_uuid,
+                    &col.id,
+                    col.read_only,
+                    col.hide_passwords,
+                    col.manage,
+                    &conn,
+                )
+                .await?;
+            }
         }
-    }
 
-    // A Custom member with Manage users only gives what they have themselves. Manage users authorizes member access
-    // to every collection in this organization.
-    if headers.membership_type == MembershipType::Custom {
-        let collections: Vec<&CollectionId> = data.collections.iter().flatten().map(|c| &c.id).collect();
-        let groups = data.groups.iter().flatten().cloned().collect();
-        check_custom_member_grants(
-            &headers.membership,
-            custom_permissions.as_ref().filter(|_| new_type == MembershipType::Custom),
-            &collections,
-            &groups,
+        GroupUser::delete_all_by_member(&member_to_edit.uuid, &conn).await?;
+
+        for group_id in data.groups {
+            let group_entry = GroupUser::new(group_id, member_to_edit.uuid.clone());
+            group_entry.save(&conn).await?;
+        }
+
+        member_to_edit.save(&conn).await
+    })
+    .await?;
+
+    // Only once the demotion is stored, like upstream, see `confirm_invite_impl()`
+    if demoted {
+        Collection::create_default_user_collection(
+            &member_to_edit,
+            data.default_user_collection_name.as_deref(),
             &conn,
         )
         .await?;
-    }
-
-    member_to_edit.set_type(new_type);
-    member_to_edit.access_all = access_all;
-    if let Some(permissions) = custom_permissions.as_ref().filter(|_| new_type == MembershipType::Custom) {
-        member_to_edit.set_custom_permissions(permissions);
-    }
-
-    // This check is also done at accept_invite, _confirm_invite, _activate_member, edit_member, admin::update_membership_type
-    // We need to perform the check after changing the type since `admin` is exempt.
-    OrgPolicy::check_user_allowed(&member_to_edit, "modify", &conn).await?;
-
-    // Replace the member's direct collection assignments with those in the request.
-    for c in CollectionUser::find_by_organization_and_user_uuid(&org_id, &member_to_edit.user_uuid, &conn).await {
-        c.delete(&conn).await?;
-    }
-
-    // If no accessAll, add the collections received
-    if !access_all {
-        for col in data.collections.iter().flatten() {
-            match Collection::find_by_uuid_and_org(&col.id, &org_id, &conn).await {
-                None => err!("Collection not found in Organization"),
-                Some(collection) => {
-                    CollectionUser::save(
-                        &member_to_edit.user_uuid,
-                        &collection.uuid,
-                        col.read_only,
-                        col.hide_passwords,
-                        col.manage,
-                        &conn,
-                    )
-                    .await?;
-                }
-            }
-        }
-    }
-
-    GroupUser::delete_all_by_member(&member_to_edit.uuid, &conn).await?;
-
-    for group_id in data.groups.iter().flatten() {
-        if Group::find_by_uuid_and_org(group_id, &org_id, &conn).await.is_none() {
-            err!("Group not found in Organization")
-        }
-        let group_entry = GroupUser::new(group_id.clone(), member_to_edit.uuid.clone());
-        group_entry.save(&conn).await?;
     }
 
     log_event(
@@ -1811,7 +1916,7 @@ async fn edit_member(
     )
     .await;
 
-    member_to_edit.save(&conn).await
+    Ok(())
 }
 
 #[delete("/organizations/<org_id>/users", data = "<data>")]
@@ -1960,7 +2065,8 @@ async fn bulk_public_keys(
 }
 
 use super::ciphers::CipherData;
-use super::ciphers::update_cipher_from_data;
+use super::ciphers::{import_folders, update_cipher_from_data};
+use super::folders::FolderData;
 
 // The import endpoint only ever uses the name/id/external_id of a collection.
 // Bitwarden's own server ignores `groups`/`users` here too, so do not make them
@@ -1979,6 +2085,11 @@ struct ImportData {
     ciphers: Vec<CipherData>,
     collections: Vec<ImportCollectionData>,
     collection_relationships: Vec<RelationsData>,
+    // The clients keep the folders of an import into My Items
+    #[serde(default)]
+    folders: Vec<FolderData>,
+    #[serde(default)]
+    folder_relationships: Vec<RelationsData>,
 }
 
 #[derive(Deserialize)]
@@ -2028,9 +2139,15 @@ async fn validate_org_import_collections(
     };
     for col in imported {
         if let Some(collection) = col.id.as_ref().and_then(|id| existing.get(id)) {
+            // Like upstream's `ImportCiphers` authorization, also for a My Items collection: Owners, Admins and
+            // members who may edit any collection may import into it, others only into one they may manage or
+            // write to, which for a My Items collection is only its owner
             if membership.atype < MembershipType::Admin && !membership.can_edit_any_collection() {
                 let can_import = if let Some(manageable) = &manageable {
+                    // My Items is absent from the shared manage assignments, but its owner manages it like upstream
                     manageable.contains(&collection.uuid)
+                        || (collection.is_default_user_collection()
+                            && collection.is_writable_by_user(&membership.user_uuid, conn).await)
                 } else {
                     collection.is_writable_by_user(&membership.user_uuid, conn).await
                 };
@@ -2080,6 +2197,8 @@ async fn post_org_import(
     let ImportData {
         ciphers: imported_ciphers,
         collections: imported_collections,
+        folders: imported_folders,
+        folder_relationships,
         ..
     } = data;
     let grant_new_collection_manage = headers.membership.has_type(MembershipType::Custom);
@@ -2118,12 +2237,17 @@ async fn post_org_import(
             collections.push(collection_uuid);
         }
 
+        // The clients keep the folders of an import into My Items
+        let folder_relations = folder_relationships.into_iter().map(|r| (r.key, r.value));
+        let cipher_folders = import_folders(imported_folders, folder_relations, &headers.user.uuid, &conn).await?;
+
         let mut assigned = vec![Vec::<CollectionId>::new(); imported_ciphers.len()];
         for (cipher_index, collection_index) in relations {
             assigned[cipher_index].push(collections[collection_index].clone());
         }
-        for (mut cipher_data, collection_ids) in imported_ciphers.into_iter().zip(assigned) {
-            cipher_data.folder_id = None;
+        for (index, (mut cipher_data, collection_ids)) in imported_ciphers.into_iter().zip(assigned).enumerate() {
+            // Only the folder relationships of the import set a folder, never the client-provided folderId
+            cipher_data.folder_id = cipher_folders.get(&index).cloned();
             // The authenticated membership, rather than the imported file, selects the organization.
             cipher_data.organization_id = Some(org_id.clone());
             let mut cipher = Cipher::new(cipher_data.r#type);
@@ -2278,24 +2402,71 @@ async fn post_bulk_collections(data: Json<BulkCollectionsData>, headers: Headers
     };
     let user_collections: HashMap<CollectionId, Collection> = collections
         .into_iter()
+        // Like upstream, never another member's My Items collection, not even for those who may edit any collection
+        .filter(|c| c.default_user_uuid.as_ref().is_none_or(|owner| owner == &headers.user.uuid))
         .filter_map(|c| data.collection_ids.contains(&c.uuid).then(|| (c.uuid.clone(), c)))
         .collect();
 
+    // Like upstream's CanEditItemsInCollections, the highest ranked assignment to a collection must write to it, unless
+    // the member writes to every one: who may edit any collection, or as before has access to all through a group
+    let writes_all = can_edit_any_collection
+        || (CONFIG.org_groups_enabled()
+            && GroupUser::has_full_access_by_member(&data.organization_id, &member.uuid, &conn).await);
     // Verify if all the collections requested exists and are writable for the user, else abort
     for collection_uuid in &data.collection_ids {
         match user_collections.get(collection_uuid) {
             Some(collection)
-                if can_edit_any_collection || collection.is_writable_by_user(&headers.user.uuid, &conn).await => {}
+                if writes_all
+                    || collection
+                        .assigned_access(&headers.user.uuid, &conn)
+                        .await
+                        .is_some_and(|(read_only, _hide_passwords, _manage)| !read_only) => {}
             _ => err_code!("Resource not found", "User does not have access to a collection", 404),
         }
     }
 
+    let mut ciphers = Vec::with_capacity(data.cipher_ids.len());
     for cipher_id in &data.cipher_ids {
-        // Only act on existing cipher uuid's
-        // Do not abort the operation just ignore it, it could be a cipher was just deleted for example
-        if let Some(cipher) = Cipher::find_by_uuid_and_org(cipher_id, &data.organization_id, &conn).await
-            && cipher.is_write_accessible_to_user(&headers.user.uuid, CipherAccessScope::OrganizationAdmin, &conn).await
+        // Like upstream's ValidateBulkCollectionAssignmentAsync and CanModifyCipherCollectionsAsync, every cipher must
+        // be one of the organization whose highest ranked assignment edits and shows passwords, else nothing changes
+        let Some(cipher) = Cipher::find_by_uuid_and_org(cipher_id, &data.organization_id, &conn).await else {
+            err_code!("Resource not found", "Cipher not found in the organization", 404)
+        };
+        if !cipher
+            .get_access_restrictions(&headers.user.uuid, CipherAccessScope::OrganizationAdmin, None, &conn)
+            .await
+            .is_some_and(|(read_only, hide_passwords, _manage)| !read_only && !hide_passwords)
         {
+            err_code!("Resource not found", "User may not change the collections of a cipher", 404)
+        }
+        // Upstream rejects sharing an item held only in somebody else's My Items,
+        // even when all destination collections are ordinary shared collections.
+        if !data.remove_collections
+            && CollectionCipher::find_my_items_owners_if_only(&cipher.uuid, &conn)
+                .await
+                .is_some_and(|owners| owners.iter().any(|owner| owner != &headers.user.uuid))
+        {
+            err_code!("Resource not found", "Cannot share another member's My Items", 404)
+        }
+        ciphers.push(cipher);
+    }
+
+    // Only the user's own My Items collection can be among them, check all ciphers before changing any
+    let my_items =
+        user_collections.values().find(|c| c.is_default_user_collection()).filter(|_| !data.remove_collections);
+    if let Some(my_items) = my_items {
+        for cipher in &ciphers {
+            my_items.check_cipher_assignment(
+                &HashSet::from_iter(cipher.get_accessible_collections(headers.user.uuid.clone(), &conn).await),
+                &CollectionCipher::find_my_items_of_cipher(&cipher.uuid, &conn).await,
+            )?;
+        }
+    }
+
+    // Like upstream changes them for all the ciphers together, in one transaction: a failure must not leave them
+    // half changed
+    conn.transaction(async || {
+        for cipher in &ciphers {
             // When selecting a specific collection from the left filter list, and use the bulk option, you can remove an item from that collection
             // In these cases the client will call this endpoint twice, once for adding the new collections and a second for deleting.
             if data.remove_collections {
@@ -2303,14 +2474,42 @@ async fn post_bulk_collections(data: Json<BulkCollectionsData>, headers: Headers
                     CollectionCipher::delete(&cipher.uuid, collection, &conn).await?;
                 }
             } else {
+                // Moved into My Items, an unassigned cipher is taken away from the members with organization-wide access,
+                // so they sync as well
+                if my_items.is_some() {
+                    cipher.update_users_revision(&conn).await;
+                }
                 for collection in &data.collection_ids {
                     CollectionCipher::save(&cipher.uuid, collection, &conn).await?;
                 }
             }
         }
-    }
+        Ok(())
+    })
+    .await
+}
 
-    Ok(())
+/// Bitwarden renamed collections to shared folders in its API (bitwarden/server#8753)
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkSharedFoldersData {
+    organization_id: OrganizationId,
+    cipher_ids: HashSet<CipherId>,
+    shared_folder_ids: HashSet<CollectionId>,
+    remove_shared_folders: bool,
+}
+
+// Newer clients call this route, `bulk-collections` stays for older clients
+#[post("/ciphers/bulk-shared-folders", data = "<data>")]
+async fn post_bulk_shared_folders(data: Json<BulkSharedFoldersData>, headers: Headers, conn: DbConn) -> EmptyResult {
+    let data = data.into_inner();
+    let data = BulkCollectionsData {
+        organization_id: data.organization_id,
+        cipher_ids: data.cipher_ids,
+        collection_ids: data.shared_folder_ids,
+        remove_collections: data.remove_shared_folders,
+    };
+    post_bulk_collections(Json(data), headers, conn).await
 }
 
 #[get("/organizations/<org_id>/policies")]
@@ -2344,9 +2543,15 @@ async fn list_policies_token(org_id: OrganizationId, token: &str, conn: DbConn) 
         return Ok(Json(json!({})));
     }
 
-    // TODO: We receive the invite token as ?token=<>, validate it contains the org id
+    let Some(member) = Membership::find_by_uuid_and_org(&invite.member_id, &org_id, &conn).await else {
+        err!("Organization not found", "The invited membership no longer exists")
+    };
+    if member.user_uuid != invite.sub || member.status != MembershipStatus::Invited as i32 {
+        err!("Organization not found", "The membership is not a pending invitation of this user")
+    }
+
     let policies = OrgPolicy::find_by_org(&org_id, &conn).await;
-    let policies_json: Vec<Value> = policies.iter().map(OrgPolicy::to_json).collect();
+    let policies_json: Vec<Value> = policies.iter().filter(|p| p.enabled).map(OrgPolicy::to_json).collect();
 
     Ok(Json(json!({
         "data": policies_json,
@@ -2409,13 +2614,45 @@ struct PolicyData {
     data: Option<Value>,
 }
 
+/// Fill assist's data is checked in `put_policy`.
+fn validate_policy_data(pol_type: OrgPolicyType, data: Option<&Value>) -> EmptyResult {
+    let Some(data) = data.filter(|data| !data.is_null()) else {
+        return Ok(());
+    };
+    if !data.is_object() {
+        err!("Invalid policy data")
+    }
+    let (name, parsed) = match pol_type {
+        OrgPolicyType::MasterPassword => (
+            "MasterPassword",
+            serde_json::from_value::<MasterPasswordPolicyData>(data.clone()).map(|policy| policy.range_errors()),
+        ),
+        OrgPolicyType::SendOptions => {
+            ("SendOptions", serde_json::from_value::<SendOptionsPolicyData>(data.clone()).map(|_| Vec::new()))
+        }
+        OrgPolicyType::ResetPassword => {
+            ("ResetPassword", serde_json::from_value::<ResetPasswordDataModel>(data.clone()).map(|_| Vec::new()))
+        }
+        _ => return Ok(()),
+    };
+    match parsed {
+        Ok(errors) if errors.is_empty() => Ok(()),
+        Ok(errors) => err!(format!("Invalid data for {name} policy: {}", errors.join(", "))),
+        Err(_) => err!(format!("Invalid data for {name} policy.")),
+    }
+}
+
 #[derive(Deserialize)]
 struct PutPolicy {
     policy: PolicyData,
-    // Ignore metadata for now as we do not yet support this
-    // "metadata": {
-    //     "defaultUserCollectionName": "2.xx|xx==|xx="
-    // }
+    metadata: Option<PolicyMetadata>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PolicyMetadata {
+    // Sent with the organization data ownership policy, see `ConfirmData`
+    default_user_collection_name: Option<String>,
 }
 
 #[put("/organizations/<org_id>/policies/<pol_type>", data = "<data>")]
@@ -2425,18 +2662,31 @@ async fn put_policy(
     data: Json<PutPolicy>,
     headers: ManagePoliciesHeaders,
     nt: Notify<'_>,
+    pool: &rocket::State<DbPool>,
     conn: DbConn,
 ) -> JsonResult {
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
     }
-    let data: PolicyData = data.into_inner().policy;
+    let PutPolicy {
+        policy: data,
+        metadata,
+    } = data.into_inner();
 
     let Some(pol_type_enum) = OrgPolicyType::from_i32(pol_type) else {
         err!("Invalid or unsupported policy type")
     };
+    if pol_type_enum == OrgPolicyType::PersonalOwnership {
+        check_default_user_collection_name(metadata.as_ref().and_then(|m| m.default_user_collection_name.as_deref()))?;
+    }
+    validate_policy_data(pol_type_enum, data.data.as_ref())?;
 
-    let current_policy = OrgPolicy::find_by_org_and_type(&org_id, pol_type_enum, &conn).await;
+    let is_send_policy = OrgPolicy::is_send_policy(pol_type_enum);
+    let current_policy = if is_send_policy {
+        None // Send policies are read together under a lock when saving.
+    } else {
+        OrgPolicy::find_by_org_and_type(&org_id, pol_type_enum, &conn).await
+    };
     let is_currently_enabled = current_policy.as_ref().is_some_and(|policy| policy.enabled);
 
     // Fill Assist depends on Single Organization. Match Bitwarden's dependency checks by only checking when the
@@ -2459,20 +2709,10 @@ async fn put_policy(
         }
     }
 
-    // Collect the members before applying the policy, since enabling the TwoFactorAuthentication or
-    // SingleOrg policy revokes members below, and those clients need to know about the change too.
-    let member_ids: Vec<UserId> = Membership::find_by_org(&org_id, &conn)
-        .await
-        .into_iter()
-        .filter(|m| m.has_status(MembershipStatus::Confirmed))
-        .map(|m| m.user_uuid)
-        .collect();
-
     // Bitwarden only allows the Reset Password policy when Single Org policy is enabled
     // Vaultwarden encouraged to use multiple orgs instead of groups because groups were not available in the past
     // Now that groups are available we can enforce this option when wanted.
     // We put this behind a config option to prevent breaking current installation.
-    // Maybe we want to enable this by default in the future, but currently it is disabled by default.
     if CONFIG.enforce_single_org_with_reset_pw_policy() {
         if pol_type_enum == OrgPolicyType::ResetPassword && data.enabled {
             let single_org_policy_enabled = OrgPolicy::find_by_org_and_type(&org_id, OrgPolicyType::SingleOrg, &conn)
@@ -2529,6 +2769,8 @@ async fn put_policy(
 
     // Bitwarden enforces these policies when they first become enabled, not on every update to an enabled policy.
     let newly_enabled = data.enabled && !is_currently_enabled;
+    let policy_data = OrgPolicy::send_policy_data(pol_type_enum, data.enabled, data.data)?;
+    let policy_json = serde_json::to_string(&policy_data)?;
 
     // When enabling the TwoFactorAuthentication policy, revoke all members that do not have 2FA
     if pol_type_enum == OrgPolicyType::TwoFactorAuthentication && newly_enabled {
@@ -2537,6 +2779,7 @@ async fn put_policy(
             &headers.user.uuid,
             headers.device.atype,
             &headers.ip.ip,
+            nt,
             &conn,
         )
         .await?;
@@ -2544,20 +2787,28 @@ async fn put_policy(
 
     // When enabling the SingleOrg policy, remove this org's members that are members of other orgs
     if pol_type_enum == OrgPolicyType::SingleOrg && newly_enabled {
-        enforce_single_org_policy_for_org(&org_id, &headers.user.uuid, headers.device.atype, &headers.ip.ip, &conn)
+        enforce_single_org_policy_for_org(&org_id, &headers.user.uuid, headers.device.atype, &headers.ip.ip, nt, &conn)
             .await?;
     }
 
-    let policy_data = OrgPolicy::send_policy_data(pol_type_enum, data.data)?;
-
-    let mut policy = match current_policy {
-        Some(p) => p,
-        None => OrgPolicy::new(org_id.clone(), pol_type_enum, false, "{}".to_owned()),
-    };
-
-    policy.enabled = data.enabled;
-    policy.data = serde_json::to_string(&policy_data)?;
-    policy.save(&conn).await?;
+    // Commit the policy and mirrored Send policies together. Vaultwarden writes member revisions
+    // immediately after the commit, avoiding user-row locks while the policy transaction is open.
+    let policy = conn
+        .transaction(async || {
+            let policy = if is_send_policy {
+                OrgPolicy::save_send_policy(&org_id, pol_type_enum, data.enabled, policy_json, &conn).await?
+            } else {
+                let mut policy = current_policy
+                    .unwrap_or_else(|| OrgPolicy::new(org_id.clone(), pol_type_enum, false, String::new()));
+                policy.enabled = data.enabled;
+                policy.data = policy_json;
+                policy.save(&conn).await?;
+                policy
+            };
+            OrgPolicy::update_member_revisions(&org_id, &conn).await?;
+            Ok(policy)
+        })
+        .await?;
 
     log_event(
         EventType::PolicyUpdated,
@@ -2570,10 +2821,21 @@ async fn put_policy(
     )
     .await;
 
-    OrgPolicy::sync_send_policies(&policy, &conn).await?;
+    // Like upstream, provision on first enable or re-enable, after the policy has been saved.
+    // A subsequent ordinary policy update must not create new My Items collections.
+    let post_upsert_result = if pol_type_enum == OrgPolicyType::PersonalOwnership && newly_enabled {
+        let collection_name = metadata.as_ref().and_then(|m| m.default_user_collection_name.as_deref());
+        // `create_default_user_collections()` only provisions the confirmed members the policy applies to
+        // and bumps their revisions after the collections are created.
+        let members = Membership::find_by_org(&org_id, &conn).await;
+        Collection::create_default_user_collections(&members, collection_name, &conn).await
+    } else {
+        Ok(())
+    };
 
-    // Let the members sync, so the new policy applies without waiting for the next periodic sync
-    nt.send_policy_update(&policy, &member_ids, &conn).await;
+    // Notify after the post-upsert changes, including when a later side effect failed.
+    nt.send_policy_update(&policy, &conn, pool).await;
+    post_upsert_result?;
 
     Ok(Json(policy.to_json()))
 }
@@ -2583,9 +2845,11 @@ async fn enforce_single_org_policy_for_org(
     acting_user_id: &UserId,
     device_type: i32,
     ip: &std::net::IpAddr,
+    nt: Notify<'_>,
     conn: &DbConn,
 ) -> EmptyResult {
-    for mut member in Membership::find_by_org(org_id, conn).await {
+    let mut revoked_users = Vec::new();
+    for member in Membership::find_by_org(org_id, conn).await {
         // Enforcement at activation excludes the actor, Owners, Admins, invited and revoked members.
         // Later membership activation still checks the enabled policy independently.
         if member.atype < MembershipType::Admin
@@ -2594,12 +2858,10 @@ async fn enforce_single_org_policy_for_org(
             && Membership::count_accepted_confirmed_or_revoked_by_user(&member.user_uuid, &member.org_uuid, conn).await
                 > 0
         {
-            if CONFIG.mail_enabled() {
-                let org = Organization::find_by_uuid(&member.org_uuid, conn).await.unwrap();
-                let user = User::find_by_uuid(&member.user_uuid, conn).await.unwrap();
-                mail::send_single_org_removed_from_org(&user.email, &org.name).await?;
-            }
-
+            let Some(previous_status) = member.revoke_for_policy(conn).await? else {
+                continue;
+            };
+            nt.send_policy_member_revocation(&member.user_uuid, previous_status, conn).await;
             log_event(
                 EventType::OrganizationUserRevokedSingleOrganizationNonCompliance,
                 &member.uuid,
@@ -2610,12 +2872,24 @@ async fn enforce_single_org_policy_for_org(
                 conn,
             )
             .await;
-
-            member.revoke();
-            member.save(conn).await?;
+            if CONFIG.mail_enabled() {
+                revoked_users.push(member.user_uuid);
+            }
         }
     }
-    Ok(())
+    let mut result = Ok(());
+    if !revoked_users.is_empty()
+        && let Some(org) = Organization::find_by_uuid(org_id, conn).await
+    {
+        for user_id in revoked_users {
+            if let Some(user) = User::find_by_uuid(&user_id, conn).await
+                && let Err(e) = mail::send_single_org_removed_from_org(&user.email, &org.name).await
+            {
+                result = Err(e);
+            }
+        }
+    }
+    result
 }
 
 #[get("/plans")]
@@ -2679,6 +2953,39 @@ async fn revoke_member(
     conn: DbConn,
 ) -> EmptyResult {
     revoke_member_impl(&org_id, &member_id, &headers, &conn).await
+}
+
+// Called by the clients when a member declines to transfer their personal items into their My Items collection,
+// as the organization data ownership policy asks of them.
+#[put("/organizations/<org_id>/users/revoke-self")]
+async fn revoke_self(org_id: OrganizationId, headers: OrgMemberHeaders, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+    if org_id != headers.membership.org_uuid {
+        err!("Organization not found", "Organization id's do not match");
+    }
+    let mut member = headers.membership;
+
+    if !OrgPolicy::is_personal_ownership_enforced_for(&member, &conn).await {
+        err!(
+            "User is not eligible for self-revocation. The organization data ownership policy must be enabled and the user must be a confirmed member."
+        )
+    }
+
+    member.revoke();
+    member.save(&conn).await?;
+
+    log_event(
+        EventType::OrganizationUserSelfRevoked,
+        &member.uuid,
+        &org_id,
+        &headers.user.uuid,
+        headers.device.atype,
+        &headers.ip.ip,
+        &conn,
+    )
+    .await;
+
+    nt.send_user_update(UpdateType::SyncOrgKeys, &headers.user, headers.device.push_uuid.as_ref(), &conn).await;
+    Ok(())
 }
 
 #[put("/organizations/<org_id>/users/revoke", data = "<data>")]
@@ -2770,16 +3077,23 @@ async fn revoke_member_impl(
     Ok(())
 }
 
-#[put("/organizations/<org_id>/users/<member_id>/restore/vnext")]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreMemberData {
+    default_user_collection_name: Option<String>,
+}
+
+#[put("/organizations/<org_id>/users/<member_id>/restore/vnext", data = "<data>")]
 async fn restore_member_vnext(
     org_id: OrganizationId,
     member_id: MembershipId,
+    data: Json<RestoreMemberData>,
     headers: ManageUsersHeaders,
     conn: DbConn,
 ) -> EmptyResult {
-    // Vaultwarden does not (yet) support the per User Collection linked to the `Enforce organization data ownership` policy.
-    // Therefor we ignore the `defaultUserCollectionName` data sent and just call restore_member
-    restore_member_impl(&org_id, &member_id, &headers, &conn).await
+    let collection_name = data.into_inner().default_user_collection_name;
+    check_default_user_collection_name(collection_name.as_deref())?;
+    restore_member_impl(&org_id, &member_id, collection_name.as_deref(), &headers, &conn).await
 }
 
 #[put("/organizations/<org_id>/users/<member_id>/restore")]
@@ -2789,13 +3103,20 @@ async fn restore_member(
     headers: ManageUsersHeaders,
     conn: DbConn,
 ) -> EmptyResult {
-    restore_member_impl(&org_id, &member_id, &headers, &conn).await
+    restore_member_impl(&org_id, &member_id, None, &headers, &conn).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BulkRestoreMemberData {
+    ids: Vec<MembershipId>,
+    default_user_collection_name: Option<String>,
 }
 
 #[put("/organizations/<org_id>/users/restore", data = "<data>")]
 async fn bulk_restore_members(
     org_id: OrganizationId,
-    data: Json<BulkMembershipIds>,
+    data: Json<BulkRestoreMemberData>,
     headers: ManageUsersHeaders,
     conn: DbConn,
 ) -> JsonResult {
@@ -2803,10 +3124,12 @@ async fn bulk_restore_members(
         err!("Organization not found", "Organization id's do not match");
     }
     let data = data.into_inner();
+    let collection_name = data.default_user_collection_name.as_deref();
+    check_default_user_collection_name(collection_name)?;
 
     let mut bulk_response = Vec::new();
     for member_id in data.ids {
-        let err_msg = match restore_member_impl(&org_id, &member_id, &headers, &conn).await {
+        let err_msg = match restore_member_impl(&org_id, &member_id, collection_name, &headers, &conn).await {
             Ok(()) => String::new(),
             Err(e) => {
                 warn!("Unable to restore member {}: {e:?}", member_id.escape_debug());
@@ -2833,6 +3156,7 @@ async fn bulk_restore_members(
 async fn restore_member_impl(
     org_id: &OrganizationId,
     member_id: &MembershipId,
+    default_collection_name: Option<&str>,
     headers: &ManageUsersHeaders,
     conn: &DbConn,
 ) -> EmptyResult {
@@ -2852,7 +3176,6 @@ async fn restore_member_impl(
             }
 
             member.restore();
-            // This check is also done at accept_invite, _confirm_invite, _activate_member, edit_member, admin::update_membership_type
             // This check need to be done after restoring to work with the correct status
             OrgPolicy::check_user_allowed(&member, "restore", conn).await?;
             member.save(conn).await?;
@@ -2867,6 +3190,9 @@ async fn restore_member_impl(
                 conn,
             )
             .await;
+
+            // Only once the restore is stored, like upstream, see `confirm_invite_impl()`
+            Collection::create_default_user_collection(&member, default_collection_name, conn).await?;
         }
         Some(_) => err!("User is already active"),
         None => err!("User not found in organization"),
@@ -2897,10 +3223,11 @@ async fn get_groups_data(
     // The details view (group→collection/user mappings) needs full org access; the plain list only
     // needs manage access to a collection, so a manager of a collection (directly or via a group)
     // can load it to assign groups.
-    // A group with access to all collections gives a Custom member access to them, but not to the Admin Console.
+    // A group with access to all collections gives a User or Custom member access to them, but not to the Admin
+    // Console.
     let has_full_access = headers.membership.has_full_access()
         || (CONFIG.org_groups_enabled()
-            && !headers.membership.has_type(MembershipType::Custom)
+            && headers.membership.atype >= MembershipType::Manager
             && GroupUser::has_full_access_by_member(&org_id, &headers.membership.uuid, &conn).await);
     let allowed = if details {
         has_full_access
@@ -2998,6 +3325,12 @@ impl GroupRequest {
                 format!("Collection {} does not belong to organization {}!", e.id.escape_debug(), org_id)
             )
         }
+        if org_collections
+            .iter()
+            .any(|c| c.is_default_user_collection() && self.collections.iter().any(|g| g.id == c.uuid))
+        {
+            err!("You cannot modify group access for collections with the type as DefaultUserCollection.")
+        }
 
         let org_memberships = Membership::find_by_org(org_id, conn).await;
         let org_membership_ids: HashSet<&MembershipId> = org_memberships.iter().map(|m| &m.uuid).collect();
@@ -3013,8 +3346,11 @@ impl GroupRequest {
 #[serde(rename_all = "camelCase")]
 struct CollectionData {
     id: CollectionId,
+    #[serde(default)]
     read_only: bool,
+    #[serde(default)]
     hide_passwords: bool,
+    #[serde(default)]
     manage: bool,
 }
 
@@ -3038,14 +3374,24 @@ async fn post_groups(
         err!("Group support is disabled");
     }
 
-    let group_request = data.into_inner();
+    let mut group_request = data.into_inner();
+    // Only Owners and Admins may give a group the legacy access to all collections or a Directory Connector id
+    if headers.membership_type == MembershipType::Custom {
+        group_request.access_all = None;
+        group_request.external_id = None;
+    }
     group_request.validate(&org_id, &conn).await?;
 
     let group = group_request.to_group(&org_id);
+    let group_id = group.uuid.clone();
+
+    let response =
+        add_update_group(group, group_request.collections, group_request.users, org_id.clone(), &headers, &conn)
+            .await?;
 
     log_event(
         EventType::GroupCreated,
-        &group.uuid,
+        &group_id,
         &org_id,
         &headers.user.uuid,
         headers.device.atype,
@@ -3054,7 +3400,7 @@ async fn post_groups(
     )
     .await;
 
-    add_update_group(group, group_request.collections, group_request.users, org_id, &headers, &conn).await
+    Ok(response)
 }
 
 #[put("/organizations/<org_id>/groups/<group_id>", data = "<data>")]
@@ -3076,17 +3422,27 @@ async fn put_group(
         err!("Group not found", "Group uuid is invalid or does not belong to the organization")
     };
 
-    let group_request = data.into_inner();
+    let mut group_request = data.into_inner();
+    if headers.membership_type == MembershipType::Custom {
+        group_request.access_all = None;
+    }
     group_request.validate(&org_id, &conn).await?;
 
     let updated_group = group_request.update_group(group);
 
-    CollectionGroup::delete_all_by_group(&group_id, &org_id, &conn).await?;
-    GroupUser::delete_all_by_group(&group_id, &org_id, &conn).await?;
+    let response = add_update_group(
+        updated_group,
+        group_request.collections,
+        group_request.users,
+        org_id.clone(),
+        &headers,
+        &conn,
+    )
+    .await?;
 
     log_event(
         EventType::GroupUpdated,
-        &updated_group.uuid,
+        &group_id,
         &org_id,
         &headers.user.uuid,
         headers.device.atype,
@@ -3095,7 +3451,7 @@ async fn put_group(
     )
     .await;
 
-    add_update_group(updated_group, group_request.collections, group_request.users, org_id, &headers, &conn).await
+    Ok(response)
 }
 
 async fn add_update_group(
@@ -3106,17 +3462,28 @@ async fn add_update_group(
     headers: &ManageGroupsHeaders,
     conn: &DbConn,
 ) -> JsonResult {
-    group.save(conn).await?;
+    // In one transaction, since the access is removed and added again row by row: a failure must not leave the group
+    // half replaced. Like upstream, the changes are only logged once they are stored.
+    conn.transaction(async || {
+        group.save(conn).await?;
 
-    for col_selection in collections {
-        let collection_group = col_selection.to_collection_group(group.uuid.clone());
-        collection_group.save(&org_id, conn).await?;
-    }
+        CollectionGroup::delete_all_by_group(&group.uuid, &org_id, conn).await?;
+        GroupUser::delete_all_by_group(&group.uuid, &org_id, conn).await?;
+
+        for col_selection in collections {
+            let collection_group = col_selection.to_collection_group(group.uuid.clone());
+            collection_group.save(&org_id, conn).await?;
+        }
+
+        for assigned_member in &members {
+            let user_entry = GroupUser::new(group.uuid.clone(), assigned_member.clone());
+            user_entry.save(conn).await?;
+        }
+        Ok(())
+    })
+    .await?;
 
     for assigned_member in members {
-        let user_entry = GroupUser::new(group.uuid.clone(), assigned_member.clone());
-        user_entry.save(conn).await?;
-
         log_event(
             EventType::OrganizationUserUpdatedGroups,
             &assigned_member,
@@ -3637,6 +4004,38 @@ async fn get_organization_private_key(org_id: OrganizationId, headers: ManageUse
     })))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrganizationKeyIdData {
+    organization_key_id: KeyId,
+}
+
+/// Records the id of the organization key when none is recorded yet. Organizations aren't created with one, so an
+/// Owner's or Admin's client reports it while it's missing from their sync. The same id again succeeds, a different one
+/// is a conflict.
+///
+/// Ref: <https://github.com/bitwarden/server/blob/078e2e26fdd34547aa1da3ee78f6e7ce903a38c9/src/Libraries/OrganizationKeys/Commands/SetOrganizationKeyIdCommand.cs#L11-L23>
+#[post("/organizations/<org_id>/keys/organization-key-id", data = "<data>")]
+async fn post_organization_key_id(
+    org_id: OrganizationId,
+    data: Json<OrganizationKeyIdData>,
+    headers: AdminHeaders,
+    conn: DbConn,
+) -> EmptyResult {
+    if org_id != headers.org_id {
+        err!("Organization not found", "Organization id's do not match");
+    }
+    let key_id = data.into_inner().organization_key_id;
+    if Organization::set_key_id_if_absent(&org_id, &key_id, &conn).await? {
+        return Ok(());
+    }
+    match Organization::find_by_uuid(&org_id, &conn).await {
+        Some(org) if org.key_id.as_ref() == Some(&key_id) => Ok(()),
+        Some(_) => err_code!("Organization key id is already set.", Status::Conflict.code),
+        None => err_code!("Resource not found.", Status::NotFound.code),
+    }
+}
+
 #[get("/organizations/<org_id>/users/<member_id>/reset-password-details")]
 async fn get_reset_password_details(
     org_id: OrganizationId,
@@ -3661,6 +4060,11 @@ async fn get_reset_password_details(
 
     check_reset_password_applicable_and_permissions(&org_id, &member_id, &headers.membership, &conn).await?;
 
+    // Set while `resetPasswordKey` still wraps the V1 user key of a member who upgraded to V2, until an admin re-wraps
+    // it. Recovery needs it to get from that key to the member's current one.
+    let v2_upgrade_token =
+        member.v2_upgrade_token.as_deref().and_then(|t| serde_json::from_str::<V2UpgradeTokenData>(t).ok());
+
     // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/AdminConsole/Models/Response/Organizations/OrganizationUserResponseModel.cs#L190
     Ok(Json(json!({
         "object": "organizationUserResetPasswordDetails",
@@ -3672,6 +4076,7 @@ async fn get_reset_password_details(
         "masterPasswordSalt": user.master_password_salt(),
         "resetPasswordKey": member.reset_password_key,
         "encryptedPrivateKey": org.private_key,
+        "v2UpgradeToken": v2_upgrade_token,
     })))
 }
 
@@ -3687,11 +4092,24 @@ async fn check_reset_password_applicable_and_permissions(
         err!("Reset target user not found")
     };
 
-    if may_recover_account(caller, &target_user) {
-        Ok(())
-    } else {
+    // The first SSO login may enroll a user in an organization that only invited them (`find_main_user_org`)
+    if !target_user.has_accepted_invitation() {
+        err!("Organization user must accept the invitation for password reset functionality")
+    }
+
+    if !may_recover_account(caller, &target_user) {
         err!("No permission to reset this user's password")
     }
+
+    // Recovering an account also gives access to the user's other organizations. A pending invitation doesn't count, or
+    // anyone could block the recovery by inviting the user.
+    if caller.has_type(MembershipType::Custom)
+        && Membership::count_accepted_confirmed_or_revoked_by_user(&target_user.user_uuid, org_id, conn).await > 0
+    {
+        err!("No permission to reset this user's password")
+    }
+
+    Ok(())
 }
 
 /// Whether `caller` may recover the account of `target`, who must not have more authority, as in Bitwarden: Owners
@@ -3789,7 +4207,7 @@ async fn get_org_export(org_id: OrganizationId, headers: AccessImportExportHeade
 
     Ok(Json(json!({
         "collections": convert_json_key_lcase_first(get_org_collections_impl(&org_id, &conn).await),
-        "ciphers": convert_json_key_lcase_first(get_org_details_impl(&org_id, &headers.host, &headers.user.uuid, &conn).await?),
+        "ciphers": convert_json_key_lcase_first(get_org_details_impl(&org_id, &headers.host, &headers.user.uuid, false, &conn).await?),
     })))
 }
 
@@ -3854,7 +4272,11 @@ async fn rotate_api_key(
 mod tests {
     use super::*;
     #[cfg(sqlite)]
+    use crate::api::notifications::{WS_USERS, WebSocketUsers};
+    #[cfg(sqlite)]
     use crate::db::{models::test_flag, test_db};
+    #[cfg(sqlite)]
+    use std::sync::Arc;
 
     #[test]
     fn custom_members_manage_users_and_custom_members_only() {
@@ -3865,47 +4287,71 @@ mod tests {
 
     #[cfg(sqlite)]
     #[test]
-    fn manage_users_grants_are_confined_to_permission_and_organization() {
+    fn check_member_grants_tests() {
         test_db::run(async |db| {
             let conn = db.conn();
-            let (org, _, mut member) = test_db::custom_member(&conn, CustomPermission::ManageUsers).await;
+            let (org, _, member) = test_db::custom_member(&conn, CustomPermission::ManageUsers).await;
+            let headers = users_headers(&member, &conn).await;
+
             let foreign = test_db::organization(&conn).await;
             for org_id in [&org.uuid, &foreign.uuid] {
                 let collection = test_db::collection(&conn, org_id).await;
+                let collection_data = CollectionData {
+                    id: collection.uuid,
+                    read_only: false,
+                    hide_passwords: false,
+                    manage: true,
+                };
+
+                assert_eq!(
+                    check_member_grants(
+                        &headers,
+                        Some(&member),
+                        (MembershipType::User as i32).to_string(),
+                        HashMap::new(),
+                        vec![collection_data],
+                        Vec::new(),
+                        &conn
+                    )
+                    .await
+                    .is_ok(),
+                    org_id == &org.uuid
+                );
+
                 let mut group = Group::new(org_id.clone(), "Group".into(), true, None);
                 group.save(&conn).await.unwrap();
-                let empty = HashSet::new();
-                for (collections, groups) in [
-                    (&[&collection.uuid][..], empty.clone()),
-                    (&[][..], HashSet::from([group.uuid.clone()])),
-                    (&[&collection.uuid][..], HashSet::from([group.uuid])),
-                ] {
-                    // A group with access to all collections may be given as well, as in Bitwarden
-                    assert_eq!(
-                        check_custom_member_grants(&member, None, collections, &groups, &conn).await.is_ok(),
-                        org_id == &org.uuid
-                    );
-                }
-            }
-            let collection = test_db::collection(&conn, &org.uuid).await;
-            assert!(!Collection::can_access_collection(&member, &collection.uuid, &conn).await);
-            let escalated = HashSet::from([CustomPermission::EditAnyCollection]);
-            let empty = HashSet::new();
-            for (enabled, status) in [(true, 2), (true, 1), (true, -126), (false, 2)] {
-                test_flag::CUSTOM_ROLES_ENABLED.set(Some(enabled));
-                member.status = status;
+
                 assert_eq!(
-                    custom_member_may(CollectionAction::Read, &member, &collection.uuid, &conn).await,
-                    enabled && status == 2
+                    check_member_grants(
+                        &headers,
+                        Some(&member),
+                        (MembershipType::User as i32).to_string(),
+                        HashMap::new(),
+                        Vec::new(),
+                        vec![&group.uuid],
+                        &conn
+                    )
+                    .await
+                    .is_ok(),
+                    org_id == &org.uuid
                 );
-                assert!(!custom_member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
-                assert!(!custom_member_may(CollectionAction::ReadAccess, &member, &collection.uuid, &conn).await);
-                assert_eq!(
-                    check_custom_member_grants(&member, None, &[], &empty, &conn).await.is_ok(),
-                    enabled && status == 2
-                );
-                assert!(check_custom_member_grants(&member, Some(&escalated), &[], &empty, &conn).await.is_err());
             }
+
+            let escalated =
+                HashMap::from([(CustomPermission::EditAnyCollection.json_key().to_owned(), Value::Bool(true))]);
+            assert!(
+                check_member_grants(
+                    &headers,
+                    Some(&member),
+                    (MembershipType::Custom as i32).to_string(),
+                    escalated.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                    &conn
+                )
+                .await
+                .is_err()
+            );
         });
     }
 
@@ -3942,7 +4388,7 @@ mod tests {
             );
             let rocket = rocket::build().manage(Arc::clone(&WS_USERS));
             let notify = rocket.state::<Arc<WebSocketUsers>>().unwrap();
-            confirm_invite_impl(&org.uuid, &target.uuid, "encrypted-key", &headers, &conn, &notify.into())
+            confirm_invite_impl(&org.uuid, &target.uuid, "encrypted-key", None, &headers, &conn, &notify.into())
                 .await
                 .unwrap();
             let after = Membership::find_by_uuid(&target.uuid, &conn).await.unwrap();
@@ -3966,7 +4412,7 @@ mod tests {
                 .unwrap();
                 assert_eq!(request.validate(&org.uuid, &conn).await.is_ok(), org_id == &org.uuid);
                 assert!(!Collection::can_access_collection(&member, &collection.uuid, &conn).await);
-                assert!(!custom_member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
+                assert!(!member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
             }
             let group = Group::new(org.uuid.clone(), "Group".into(), true, None);
             let omitted: GroupRequest =
@@ -3978,10 +4424,11 @@ mod tests {
     #[cfg(sqlite)]
     #[test]
     fn enabling_policy_exempts_actor_and_admin_and_revokes_only_on_transition() {
-        use crate::api::notifications::{WS_USERS, WebSocketUsers};
-        use std::sync::Arc;
         test_db::run(async |db| {
             let conn = db.conn();
+            let rocket = rocket::build().manage(Arc::clone(&WS_USERS)).manage(db.pool());
+            let notify = rocket.state::<Arc<WebSocketUsers>>().unwrap();
+            let pool = rocket.state::<DbPool>().unwrap();
             for policy in [OrgPolicyType::TwoFactorAuthentication, OrgPolicyType::SingleOrg] {
                 let (org, _, actor) = test_db::custom_member(&conn, CustomPermission::ManagePolicies).await;
                 let (_, other) = test_db::member(&conn, &org.uuid, MembershipType::User, &[]).await;
@@ -4005,8 +4452,6 @@ mod tests {
                         ip: headers.ip,
                         org_id: headers.org_id,
                     };
-                    let rocket = rocket::build().manage(Arc::clone(&WS_USERS));
-                    let notify = rocket.state::<Arc<WebSocketUsers>>().unwrap();
                     put_policy(
                         org.uuid.clone(),
                         policy as i32,
@@ -4015,9 +4460,11 @@ mod tests {
                                 enabled: true,
                                 data: None,
                             },
+                            metadata: None,
                         }),
                         headers,
                         notify.into(),
+                        pool.into(),
                         db.conn(),
                     )
                     .await

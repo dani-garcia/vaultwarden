@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{NaiveDateTime, Utc};
 use num_traits::FromPrimitive;
 use rocket::{
     Route,
@@ -19,6 +19,7 @@ use crate::{
             two_factor::{
                 authenticator, duo_oidc, email, enforce_2fa_policy, is_twofactor_provider_usable, webauthn, yubikey,
             },
+            webauthn_login,
         },
         identity_master_password_policy,
         push::register_push_device,
@@ -49,6 +50,7 @@ pub fn routes() -> Vec<Route> {
         register_verification_email_clicked,
         register_finish,
         prevalidate,
+        get_webauthn_login_assertion_options,
         authorize,
         oidcsignin,
         oidcsignin_error
@@ -66,7 +68,7 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
             check_is_some(data.refresh_token.as_ref(), "refresh_token cannot be blank")?;
             refresh_login(data, &conn, &client_header.ip).await
         }
-        "password" if CONFIG.sso_enabled() && CONFIG.sso_only() => err!("SSO sign-in is required"),
+        "password" | "webauthn" if CONFIG.sso_enabled() && CONFIG.sso_only() => err!("SSO sign-in is required"),
         "password" => {
             check_is_some(data.client_id.as_ref(), "client_id cannot be blank")?;
             check_is_some(data.password.as_ref(), "password cannot be blank")?;
@@ -98,6 +100,18 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
             sso_login(data, &mut user_id, &conn, &client_header).await
         }
         "authorization_code" => err!("SSO sign-in is not available"),
+        "webauthn" => {
+            check_is_some(data.client_id.as_ref(), "client_id cannot be blank")?;
+            check_is_some(data.token.as_ref(), "token cannot be blank")?;
+            check_is_some(data.device_response.as_ref(), "deviceResponse cannot be blank")?;
+            check_is_some(data.scope.as_ref(), "scope cannot be blank")?;
+
+            check_is_some(data.device_identifier.as_ref(), "device_identifier cannot be blank")?;
+            check_is_some(data.device_name.as_ref(), "device_name cannot be blank")?;
+            check_is_some(data.device_type.as_ref(), "device_type cannot be blank")?;
+
+            passkey_login(data, &mut user_id, &conn, &client_header).await
+        }
         "send_access" => {
             crate::ratelimit::check_limit_unauthenticated(&client_header.ip.ip)?;
             check_is_some(data.client_id.as_ref(), "client_id cannot be blank")?;
@@ -106,6 +120,8 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
             let tokens = auth::SendTokens::generate_tokens(
                 data.send_id.as_ref().unwrap(),
                 data.password_hash_b64,
+                data.email.map(|e| e.to_lowercase()),
+                data.otp,
                 &client_header.ip,
                 &conn,
             )
@@ -138,6 +154,15 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
     login_result
 }
 
+// Clients log out on 400 invalid_grant, so a provider outage keeps its 5xx code.
+// The provider details only go to the log, the client gets a generic message.
+fn refresh_failed(err: &crate::error::Error) -> JsonResult {
+    if err.is_server_error() {
+        err_code!("Unable to refresh login credentials, try again later", err.message(), err.get_code())
+    }
+    err_json!(json!({"error": "invalid_grant"}), format!("Unable to refresh login credentials: {}", err.message()))
+}
+
 async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonResult {
     // When a refresh token is invalid or missing we need to respond with an HTTP BadRequest (400)
     // It also needs to return a json which holds at least a key `error` with the value `invalid_grant`
@@ -155,12 +180,7 @@ async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonR
     // ---
     // let members = Membership::find_confirmed_by_user(&user.uuid, conn).await;
     match auth::refresh_tokens(ip, &refresh_token, data.client_id, conn).await {
-        Err(err) => {
-            err_json!(
-                json!({"error": "invalid_grant"}),
-                format!("Unable to refresh login credentials: {}", err.message())
-            )
-        }
+        Err(err) => refresh_failed(&err),
         Ok((mut device, auth_tokens)) => {
             // Save to update `device.updated_at` to track usage and toggle new status
             device.save(true, conn).await?;
@@ -378,7 +398,7 @@ async fn sso_login(
     // We passed 2FA get auth tokens
     let auth_tokens = sso::redeem(&device, &user, data.client_id, sso_user, sso_auth, user_infos, conn).await?;
 
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip).await
+    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip, true).await
 }
 
 async fn password_login(
@@ -464,29 +484,8 @@ async fn password_login(
         user.check_persist_kdf_upgrade(password, conn).await?;
     }
 
-    let now = Utc::now().naive_utc();
-
     if user.verified_at.is_none() && CONFIG.mail_enabled() && CONFIG.signups_verify() {
-        if user
-            .last_verifying_at
-            .is_none_or(|d| now.signed_duration_since(d).num_seconds() > i64::from(CONFIG.signups_verify_resend_time()))
-        {
-            let resend_limit = i32::from(CONFIG.signups_verify_resend_limit());
-            if resend_limit == 0 || user.login_verify_count < resend_limit {
-                // We want to send another email verification if we require signups to verify
-                // their email address, and we haven't sent them a reminder in a while...
-                user.last_verifying_at = Some(now);
-                user.login_verify_count += 1;
-
-                if let Err(e) = user.save(conn).await {
-                    error!("Error updating user: {e:#?}");
-                }
-
-                if let Err(e) = mail::send_verify_email(&user.email, &user.uuid).await {
-                    error!("Error auto-sending email verification email: {e:#?}");
-                }
-            }
-        }
+        resend_verify_email(&mut user, conn).await;
 
         // We still want the login to fail until they actually verified the email address
         err!(
@@ -517,7 +516,97 @@ async fn password_login(
 
     let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Password, data.client_id);
 
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip).await
+    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip, false).await
+}
+
+/// Ref: <https://github.com/bitwarden/server/blob/341acc9d3d8988cec8fe05debfa6d557cf5ab749/src/Identity/IdentityServer/RequestValidators/TwoFactorAuthenticationValidator.cs#L50-L53>
+async fn passkey_login(
+    data: ConnectData,
+    user_id: &mut Option<UserId>,
+    conn: &DbConn,
+    client_header: &ClientHeaders,
+) -> JsonResult {
+    let ip = &client_header.ip;
+    AuthMethod::Webauthn.check_scope(data.scope.as_ref())?;
+    crate::ratelimit::check_limit_login(&ip.ip)?;
+    if !webauthn_login::passkey_login_available() {
+        err!("Passkey login is not available")
+    }
+
+    let (mut user, credential) = webauthn_login::assert_login(
+        data.token.as_deref().unwrap_or_default(),
+        data.device_response.as_deref().unwrap_or_default(),
+        &ip.ip,
+        conn,
+    )
+    .await?;
+
+    // For the event log, only now that the assertion is verified
+    *user_id = Some(user.uuid.clone());
+    let log_username = user.email.escape_debug();
+
+    if !user.enabled {
+        err!(
+            "This user has been disabled",
+            format!("IP: {}. Username: {log_username}.", ip.ip),
+            ErrorEvent {
+                event: EventType::UserFailedLogIn
+            }
+        )
+    }
+
+    check_client_version(&user, client_header)?;
+
+    if user.verified_at.is_none() && CONFIG.mail_enabled() && CONFIG.signups_verify() {
+        resend_verify_email(&mut user, conn).await;
+
+        err!(
+            "Please verify your email before trying again.",
+            format!("IP: {}. Username: {}.", ip.ip, user.email.escape_debug()),
+            ErrorEvent {
+                event: EventType::UserFailedLogIn
+            }
+        )
+    }
+
+    let mut device = get_device(&data, conn, &user).await?;
+
+    // The authenticator's user verification replaces two-step login, but an organization's two-step login policy still
+    // applies, as for passwords
+    if TwoFactor::find_by_user(&user.uuid, conn).await.is_empty() {
+        enforce_2fa_policy(&user, &user.uuid, device.atype, &ip.ip, false, conn).await?;
+    }
+
+    let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Webauthn, data.client_id);
+    let mut result = authenticated_response(&user, &mut device, auth_tokens, None, conn, ip, false).await?;
+    if let Some(prf_option) = credential.to_login_prf_option() {
+        result.0["UserDecryptionOptions"]["WebAuthnPrfOption"] = prf_option;
+    }
+    Ok(result)
+}
+
+/// For a login refused because the email isn't verified yet: sends another verification email, at most once per
+/// `SIGNUPS_VERIFY_RESEND_TIME` and `SIGNUPS_VERIFY_RESEND_LIMIT` times in all (0 for no limit).
+async fn resend_verify_email(user: &mut User, conn: &DbConn) {
+    let now = Utc::now().naive_utc();
+    if user
+        .last_verifying_at
+        .is_none_or(|d| now.signed_duration_since(d).num_seconds() > i64::from(CONFIG.signups_verify_resend_time()))
+    {
+        let resend_limit = i32::from(CONFIG.signups_verify_resend_limit());
+        if resend_limit == 0 || user.login_verify_count < resend_limit {
+            user.last_verifying_at = Some(now);
+            user.login_verify_count += 1;
+
+            if let Err(e) = user.save(conn).await {
+                error!("Error updating user: {e:#?}");
+            }
+
+            if let Err(e) = mail::send_verify_email(&user.email, &user.uuid).await {
+                error!("Error auto-sending email verification email: {e:#?}");
+            }
+        }
+    }
 }
 
 /// Like upstream's `ClientVersionValidator`, every login needs the `Bitwarden-Client-Version` header, and a V2 account
@@ -580,6 +669,40 @@ fn client_version_error(
     (version < min_version).then_some(("invalid_client_version", "Please update your app to continue using Bitwarden"))
 }
 
+// Notify the user that a new device logged in.
+//
+// When `require_device_email` is enabled this stays awaited, so a failure to send
+// the notification aborts the login. When it is disabled (the default) the email
+// is best-effort and is spawned onto a background task, so a slow SMTP server can
+// no longer block (and thereby time out) the login response. See #5856.
+async fn send_new_device_email(user: &User, device: &Device, now: NaiveDateTime, ip: &ClientIp) -> EmptyResult {
+    if CONFIG.require_device_email() {
+        if let Err(e) =
+            mail::send_new_device_logged_in(&user.email, &ip.ip.to_string(), &now, &device.name, device.atype).await
+        {
+            error!("Error sending new device email: {e:#?}");
+            err!(
+                "Could not send login notification email. Please contact your administrator.",
+                ErrorEvent {
+                    event: EventType::UserFailedLogIn
+                }
+            )
+        }
+    } else {
+        let address = user.email.clone();
+        let ip = ip.ip.to_string();
+        let device_name = device.name.clone();
+        let device_type = device.atype;
+        tokio::task::spawn(async move {
+            if let Err(e) = mail::send_new_device_logged_in(&address, &ip, &now, &device_name, device_type).await {
+                error!("Error sending new device email: {e:#?}");
+            }
+        });
+    }
+
+    Ok(())
+}
+
 async fn authenticated_response(
     user: &User,
     device: &mut Device,
@@ -587,21 +710,11 @@ async fn authenticated_response(
     twofactor_token: Option<String>,
     conn: &DbConn,
     ip: &ClientIp,
+    sso_login: bool,
 ) -> JsonResult {
     if CONFIG.mail_enabled() && device.is_new() {
         let now = Utc::now().naive_utc();
-        if let Err(e) = mail::send_new_device_logged_in(&user.email, &ip.ip.to_string(), &now, device).await {
-            error!("Error sending new device email: {e:#?}");
-
-            if CONFIG.require_device_email() {
-                err!(
-                    "Could not send login notification email. Please contact your administrator.",
-                    ErrorEvent {
-                        event: EventType::UserFailedLogIn
-                    }
-                )
-            }
-        }
+        send_new_device_email(user, device, now, ip).await?;
     }
 
     // register push device
@@ -619,24 +732,8 @@ async fn authenticated_response(
 
     let master_password_policy = identity_master_password_policy(user, conn).await;
 
-    let has_master_password = !user.password_hash.is_empty();
-    let master_password_unlock = if has_master_password {
-        json!({
-            "Kdf": {
-                "KdfType": user.client_kdf_type,
-                "Iterations": user.client_kdf_iter,
-                "Memory": user.client_kdf_memory,
-                "Parallelism": user.client_kdf_parallelism
-            },
-            // This field is named inconsistently and will be removed and replaced by the "wrapped" variant in the apps.
-            // https://github.com/bitwarden/android/blob/release/2025.12-rc41/network/src/main/kotlin/com/bitwarden/network/model/MasterPasswordUnlockDataJson.kt#L22-L26
-            "MasterKeyEncryptedUserKey": user.akey,
-            "MasterKeyWrappedUserKey": user.akey,
-            "Salt": user.master_password_salt()
-        })
-    } else {
-        Value::Null
-    };
+    let user_decryption_options =
+        super::user_decryption::build_token_user_decryption_options(user, device, sso_login, conn).await;
 
     let account_keys = user.account_keys_json(conn).await;
 
@@ -654,11 +751,7 @@ async fn authenticated_response(
         "MasterPasswordPolicy": master_password_policy,
         "scope": auth_tokens.scope(),
         "AccountKeys": account_keys,
-        "UserDecryptionOptions": {
-            "HasMasterPassword": has_master_password,
-            "MasterPasswordUnlock": master_password_unlock,
-            "Object": "userDecryptionOptions"
-        },
+        "UserDecryptionOptions": user_decryption_options,
     });
 
     if !user.akey.is_empty() {
@@ -747,18 +840,7 @@ async fn user_api_key_login(
 
     if CONFIG.mail_enabled() && device.is_new() {
         let now = Utc::now().naive_utc();
-        if let Err(e) = mail::send_new_device_logged_in(&user.email, &ip.ip.to_string(), &now, &device).await {
-            error!("Error sending new device email: {e:#?}");
-
-            if CONFIG.require_device_email() {
-                err!(
-                    "Could not send login notification email. Please contact your administrator.",
-                    ErrorEvent {
-                        event: EventType::UserFailedLogIn
-                    }
-                )
-            }
-        }
+        send_new_device_email(&user, &device, now, ip).await?;
     }
 
     // ---
@@ -774,24 +856,8 @@ async fn user_api_key_login(
 
     info!("User {} logged in successfully via API key. IP: {}", user.email, ip.ip);
 
-    let has_master_password = !user.password_hash.is_empty();
-    let master_password_unlock = if has_master_password {
-        json!({
-            "Kdf": {
-                "KdfType": user.client_kdf_type,
-                "Iterations": user.client_kdf_iter,
-                "Memory": user.client_kdf_memory,
-                "Parallelism": user.client_kdf_parallelism
-            },
-            // This field is named inconsistently and will be removed and replaced by the "wrapped" variant in the apps.
-            // https://github.com/bitwarden/android/blob/release/2025.12-rc41/network/src/main/kotlin/com/bitwarden/network/model/MasterPasswordUnlockDataJson.kt#L22-L26
-            "MasterKeyEncryptedUserKey": user.akey,
-            "MasterKeyWrappedUserKey": user.akey,
-            "Salt": user.master_password_salt()
-        })
-    } else {
-        Value::Null
-    };
+    let user_decryption_options =
+        super::user_decryption::build_token_user_decryption_options(&user, &device, false, conn).await;
 
     let account_keys = user.account_keys_json(conn).await;
 
@@ -811,11 +877,7 @@ async fn user_api_key_login(
         "ForcePasswordReset": false,
         "scope": AuthMethod::UserApiKey.scope(),
         "AccountKeys": account_keys,
-        "UserDecryptionOptions": {
-            "HasMasterPassword": has_master_password,
-            "MasterPasswordUnlock": master_password_unlock,
-            "Object": "userDecryptionOptions"
-        },
+        "UserDecryptionOptions": user_decryption_options,
     });
 
     Ok(Json(result))
@@ -1260,12 +1322,31 @@ struct ConnectData {
     // Needed for send access
     send_id: Option<SendId>,
     password_hash_b64: Option<String>,
+    email: Option<String>,
+    otp: Option<String>,
+
+    // Needed for grant_type = "webauthn", with the assertion as JSON
+    #[field(name = uncased("token"))]
+    token: Option<String>,
+    #[field(name = uncased("device_response"))]
+    #[field(name = uncased("deviceresponse"))]
+    device_response: Option<String>,
 }
 fn check_is_some<T>(value: Option<&T>, msg: &str) -> EmptyResult {
     if value.is_none() {
         err!(msg)
     }
     Ok(())
+}
+
+#[get("/accounts/webauthn/assertion-options")]
+fn get_webauthn_login_assertion_options(ip: ClientIp) -> JsonResult {
+    if !webauthn_login::passkey_login_available() {
+        err!("Passkey login is not available")
+    }
+    // Rate limited: anyone can call it, and each call signs a token
+    crate::ratelimit::check_limit_unauthenticated(&ip.ip)?;
+    webauthn_login::login_assertion_options()
 }
 
 #[get("/sso/prevalidate")]
@@ -1447,5 +1528,17 @@ mod tests {
         );
         assert_eq!(client_version_error(true, Some(&version("2026.10.2")), DeviceType::Uwp as i32), None);
         assert_eq!(client_version_error(true, Some(&version("2026.11.0")), desktop), None);
+    }
+
+    #[test]
+    fn test_refresh_failed() {
+        let outage = refresh_failed(&crate::error::Error::new_msg("provider detail").with_code(503)).err().unwrap();
+        assert_eq!(outage.get_code(), 503);
+        assert!(outage.to_string().contains("try again later"));
+        assert!(!outage.to_string().contains("provider detail"));
+
+        let rejected = refresh_failed(&crate::error::Error::new_msg("provider detail")).err().unwrap();
+        assert_eq!(rejected.get_code(), 400);
+        assert!(rejected.to_string().contains("invalid_grant"));
     }
 }

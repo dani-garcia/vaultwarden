@@ -21,8 +21,8 @@ use crate::{
 use macros::UuidFromParam;
 
 use super::{
-    AuthRequest, Cipher, Device, EmergencyAccess, Favorite, Folder, Membership, MembershipType, TwoFactor,
-    TwoFactorIncomplete, UserSignatureKeyPair,
+    AuthRequest, Cipher, Collection, Device, EmergencyAccess, Favorite, Folder, Membership, MembershipType, TwoFactor,
+    TwoFactorIncomplete, UserSignatureKeyPair, WebauthnCredential,
 };
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset, Selectable)]
@@ -519,6 +519,7 @@ impl User {
         EmergencyAccess::delete_all_by_user(&self.uuid, conn).await?;
         EmergencyAccess::delete_all_by_grantee_email(&self.email, conn).await?;
         Membership::delete_all_by_user(&self.uuid, conn).await?;
+        Collection::release_all_by_user(&self.uuid, &self.email, conn).await?;
         Cipher::delete_all_by_user(&self.uuid, conn).await?;
         Favorite::delete_all_by_user(&self.uuid, conn).await?;
         Folder::delete_all_by_user(&self.uuid, conn).await?;
@@ -527,6 +528,7 @@ impl User {
         TwoFactor::delete_all_by_user(&self.uuid, conn).await?;
         TwoFactorIncomplete::delete_all_by_user(&self.uuid, conn).await?;
         UserSignatureKeyPair::delete_all_by_user(&self.uuid, conn).await?;
+        WebauthnCredential::delete_all_by_user(&self.uuid, conn).await?;
         Invitation::take(&self.email, conn).await; // Delete invitation if any
 
         conn.run(move |conn| {
@@ -539,6 +541,39 @@ impl User {
         if let Err(e) = Self::update_revision_impl(uuid, &Utc::now().naive_utc(), conn).await {
             warn!("Failed to update revision for {uuid}: {e:#?}");
         }
+    }
+
+    /// `update_uuid_revision()` for callers that return a result. It doesn't fail: a failure is only logged, and in
+    /// `DbConn::transaction()` the revision is only written after the commit.
+    pub async fn try_update_uuid_revision(uuid: &UserId, conn: &DbConn) -> EmptyResult {
+        Self::update_uuid_revision(uuid, conn).await;
+        Ok(())
+    }
+
+    /// Like `try_update_uuid_revision()`, for several users.
+    pub async fn try_update_uuid_revisions(uuids: Vec<UserId>, conn: &DbConn) -> EmptyResult {
+        if uuids.is_empty() || conn.defer_revisions(&uuids) {
+            return Ok(());
+        }
+        let updated_at = Utc::now().naive_utc();
+        if let Err(e) = conn
+            .run(move |conn| {
+                retry(
+                    || {
+                        diesel::update(users::table.filter(users::uuid.eq_any(&uuids)))
+                            .set(users::updated_at.eq(updated_at))
+                            .execute(conn)
+                    },
+                    10,
+                )
+                .map(|_| ())
+                .map_res("Error updating user revisions")
+            })
+            .await
+        {
+            warn!("Failed to update user revisions: {e:#?}");
+        }
+        Ok(())
     }
 
     pub async fn update_all_revisions(conn: &DbConn) -> EmptyResult {
@@ -558,6 +593,9 @@ impl User {
     }
 
     async fn update_revision_impl(uuid: &UserId, date: &NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        if conn.defer_revisions(std::slice::from_ref(uuid)) {
+            return Ok(());
+        }
         conn.run(move |conn| {
             retry(
                 || {
@@ -769,6 +807,15 @@ impl SsoUser {
                 .map_res("Error deleting sso user")
         })
         .await
+    }
+
+    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
+        db_run! { conn: {
+            sso_users::table
+                .filter(sso_users::user_uuid.eq(user_uuid))
+                .first::<Self>(conn)
+                .ok()
+        }}
     }
 }
 

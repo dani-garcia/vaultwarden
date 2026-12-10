@@ -25,8 +25,7 @@ use crate::{
         ACTIVE_DB_TYPE, DbConn, DbConnType, backup_sqlite, get_sql_server_version,
         models::{
             Attachment, Cipher, Collection, Device, Event, EventType, Group, Invitation, Membership, MembershipId,
-            MembershipType, OrgPolicy, Organization, OrganizationId, SsoUser, TwoFactor, User, UserId,
-            custom_roles_enabled,
+            MembershipType, Organization, OrganizationId, SsoUser, TwoFactor, User, UserId, custom_roles_enabled,
         },
     },
     error::{Error, MapResult},
@@ -99,8 +98,8 @@ static CAN_BACKUP: LazyLock<bool> = LazyLock::new(|| ACTIVE_DB_TYPE.get().is_som
 static CAN_BACKUP: LazyLock<bool> = LazyLock::new(|| false);
 
 #[get("/")]
-fn admin_disabled() -> &'static str {
-    "The admin panel is disabled, please configure the 'ADMIN_TOKEN' variable to enable it"
+fn admin_disabled() -> (Status, &'static str) {
+    (Status::NotFound, "The admin panel is disabled, please configure the 'ADMIN_TOKEN' variable to enable it")
 }
 
 const COOKIE_NAME: &str = "VW_ADMIN";
@@ -378,16 +377,31 @@ async fn get_users_json(_token: AdminToken, conn: DbConn) -> Json<Value> {
 #[get("/users/overview")]
 async fn users_overview(_token: AdminToken, conn: DbConn) -> ApiResult<Html<String>> {
     let users = User::get_all(&conn).await;
+
+    // Load these counts for all users at once, instead of running these queries for every single user
+    let cipher_counts: HashMap<UserId, i64> = Cipher::count_owned_by_all_users(&conn).await.into_iter().collect();
+    let attachments: HashMap<UserId, (i64, i64)> = Attachment::count_and_size_by_all_users(&conn)
+        .await
+        .into_iter()
+        .map(|(user_uuid, count, size)| (user_uuid, (count, size)))
+        .collect();
+    let last_active: HashMap<UserId, chrono::NaiveDateTime> = Device::find_last_active_by_all_users(&conn)
+        .await
+        .into_iter()
+        .filter_map(|(user_uuid, last_active)| Some((user_uuid, last_active?)))
+        .collect();
+
     let mut users_json = Vec::with_capacity(users.len());
     for (u, sso_u) in users {
         let mut usr = u.to_json(&conn).await;
-        usr["cipher_count"] = json!(Cipher::count_owned_by_user(&u.uuid, &conn).await);
-        usr["attachment_count"] = json!(Attachment::count_by_user(&u.uuid, &conn).await);
-        usr["attachment_size"] = json!(get_display_size(Attachment::size_by_user(&u.uuid, &conn).await));
+        let (attachment_count, attachment_size) = attachments.get(&u.uuid).copied().unwrap_or_default();
+        usr["cipher_count"] = json!(cipher_counts.get(&u.uuid).copied().unwrap_or_default());
+        usr["attachment_count"] = json!(attachment_count);
+        usr["attachment_size"] = json!(get_display_size(attachment_size));
         usr["user_enabled"] = json!(u.enabled);
         usr["created_at"] = json!(format_naive_datetime_local(&u.created_at, DT_FMT));
-        usr["last_active"] = match u.last_active(&conn).await {
-            Some(dt) => json!(format_naive_datetime_local(&dt, DT_FMT)),
+        usr["last_active"] = match last_active.get(&u.uuid) {
+            Some(dt) => json!(format_naive_datetime_local(dt, DT_FMT)),
             None => json!("Never"),
         };
 
@@ -590,13 +604,6 @@ async fn update_membership_type(data: Json<MembershipTypeData>, token: AdminToke
         None => err!("Invalid type"),
     };
 
-    if member_to_edit.atype == MembershipType::Owner && new_type != MembershipType::Owner {
-        // Removing owner permission, check that there is at least one other confirmed owner
-        if Membership::count_confirmed_by_org_and_type(&data.org_uuid, MembershipType::Owner, &conn).await <= 1 {
-            err!("Can't change the type of the last owner")
-        }
-    }
-
     // A Manager only becomes a Custom member if that changes nothing they may do. Here they would keep the permissions
     // they are shown with, the admin panel can't give up their access to all collections, so that is refused.
     if new_type == MembershipType::Custom
@@ -606,9 +613,9 @@ async fn update_membership_type(data: Json<MembershipTypeData>, token: AdminToke
         err!(loss)
     }
 
-    member_to_edit.set_type(new_type);
-    // This check is also done at api::organizations::{accept_invite, _confirm_invite, _activate_member, edit_member}, update_membership_type
-    OrgPolicy::check_user_allowed(&member_to_edit, "modify", &conn).await?;
+    // The dialog only has the role, so a Manager keeps "Manage all collections"
+    let manages_all_collections = member_to_edit.has_type(MembershipType::Manager) && member_to_edit.access_all;
+    member_to_edit.change_type(new_type, manages_all_collections, None, &conn).await?;
 
     log_event(
         EventType::OrganizationUserUpdated,

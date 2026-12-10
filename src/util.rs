@@ -147,7 +147,7 @@ impl Cors {
 
     // Check a request's `Origin` header against the list of allowed origins.
     // If a match exists, return it. Otherwise, return None.
-    fn get_allowed_origin(headers: &HeaderMap<'_>) -> Option<String> {
+    fn get_allowed_origin(headers: &HeaderMap<'_>, allow_sso: bool) -> Option<String> {
         let origin = Self::get_header(headers, "Origin");
         let safari_extension_origin = "file://";
         let desktop_custom_file_origin = "bw-desktop-file://bundle";
@@ -155,7 +155,7 @@ impl Cors {
         if origin == CONFIG.domain_origin()
             || origin == safari_extension_origin
             || origin == desktop_custom_file_origin
-            || (CONFIG.sso_enabled() && origin == CONFIG.sso_authority())
+            || (allow_sso && CONFIG.sso_enabled() && origin == CONFIG.sso_authority())
         {
             Some(origin)
         } else {
@@ -175,8 +175,10 @@ impl Fairing for Cors {
 
     async fn on_response<'r>(&self, request: &'r Request<'_>, response: &mut Response<'r>) {
         let req_headers = request.headers();
+        // The admin panel authenticates with a cookie, so the SSO provider's pages must not reach it
+        let allow_sso = !request.uri().path().as_str().starts_with(&format!("{}/admin", CONFIG.domain_path()));
 
-        if let Some(origin) = Self::get_allowed_origin(req_headers) {
+        if let Some(origin) = Self::get_allowed_origin(req_headers, allow_sso) {
             response.set_header(Header::new("Access-Control-Allow-Origin", origin));
         }
 
@@ -555,15 +557,13 @@ pub fn format_naive_datetime_local(dt: &NaiveDateTime, fmt: &str) -> String {
     format_datetime_local(&Local.from_utc_datetime(dt), fmt)
 }
 
-/// Formats a `DateTime<Local>` as required for HTTP
+/// Formats a `DateTime<Local>` as required for HTTP (IMF-fixdate)
 ///
-/// https://httpwg.org/specs/rfc7231.html#http.date
+/// https://httpwg.org/specs/rfc9110.html#http.date
 pub fn format_datetime_http(dt: &DateTime<Local>) -> String {
-    let expiry_time = DateTime::<chrono::Utc>::from_naive_utc_and_offset(dt.naive_utc(), chrono::Utc);
-
-    // HACK: HTTP expects the date to always be GMT (UTC) rather than giving an
-    // offset (which would always be 0 in UTC anyway)
-    expiry_time.to_rfc2822().replace("+0000", "GMT")
+    // IMF-fixdate is always in GMT and always has a two-digit day, e.g. `Mon, 07 Dec 2026 05:30:00 GMT`.
+    // RFC 2822 allows a one-digit day, so `to_rfc2822()` can't be used here.
+    dt.with_timezone(&chrono::Utc).format("%a, %d %b %Y %H:%M:%S GMT").to_string()
 }
 
 pub fn parse_date(date: &str) -> Option<NaiveDateTime> {
@@ -582,6 +582,48 @@ pub fn is_valid_email(email: &str) -> bool {
         return false;
     };
     email_url.domain().is_some() && email_url.path() == "/" && email_url.query().is_none()
+}
+
+/// Returns whether the value has the form of an encrypted string, like upstream's `EncryptedStringAttribute`:
+/// `<type>.<piece>|<piece>...` with a known encryption type, its number of base64 pieces, and the fixed decoded
+/// lengths of the IV (16 bytes) and the MAC (32 bytes). Without a type it is the legacy `iv|ct[|mac]` format.
+pub fn is_valid_enc_string(value: &str) -> bool {
+    const IV: Option<usize> = Some(16);
+    const MAC: Option<usize> = Some(32);
+    const ANY: Option<usize> = None;
+
+    let (pieces, rest): (&[Option<usize>], &str) = match value.split_once('.') {
+        Some((header, rest)) => match header.parse::<u8>() {
+            // AesCbc256_B64
+            Ok(0) => (&[IV, ANY], rest),
+            // AesCbc256_HmacSha256_B64
+            Ok(2) => (&[IV, ANY, MAC], rest),
+            // Rsa2048_OaepSha256_B64, Rsa2048_OaepSha1_B64, and type 7: a CBOR encoded Encrypt0 message
+            Ok(3 | 4 | 7) => (&[ANY], rest),
+            // Rsa2048_OaepSha256_HmacSha256_B64, Rsa2048_OaepSha1_HmacSha256_B64
+            Ok(5 | 6) => (&[ANY, ANY], rest),
+            _ => return false,
+        },
+        None if value.matches('|').count() == 2 => (&[IV, ANY, MAC], value),
+        None => (&[IV, ANY], value),
+    };
+
+    let parts: Vec<&str> = rest.split('|').collect();
+    parts.len() == pieces.len() && parts.iter().zip(pieces).all(|(part, len)| is_valid_base64_piece(part, *len))
+}
+
+/// Base64 with padding and, like upstream, any value for the unused bits of the last character.
+fn is_valid_base64_piece(piece: &str, decoded_len: Option<usize>) -> bool {
+    let bytes = piece.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return false;
+    }
+    let padding = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if padding > 2 {
+        return false;
+    }
+    bytes[..bytes.len() - padding].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+        && decoded_len.is_none_or(|len| bytes.len() / 4 * 3 - padding == len)
 }
 
 //
@@ -849,12 +891,6 @@ pub fn parse_experimental_client_feature_flags(
         .collect()
 }
 
-/// Whether the admin enabled this supported client feature flag
-pub fn is_client_feature_flag_enabled(flag: &str) -> bool {
-    parse_experimental_client_feature_flags(&CONFIG.experimental_client_feature_flags(), &FeatureFlagFilter::ValidOnly)
-        .contains_key(flag)
-}
-
 /// TODO: This is extracted from IpAddr::is_global, which is unstable:
 /// https://doc.rust-lang.org/nightly/std/net/enum.IpAddr.html#method.is_global
 /// Remove once https://github.com/rust-lang/rust/issues/27709 is merged
@@ -967,6 +1003,25 @@ pub fn is_valid_rsa_encrypted_string(value: &str) -> bool {
         && parts.iter().all(|part| !part.is_empty() && data_encoding::BASE64.decode(part.as_bytes()).is_ok())
 }
 
+/// Whether `value` has the form of a key wrapped by a symmetric key: AES-CBC-HMAC (type 2, a 16-byte IV, the
+/// ciphertext and a 32-byte MAC) or COSE (type 7, one piece), each piece canonical, padded base64.
+///
+/// Ref: <https://github.com/bitwarden/server/blob/341acc9d3d8988cec8fe05debfa6d557cf5ab749/src/Core/Utilities/EncryptedStringAttribute.cs#L19-L29>
+pub fn is_valid_symmetric_encrypted_string(value: &str) -> bool {
+    let (lengths, rest): (&[Option<usize>], &str) = match value.split_once('.') {
+        Some(("2", rest)) => (&[Some(16), None, Some(32)], rest),
+        Some(("7", rest)) => (&[None], rest),
+        _ => return false,
+    };
+    let parts: Vec<&str> = rest.split('|').collect();
+    parts.len() == lengths.len()
+        && parts.iter().zip(lengths).all(|(part, length)| {
+            data_encoding::BASE64
+                .decode(part.as_bytes())
+                .is_ok_and(|bytes| !bytes.is_empty() && length.is_none_or(|length| bytes.len() == length))
+        })
+}
+
 /// These are some tests to check that the implementations match
 /// The IPv4 can be all checked in 30 seconds or so and they are correct as of nightly 2023-07-17
 /// The IPV6 can't be checked in a reasonable time, so we check over a hundred billion random ones, so far correct
@@ -1063,5 +1118,19 @@ mod encrypted_string_tests {
         assert!(!valid("4.YWJjZB=="), "padding bits set");
         assert!(!valid("4."), "empty piece");
         assert!(!valid(""));
+    }
+}
+
+#[cfg(test)]
+mod http_date_tests {
+    use super::*;
+
+    #[test]
+    fn format_datetime_http_uses_two_digit_day() {
+        let day_single = chrono::Utc.with_ymd_and_hms(2026, 12, 7, 5, 30, 0).unwrap().with_timezone(&Local);
+        assert_eq!(format_datetime_http(&day_single), "Mon, 07 Dec 2026 05:30:00 GMT");
+
+        let day_two = chrono::Utc.with_ymd_and_hms(2026, 12, 17, 23, 5, 9).unwrap().with_timezone(&Local);
+        assert_eq!(format_datetime_http(&day_two), "Thu, 17 Dec 2026 23:05:09 GMT");
     }
 }

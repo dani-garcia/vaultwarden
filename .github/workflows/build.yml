@@ -120,6 +120,9 @@ jobs:
           # Set as the default toolchain
           rustup default "${RUST_TOOLCHAIN}"
 
+          # rust-cache keys on every installed toolchain, so the runner image's stable would change the key on each image update
+          rustup toolchain uninstall stable
+
       # Show environment
       - name: "Show environment"
         run: |
@@ -179,7 +182,7 @@ jobs:
         id: clippy
         if: ${{ !cancelled() && matrix.channel == 'rust-toolchain' }}
         run: |
-          cargo clippy --profile ci --features sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode
+          cargo clippy --profile ci --workspace --all-targets --features sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode
       # End Run cargo clippy
 
 

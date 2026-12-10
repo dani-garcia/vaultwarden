@@ -1,5 +1,8 @@
 use chrono::{NaiveDateTime, TimeDelta, Utc};
-use diesel::prelude::*;
+use diesel::{
+    prelude::*,
+    sql_types::{Nullable, Timestamp},
+};
 use serde_json::Value;
 
 use crate::{
@@ -12,7 +15,7 @@ use crate::{
     error::MapResult,
 };
 
-use super::{CipherId, CollectionId, GroupId, MembershipId, OrgPolicyId, OrganizationId, UserId};
+use super::{CipherId, CollectionId, GroupId, MembershipId, OrgPolicyId, OrganizationId, SendId, UserId};
 
 // https://bitwarden.com/help/event-logs/
 
@@ -41,6 +44,7 @@ pub struct Event {
     pub provider_uuid: Option<String>,
     pub provider_user_uuid: Option<String>,
     pub provider_org_uuid: Option<String>,
+    pub send_uuid: Option<SendId>,
 }
 
 // Upstream enum: https://github.com/bitwarden/server/blob/v2026.6.2/src/Core/Dirt/Enums/EventType.cs
@@ -110,7 +114,7 @@ pub enum EventType {
     OrganizationUserDeleted = 1515, // Both user and organization user data were deleted
     OrganizationUserLeft = 1516,    // User voluntarily left the organization
     // OrganizationUserAutomaticallyConfirmed = 1517,
-    // OrganizationUserSelfRevoked = 1518, // User self-revoked due to declining organization data ownership policy
+    OrganizationUserSelfRevoked = 1518, // User self-revoked due to declining organization data ownership policy
     OrganizationUserAdminResetTwoFactor = 1519,
     OrganizationUserRevokedTwoFactorNonCompliance = 1520,
     OrganizationUserRevokedSingleOrganizationNonCompliance = 1521,
@@ -146,6 +150,26 @@ pub enum EventType {
     // OrganizationDomainNotVerified = 2003, // Not supported
 
     // SecretRetrieved = 2100, // Not supported
+
+    // Send
+    SendCreatedText = 2500,
+    // SendCreatedTextWithEmailVerification = 2501, // Not supported
+    SendCreatedTextWithPasswordProtection = 2502,
+    SendCreatedFile = 2503,
+    // SendCreatedFileWithEmailVerification = 2504, // Not supported
+    SendCreatedFileWithPasswordProtection = 2505,
+    SendEditedText = 2506,
+    SendEditedFile = 2507,
+    SendDeletedText = 2508,
+    SendDeletedFile = 2509,
+    SendAccessedText = 2510,
+    SendAccessedFile = 2511,
+    // SendPolicyDisabled = 2512, // Not supported, the Send controls policy doesn't disable existing Sends
+    // SendPolicyEnabled = 2513, // Not supported, the Send controls policy doesn't disable existing Sends
+    // SendCreatedItem = 2514, // Not supported
+    // SendEditedItem = 2515, // Not supported
+    // SendDeletedItem = 2516, // Not supported
+    // SendAccessedItem = 2517, // Not supported
 }
 
 /// Local methods
@@ -169,6 +193,7 @@ impl Event {
             provider_uuid: None,
             provider_user_uuid: None,
             provider_org_uuid: None,
+            send_uuid: None,
         }
     }
 
@@ -191,6 +216,7 @@ impl Event {
             "providerId": self.provider_uuid,
             "providerUserId": self.provider_user_uuid,
             "providerOrganizationId": self.provider_org_uuid,
+            "sendId": self.send_uuid,
             // "installationId": null, // Not supported
         })
     }
@@ -274,12 +300,17 @@ impl Event {
         org_uuid: &OrganizationId,
         start: &NaiveDateTime,
         end: &NaiveDateTime,
+        before: Option<NaiveDateTime>,
         conn: &DbConn,
     ) -> Vec<Self> {
         conn.run(move |conn| {
+            // Like upstream: up to `end` included, or with a continuation token only the events strictly before it
+            let before = before.into_sql::<Nullable<Timestamp>>();
             event::table
                 .filter(event::org_uuid.eq(org_uuid))
-                .filter(event::event_date.between(start, end))
+                .filter(event::event_date.ge(start))
+                .filter(before.is_not_null().or(event::event_date.le(end)))
+                .filter(before.is_null().or(event::event_date.nullable().lt(before)))
                 .order_by(event::event_date.desc())
                 .limit(Self::PAGE_SIZE)
                 .load::<Self>(conn)
@@ -300,21 +331,31 @@ impl Event {
         member_uuid: &MembershipId,
         start: &NaiveDateTime,
         end: &NaiveDateTime,
+        before: Option<NaiveDateTime>,
         conn: &DbConn,
     ) -> Vec<Self> {
         conn.run(move |conn| {
+            // Like upstream: up to `end` included, or with a continuation token only the events strictly before it
+            let before = before.into_sql::<Nullable<Timestamp>>();
             event::table
                 .inner_join(
                     users_organizations::table
                         .on(users_organizations::uuid.eq(member_uuid).and(users_organizations::org_uuid.eq(org_uuid))),
                 )
                 .filter(event::org_uuid.eq(org_uuid))
-                .filter(event::event_date.between(start, end))
+                .filter(event::event_date.ge(start))
+                .filter(before.is_not_null().or(event::event_date.le(end)))
+                .filter(before.is_null().or(event::event_date.nullable().lt(before)))
                 .filter(
-                    event::org_user_uuid
-                        .eq(member_uuid)
-                        .or(event::user_uuid.eq(users_organizations::user_uuid.nullable()))
-                        .or(event::act_user_uuid.eq(users_organizations::user_uuid.nullable())),
+                    event::act_user_uuid.eq(users_organizations::user_uuid.nullable()).or(
+                        // Like upstream, Send events are only listed for whoever did them, so not the accesses to
+                        // the member's own Sends
+                        event::send_uuid.is_null().and(
+                            event::org_user_uuid
+                                .eq(member_uuid)
+                                .or(event::user_uuid.eq(users_organizations::user_uuid.nullable())),
+                        ),
+                    ),
                 )
                 .select(event::all_columns)
                 .order_by(event::event_date.desc())
@@ -330,13 +371,44 @@ impl Event {
         org_uuid: &OrganizationId,
         start: &NaiveDateTime,
         end: &NaiveDateTime,
+        before: Option<NaiveDateTime>,
         conn: &DbConn,
     ) -> Vec<Self> {
         conn.run(move |conn| {
+            // Like upstream: up to `end` included, or with a continuation token only the events strictly before it
+            let before = before.into_sql::<Nullable<Timestamp>>();
             event::table
                 .filter(event::cipher_uuid.eq(cipher_uuid))
                 .filter(event::org_uuid.eq(org_uuid))
-                .filter(event::event_date.between(start, end))
+                .filter(event::event_date.ge(start))
+                .filter(before.is_not_null().or(event::event_date.le(end)))
+                .filter(before.is_null().or(event::event_date.nullable().lt(before)))
+                .order_by(event::event_date.desc())
+                .limit(Self::PAGE_SIZE)
+                .load::<Self>(conn)
+                .expect("Error filtering events")
+        })
+        .await
+    }
+
+    // Upstream SQL: https://github.com/bitwarden/server/blob/9c109b6b4/src/Sql/dbo/Dirt/Stored%20Procedures/Event_ReadPageBySendId.sql
+    pub async fn find_by_org_and_send(
+        org_uuid: &OrganizationId,
+        send_uuid: &SendId,
+        start: &NaiveDateTime,
+        end: &NaiveDateTime,
+        before: Option<NaiveDateTime>,
+        conn: &DbConn,
+    ) -> Vec<Self> {
+        conn.run(move |conn| {
+            // Like upstream: up to `end` included, or with a continuation token only the events strictly before it
+            let before = before.into_sql::<Nullable<Timestamp>>();
+            event::table
+                .filter(event::send_uuid.eq(send_uuid))
+                .filter(event::org_uuid.eq(org_uuid))
+                .filter(event::event_date.ge(start))
+                .filter(before.is_not_null().or(event::event_date.le(end)))
+                .filter(before.is_null().or(event::event_date.nullable().lt(before)))
                 .order_by(event::event_date.desc())
                 .limit(Self::PAGE_SIZE)
                 .load::<Self>(conn)
