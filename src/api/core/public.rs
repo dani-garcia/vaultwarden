@@ -135,34 +135,30 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
         }
     }
 
-    if CONFIG.org_groups_enabled() {
-        for group_data in &data.groups {
-            let group_uuid = if let Some(mut group) =
-                Group::find_by_external_id_and_org(&group_data.external_id, &org_id, &conn).await
-            {
-                if group.name != group_data.name {
-                    group.name = group_data.name.clone();
-                    group.save(&conn).await?;
-                }
-                group.uuid
-            } else {
-                let mut group =
-                    Group::new(org_id.clone(), group_data.name.clone(), false, Some(group_data.external_id.clone()));
+    for group_data in &data.groups {
+        let group_uuid = if let Some(mut group) =
+            Group::find_by_external_id_and_org(&group_data.external_id, &org_id, &conn).await
+        {
+            if group.name != group_data.name {
+                group.name = group_data.name.clone();
                 group.save(&conn).await?;
-                group.uuid
-            };
+            }
+            group.uuid
+        } else {
+            let mut group =
+                Group::new(org_id.clone(), group_data.name.clone(), false, Some(group_data.external_id.clone()));
+            group.save(&conn).await?;
+            group.uuid
+        };
 
-            GroupUser::delete_all_by_group(&group_uuid, &org_id, &conn).await?;
+        GroupUser::delete_all_by_group(&group_uuid, &org_id, &conn).await?;
 
-            for ext_id in &group_data.member_external_ids {
-                if let Some(member) = Membership::find_by_external_id_and_org(ext_id, &org_id, &conn).await {
-                    let group_user = GroupUser::new(group_uuid.clone(), member.uuid.clone());
-                    group_user.save(&conn).await?;
-                }
+        for ext_id in &group_data.member_external_ids {
+            if let Some(member) = Membership::find_by_external_id_and_org(ext_id, &org_id, &conn).await {
+                let group_user = GroupUser::new(group_uuid.clone(), member.uuid.clone());
+                group_user.save(&conn).await?;
             }
         }
-    } else {
-        warn!("Group support is disabled, groups will not be imported!");
     }
 
     // If this flag is enabled, any user that isn't provided in the Users list will be removed (by default they will be kept unless they have Deleted == true)

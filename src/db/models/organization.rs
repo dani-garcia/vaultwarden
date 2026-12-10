@@ -414,7 +414,7 @@ impl Organization {
             "useCustomPermissions": true,
             "useDirectory": false, // Is supported, but this value isn't checked anywhere (yet)
             "useEvents": CONFIG.org_events_enabled(),
-            "useGroups": CONFIG.org_groups_enabled(),
+            "useGroups": true,
             "useTotp": true,
             "usePolicies": true,
             "useScim": false, // Not supported (Not AGPLv3 Licensed)
@@ -837,7 +837,7 @@ impl Membership {
             "use2fa": true,
             "useDirectory": false, // Is supported, but this value isn't checked anywhere (yet)
             "useEvents": CONFIG.org_events_enabled(),
-            "useGroups": CONFIG.org_groups_enabled(),
+            "useGroups": true,
             "useTotp": true,
             "useScim": false, // Not supported (Not AGPLv3 Licensed)
             "usePolicies": true,
@@ -922,19 +922,16 @@ impl Membership {
 
         let twofactor_enabled = !TwoFactor::find_by_user(&user.uuid, conn).await.is_empty();
 
-        let groups: Vec<GroupId> = if include_groups && CONFIG.org_groups_enabled() {
+        let groups: Vec<GroupId> = if include_groups {
             GroupUser::find_by_member(&self.uuid, conn).await.into_iter().map(|gu| gu.groups_uuid).collect()
         } else {
-            // The Bitwarden clients seem to call this API regardless of whether groups are enabled,
-            // so just act as if there are no groups.
             Vec::new()
         };
 
         // Check if a user is in a group which has access to all collections
         // If that is the case, we should not return individual collections!
         // This is used by admins to view other members, so it must not depend on the membership status
-        let full_access_group =
-            CONFIG.org_groups_enabled() && GroupUser::has_full_access_by_member(&self.org_uuid, &self.uuid, conn).await;
+        let full_access_group = GroupUser::has_full_access_by_member(&self.org_uuid, &self.uuid, conn).await;
 
         // If collections are to be included, only include them if the user does not have full access via a group or defined to the user it self
         // Only the collections assigned directly are returned, the ones assigned via a group are returned via a special group endpoint
