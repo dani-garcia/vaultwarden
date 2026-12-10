@@ -94,9 +94,14 @@ fn check_webauthn_supported() -> EmptyResult {
     Ok(())
 }
 
+/// Passkeys can't log in under SSO_ONLY, but SSO_ONLY_ALLOW_PASSKEY_UNLOCK lets users add them to unlock with.
+pub fn passkey_creation_allowed() -> bool {
+    passkey_login_available() || (CONFIG.is_webauthn_2fa_supported() && CONFIG.sso_only_allow_passkey_unlock())
+}
+
 fn check_passkey_creation_allowed() -> EmptyResult {
     check_webauthn_supported()?;
-    if CONFIG.sso_enabled() && CONFIG.sso_only() {
+    if !passkey_creation_allowed() {
         err!("Passkeys cannot be created for your account. SSO login is required.")
     }
     Ok(())
@@ -354,6 +359,9 @@ async fn post_credential(data: Json<CreateCredentialData>, headers: Headers, con
         data.encrypted_public_key,
         data.encrypted_private_key,
     )?;
+    if !passkey_login_available() && credential.prf_status() != WebauthnPrfStatus::Enabled {
+        err!("Only passkeys used for vault encryption can be added. SSO login is required.")
+    }
     // A credential id is unique per user
     if credential.credential_id.len() > 256 || existing.iter().any(|c| c.credential_id == credential.credential_id) {
         err!("Unable to complete WebAuthn registration.")
