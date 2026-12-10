@@ -1,0 +1,174 @@
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: [
+    "config:recommended",
+    // Commit and PR titles in the project's style ("Update crates, ..."), no "chore(deps):".
+    ":semanticCommitsDisabled",
+  ],
+
+  // 1. "A warning that a package might need an update would probably be fine" (BlackDex, #6990).
+  //    Renovate opens no PR on its own. Every update is only listed on one Dependency
+  //    Dashboard issue and waits there until a maintainer ticks its box.
+  dependencyDashboardApproval: true,
+  dependencyDashboard: {
+    enabled: true,
+    title: "Dependency Dashboard",
+    // Known CVEs of direct crates and npm packages (osv.dev) are listed on the dashboard as
+    // a warning. No PR is opened and no CI fails, so the advisories that cannot be fixed
+    // stay as quiet lines (#6995).
+    osvVulnerabilitySummary: "all",
+  },
+
+  // 2. "But not every day or every hour" (#6990, #6995). The dashboard is refreshed once
+  //    a week. Editing an issue body notifies no one.
+  schedule: ["before 6am on monday"],
+
+  // 3. "Having noise of multiple PR's is just not what we want" (#6990). Vulnerability
+  //    alert PRs skip schedule and approval in Renovate, so they are turned off. The
+  //    dashboard summary above covers the same information.
+  vulnerabilityAlerts: { enabled: false },
+  osvVulnerabilityAlerts: false,
+  prConcurrentLimit: 2,
+  prHourlyLimit: 0,
+
+  // 4. "I personally want to check and verify the versions" and supply-chain caution
+  //    (#6990, #6995). A release must be a week old before it is offered.
+  minimumReleaseAge: "7 days",
+  internalChecksFilter: "strict",
+
+  // Cargo.toml lists the exact minimum version of each crate. Bump the range like the
+  // maintainers do in their own update PRs.
+  rangeStrategy: "bump",
+
+  // Lock-file-only `cargo update`, the bulk of the "Update crates" PRs. Also gated by
+  // the dashboard.
+  lockFileMaintenance: {
+    enabled: true,
+    schedule: ["before 6am on monday"],
+  },
+
+  // pre-commit hooks (typos, pre-commit-hooks) are pinned by digest like the workflow actions.
+  "pre-commit": { enabled: true },
+
+  // The Dockerfiles are generated from docker/Dockerfile.j2 and docker/DockerSettings.yaml
+  // (check-templates.yml fails on any manual edit). Renovate only reads the template inputs.
+  ignorePaths: [
+    "**/node_modules/**",
+    // Root Dockerfile (a symlink to docker/Dockerfile.debian). Renovate treats a plain
+    // "Dockerfile" entry as a substring and would skip every Dockerfile in playwright/.
+    "Dockerfil[e]",
+    "docker/Dockerfile.alpine",
+    "docker/Dockerfile.debian",
+    "docker/Dockerfile.j2",
+  ],
+
+  customManagers: [
+    {
+      // Web-vault: tag and digest move together.
+      customType: "regex",
+      description: "web-vault image in DockerSettings.yaml",
+      managerFilePatterns: ["/^docker/DockerSettings\\.yaml$/"],
+      matchStrings: [
+        'vault_version: "(?<currentValue>v[^"]+)"\\nvault_image_digest: "(?<currentDigest>sha256:[a-f0-9]+)"',
+      ],
+      depNameTemplate: "docker.io/vaultwarden/web-vault",
+      datasourceTemplate: "docker",
+    },
+    {
+      // tonistiigi/xx: the version lives only in the comment above the digest.
+      customType: "regex",
+      description: "xx cross-compile helper in DockerSettings.yaml",
+      managerFilePatterns: ["/^docker/DockerSettings\\.yaml$/"],
+      matchStrings: [
+        "# Cross Compile Docker Helper Scripts v(?<currentValue>[0-9.]+)\\n(?:#.*\\n)*xx_image_digest: \"(?<currentDigest>sha256:[a-f0-9]+)\"",
+      ],
+      depNameTemplate: "docker.io/tonistiigi/xx",
+      datasourceTemplate: "docker",
+    },
+    {
+      // Runtime base of the Alpine image (alpine:3.24 -> 3.25).
+      customType: "regex",
+      description: "Alpine runtime version in DockerSettings.yaml",
+      managerFilePatterns: ["/^docker/DockerSettings\\.yaml$/"],
+      matchStrings: ['alpine_version: "(?<currentValue>[0-9.]+)"'],
+      depNameTemplate: "docker.io/library/alpine",
+      datasourceTemplate: "docker",
+    },
+  ],
+
+  packageRules: [
+    {
+      // 5. "I would rather have 1 PR with multiple updates" (#6990). All non-major
+      //    updates on every manager share one branch, so ticking any box gives one PR.
+      description: "One grouped PR for all non-major updates",
+      matchUpdateTypes: ["minor", "patch", "digest", "pin", "pinDigest"],
+      groupName: "dependencies",
+      commitMessageTopic: "dependencies",
+      commitMessageAction: "Update",
+      commitMessageExtra: "",
+    },
+    {
+      // 6. "Sometimes breaking changes were part of a Dependabot update" (#6990). Majors stay
+      //    on their own and wait longer.
+      description: "Majors: separate, two weeks old",
+      matchUpdateTypes: ["major"],
+      minimumReleaseAge: "14 days",
+    },
+    {
+      // A 0.x minor is a breaking release for Cargo (webauthn-rs 0.5 -> 0.6, opendal 0.59 ->
+      // 0.60). Keep those out of the safe group so it stays mergeable without code changes.
+      description: "Cargo 0.x minors: own group, two weeks old",
+      matchManagers: ["cargo"],
+      matchCurrentVersion: "/^0\\./",
+      matchUpdateTypes: ["minor"],
+      groupName: "breaking crates (0.x minor)",
+      groupSlug: "breaking-crates",
+      minimumReleaseAge: "14 days",
+    },
+    {
+      // Crates released from one repository (reqsign-core, reqsign-aws-v4) move together.
+      description: "reqsign majors together",
+      matchPackageNames: ["reqsign-*"],
+      matchUpdateTypes: ["major"],
+      groupName: "reqsign",
+    },
+    {
+      // The Alpine build images (ghcr.io/blackdex/rust-musl:*-stable-<rust_version>) must
+      // exist for the new toolchain before it can be used.
+      description: "Rust toolchain: own branch",
+      matchManagers: ["rust-toolchain"],
+      groupName: "Rust toolchain",
+      prBodyNotes: [
+        "Check that `ghcr.io/blackdex/rust-musl:*-stable-{{newVersion}}` is published for every architecture.",
+      ],
+    },
+    {
+      // The web-vault is updated by dani-garcia together with the Playwright tests (#8002).
+      // It is listed on the dashboard only and never grouped with crates.
+      description: "web-vault: dashboard notice only, own branch",
+      matchDepNames: ["docker.io/vaultwarden/web-vault"],
+      groupName: "web-vault",
+    },
+    {
+      description: "DockerSettings.yaml changes need regenerated Dockerfiles",
+      matchFileNames: ["docker/DockerSettings.yaml"],
+      prBodyNotes: ["Run `make` in `docker/` before merging; check-templates.yml fails otherwise."],
+    },
+    {
+      // MSRV (`rust-version` in Cargo.toml) is raised deliberately (#5374). Only the
+      // toolchain in rust-toolchain.toml is offered.
+      description: "Never touch the MSRV",
+      matchManagers: ["cargo"],
+      matchDepNames: ["rust"],
+      enabled: false,
+    },
+    {
+      // Test-only images (MariaDB, MySQL, Postgres, Keycloak, Node) in playwright/:
+      // majors are noise for a test harness.
+      description: "Playwright test images: no majors",
+      matchFileNames: ["playwright/**"],
+      matchUpdateTypes: ["major"],
+      enabled: false,
+    },
+  ],
+}
