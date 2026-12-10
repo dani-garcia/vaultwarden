@@ -1368,7 +1368,22 @@ async fn send_invite(
             new_member.set_custom_permissions(permissions);
         }
         new_member.status = member_status;
-        new_member.save(&conn).await?;
+        // The membership and the access it was invited with are saved together, before the invitation mail, like
+        // upstream: a failure must not leave the member with part of their collections and groups
+        conn.transaction(async || {
+            new_member.save(&conn).await?;
+            if !access_all {
+                for col in &posted_collections {
+                    CollectionUser::save(&user.uuid, &col.id, col.read_only, col.hide_passwords, col.manage, &conn)
+                        .await?;
+                }
+            }
+            for group_id in &data.groups {
+                GroupUser::new(group_id.clone(), new_member.uuid.clone()).save(&conn).await?;
+            }
+            Ok(())
+        })
+        .await?;
 
         if CONFIG.mail_enabled() {
             let org_name = if let Some(org) = Organization::find_by_uuid(&org_id, &conn).await {
@@ -1407,18 +1422,6 @@ async fn send_invite(
             &conn,
         )
         .await;
-
-        // If no accessAll, add the collections received
-        if !access_all {
-            for col in &posted_collections {
-                CollectionUser::save(&user.uuid, &col.id, col.read_only, col.hide_passwords, col.manage, &conn).await?;
-            }
-        }
-
-        for group_id in &data.groups {
-            let group_entry = GroupUser::new(group_id.clone(), new_member.uuid.clone());
-            group_entry.save(&conn).await?;
-        }
     }
 
     Ok(())
