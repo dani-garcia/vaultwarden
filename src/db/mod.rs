@@ -845,7 +845,7 @@ pub mod test_db {
         use super::models::{Cipher, CipherAccessScope, CollectionCipher, CollectionUser, test_flag};
         use crate::{
             api::core::{CipherSyncData, CipherSyncType},
-            auth::{CollectionAction, custom_member_may},
+            auth::{CollectionAction, member_may},
         };
         run(async |db| {
             let conn = db.conn();
@@ -885,7 +885,7 @@ pub mod test_db {
                 member.status = status;
                 member.save(&conn).await.unwrap();
                 let allowed = status == 2 && crate::CONFIG.org_groups_enabled();
-                assert_eq!(custom_member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await, allowed);
+                assert_eq!(member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await, allowed);
                 let sync = CipherSyncData::new(&user.uuid, CipherSyncType::User, &conn).await;
                 for cached in [None, Some(&sync)] {
                     assert_eq!(
@@ -900,7 +900,7 @@ pub mod test_db {
             member.status = 2;
             member.save(&conn).await.unwrap();
             CollectionUser::save(&user.uuid, &collection.uuid, false, false, true, &conn).await.unwrap();
-            assert!(custom_member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
+            assert!(member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
         });
     }
 }

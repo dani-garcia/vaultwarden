@@ -366,9 +366,10 @@ impl CollectionGroup {
         .await
     }
 
-    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+    /// With `collection_uuid`, only the ones of that collection.
+    pub async fn find_by_user(user_uuid: &UserId, collection_uuid: Option<&CollectionId>, conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| {
-            collections_groups::table
+            let mut query = collections_groups::table
                 .inner_join(groups_users::table.on(groups_users::groups_uuid.eq(collections_groups::groups_uuid)))
                 .inner_join(
                     users_organizations::table.on(users_organizations::uuid.eq(groups_users::users_organizations_uuid)),
@@ -385,6 +386,11 @@ impl CollectionGroup {
                 )
                 .filter(users_organizations::user_uuid.eq(user_uuid))
                 .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                .into_boxed();
+            if let Some(collection_uuid) = collection_uuid {
+                query = query.filter(collections_groups::collections_uuid.eq(collection_uuid));
+            }
+            query
                 .select(collections_groups::all_columns)
                 .load::<Self>(conn)
                 .expect("Error loading user collection groups")
