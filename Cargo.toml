@@ -232,7 +232,8 @@ governor = "0.10.4"
 ipnet = "2.12.3"
 
 # OIDC for SSO
-openidconnect = { version = "4.1.0", default-features = false }
+# Use pinned commit for the rsa 0.10.0 upgrade
+openidconnect = { git = "https://github.com/ramosbugs/openidconnect-rs", rev = "9edc936b331641cf3e4841bd192c9268ad70e004", default-features = false }
 
 # Used for caching for ODIC/SSO and Admin version check
 moka = { version = "0.12.16", features = ["future"] }
