@@ -3710,6 +3710,9 @@ async fn recover_account(
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
     }
+    if !req.reset_master_password && !req.reset_two_factor {
+        err!("At least one recovery action must be requested.")
+    }
     let Some(org) = Organization::find_by_uuid(&org_id, &conn).await else {
         err!("Required organization not found")
     };
