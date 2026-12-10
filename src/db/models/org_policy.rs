@@ -15,7 +15,7 @@ use crate::{
     util::format_date,
 };
 
-use super::{Membership, MembershipId, MembershipStatus, MembershipType, OrganizationId, TwoFactor, UserId};
+use super::{Membership, MembershipId, MembershipStatus, MembershipType, OrganizationId, TwoFactor, User, UserId};
 
 mod send_controls;
 
@@ -129,6 +129,15 @@ impl OrgPolicy {
         self.atype == policy_type as i32
     }
 
+    /// Bitwarden stores no data for a policy with an empty request object.
+    pub fn notification_data(&self) -> Option<&str> {
+        if self.data == "null" || self.data == "{}" {
+            None
+        } else {
+            Some(&self.data)
+        }
+    }
+
     pub fn to_json(&self) -> Value {
         let data_json: Value = serde_json::from_str(&self.data).unwrap_or(Value::Null);
         let mut policy = json!({
@@ -197,6 +206,12 @@ impl OrgPolicy {
                     .map_res("Error saving org_policy")
             }
         }
+    }
+
+    /// Bitwarden bumps confirmed members' account revisions on Policy_Create and Policy_Update.
+    pub async fn update_member_revisions(org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
+        let members = Membership::find_confirmed_user_ids_by_org(org_uuid, conn).await?;
+        User::try_update_uuid_revisions(members, conn).await
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {

@@ -18,14 +18,17 @@ use crate::{
     CONFIG, Error,
     auth::{ClientIp, WsAccessTokenHeader},
     db::{
-        DbConn,
-        models::{AuthRequestId, Cipher, CollectionId, Device, DeviceId, Folder, PushId, Send as DbSend, User, UserId},
+        DbConn, DbPool,
+        models::{
+            AuthRequestId, Cipher, CollectionId, Device, DeviceId, Folder, Membership, MembershipStatus, OrgPolicy,
+            PushId, Send as DbSend, User, UserId,
+        },
     },
 };
 
 use super::{
-    push::push_auth_request, push::push_auth_response, push_cipher_update, push_folder_update, push_logout,
-    push_send_update, push_user_update,
+    push::push_auth_request, push::push_auth_response, push::push_policy_updates, push_cipher_update,
+    push_folder_update, push_logout, push_send_update, push_user_update,
 };
 
 pub static WS_USERS: LazyLock<Arc<WebSocketUsers>> = LazyLock::new(|| {
@@ -529,6 +532,42 @@ impl WebSocketUsers {
         }
     }
 
+    pub async fn send_policy_member_revocation(&self, user_id: &UserId, previous: MembershipStatus, conn: &DbConn) {
+        // Policy revocation refreshes the account revision separately. Previously confirmed members
+        // also need to resync cached organization keys when the policy write itself fails.
+        if previous == MembershipStatus::Confirmed
+            && !*NOTIFICATIONS_DISABLED
+            && let Some(user) = User::find_by_uuid(user_id, conn).await
+        {
+            self.send_user_update(UpdateType::SyncOrgKeys, &user, None, conn).await;
+        }
+    }
+
+    pub async fn send_policy_update(&self, policy: &OrgPolicy, conn: &DbConn, pool: &DbPool) {
+        // Skip any processing if both WebSockets and Push are not active
+        if *NOTIFICATIONS_DISABLED {
+            return;
+        }
+        if CONFIG.enable_websocket() {
+            let data = create_policy_update(policy);
+            match Membership::find_confirmed_user_ids_by_org(&policy.org_uuid, conn).await {
+                Ok(user_ids) => {
+                    for user_id in &user_ids {
+                        self.send_update(user_id, &data);
+                    }
+                }
+                Err(e) => warn!("Could not load WebSocket recipients for policy update: {e:#?}"),
+            }
+        }
+
+        if CONFIG.push_enabled() {
+            match Device::find_push_users_by_org(&policy.org_uuid, conn).await {
+                Ok(push_user_ids) => push_policy_updates(policy, push_user_ids, pool),
+                Err(e) => warn!("Could not load push recipients for policy update: {e:#?}"),
+            }
+        }
+    }
+
     pub async fn send_auth_request(&self, user_id: &UserId, auth_request_uuid: &str, device: &Device, conn: &DbConn) {
         // Skip any processing if both WebSockets and Push are not active
         if *NOTIFICATIONS_DISABLED {
@@ -662,6 +701,32 @@ fn create_update(payload: Vec<(Value, Value)>, ut: UpdateType, acting_device_id:
     serialize(&value)
 }
 
+// Follows upstream's `SyncPolicyPushNotification`, with the fields Vaultwarden stores.
+// `Data` is sent as the raw string, like upstream's policy entity does.
+// No acting device: upstream does not exclude it either, so the client which changed the policy syncs too.
+fn create_policy_update(policy: &OrgPolicy) -> Bytes {
+    use rmpv::Value as V;
+
+    create_update(
+        vec![
+            ("OrganizationId".into(), policy.org_uuid.to_string().into()),
+            (
+                "Policy".into(),
+                V::Map(vec![
+                    ("Id".into(), policy.uuid.as_ref().as_str().into()),
+                    ("OrganizationId".into(), policy.org_uuid.to_string().into()),
+                    ("Type".into(), policy.atype.into()),
+                    ("Data".into(), policy.notification_data().map_or(V::Nil, Into::into)),
+                    ("Enabled".into(), policy.enabled.into()),
+                    ("RevisionDate".into(), serialize_date(policy.revision_date)),
+                ]),
+            ),
+        ],
+        UpdateType::SyncPolicy,
+        None,
+    )
+}
+
 fn create_anonymous_update(payload: Vec<(Value, Value)>, ut: UpdateType, user_id: &UserId) -> Bytes {
     use rmpv::Value as V;
 
@@ -725,6 +790,10 @@ pub enum UpdateType {
     // NotificationStatus = 21, // Not supported
 
     // RefreshSecurityTasks = 22, // Not supported
+
+    // Upstream calls this `PolicyChanged`, the clients call it `SyncPolicy`
+    SyncPolicy = 25,
+
     None = 100,
 }
 

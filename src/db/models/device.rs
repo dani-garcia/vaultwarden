@@ -7,13 +7,16 @@ use serde_json::Value;
 use crate::{
     api::EmptyResult,
     crypto,
-    db::{DbConn, schema::devices},
+    db::{
+        DbConn,
+        schema::{devices, users_organizations},
+    },
     error::MapResult,
     util::{format_date, get_uuid},
 };
 use macros::{IdFromParam, UuidFromParam};
 
-use super::{AuthRequest, UserId};
+use super::{AuthRequest, MembershipStatus, OrganizationId, UserId};
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset)]
 #[diesel(table_name = devices)]
@@ -354,6 +357,40 @@ impl Device {
                 .ok()
                 .unwrap_or(0)
                 != 0
+        })
+        .await
+    }
+
+    pub async fn find_push_users_by_org(org_uuid: &OrganizationId, conn: &DbConn) -> Result<Vec<UserId>, crate::Error> {
+        conn.run(move |conn| {
+            devices::table
+                .inner_join(users_organizations::table.on(devices::user_uuid.eq(users_organizations::user_uuid)))
+                .filter(users_organizations::org_uuid.eq(org_uuid))
+                .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                .filter(devices::push_token.is_not_null())
+                .select(devices::user_uuid)
+                .distinct()
+                .load::<UserId>(conn)
+                .map_res("Error loading organization push users")
+        })
+        .await
+    }
+
+    pub async fn is_push_user_in_org(
+        user_uuid: &UserId,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> Result<bool, crate::Error> {
+        conn.run(move |conn| {
+            let eligible = devices::table
+                .inner_join(users_organizations::table.on(devices::user_uuid.eq(users_organizations::user_uuid)))
+                .filter(devices::user_uuid.eq(user_uuid))
+                .filter(users_organizations::org_uuid.eq(org_uuid))
+                .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                .filter(devices::push_token.is_not_null());
+            diesel::select(diesel::dsl::exists(eligible))
+                .get_result::<bool>(conn)
+                .map_res("Error checking organization push user")
         })
         .await
     }

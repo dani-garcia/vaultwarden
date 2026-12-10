@@ -18,7 +18,7 @@ use crate::{
         member_may,
     },
     db::{
-        DbConn,
+        DbConn, DbPool,
         models::{
             Cipher, CipherAccessScope, CipherId, Collection, CollectionCipher, CollectionGroup, CollectionId,
             CollectionUser, CustomPermission, Device, EventType, FillAssistPolicyData, Group, GroupId, GroupUser,
@@ -2661,6 +2661,8 @@ async fn put_policy(
     pol_type: i32,
     data: Json<PutPolicy>,
     headers: ManagePoliciesHeaders,
+    nt: Notify<'_>,
+    pool: &rocket::State<DbPool>,
     conn: DbConn,
 ) -> JsonResult {
     if org_id != headers.org_id {
@@ -2679,7 +2681,12 @@ async fn put_policy(
     }
     validate_policy_data(pol_type_enum, data.data.as_ref())?;
 
-    let current_policy = OrgPolicy::find_by_org_and_type(&org_id, pol_type_enum, &conn).await;
+    let is_send_policy = OrgPolicy::is_send_policy(pol_type_enum);
+    let current_policy = if is_send_policy {
+        None // Send policies are read together under a lock when saving.
+    } else {
+        OrgPolicy::find_by_org_and_type(&org_id, pol_type_enum, &conn).await
+    };
     let is_currently_enabled = current_policy.as_ref().is_some_and(|policy| policy.enabled);
 
     // Fill Assist depends on Single Organization. Match Bitwarden's dependency checks by only checking when the
@@ -2762,6 +2769,8 @@ async fn put_policy(
 
     // Bitwarden enforces these policies when they first become enabled, not on every update to an enabled policy.
     let newly_enabled = data.enabled && !is_currently_enabled;
+    let policy_data = OrgPolicy::send_policy_data(pol_type_enum, data.enabled, data.data)?;
+    let policy_json = serde_json::to_string(&policy_data)?;
 
     // When enabling the TwoFactorAuthentication policy, revoke all members that do not have 2FA
     if pol_type_enum == OrgPolicyType::TwoFactorAuthentication && newly_enabled {
@@ -2770,6 +2779,7 @@ async fn put_policy(
             &headers.user.uuid,
             headers.device.atype,
             &headers.ip.ip,
+            nt,
             &conn,
         )
         .await?;
@@ -2777,22 +2787,28 @@ async fn put_policy(
 
     // When enabling the SingleOrg policy, remove this org's members that are members of other orgs
     if pol_type_enum == OrgPolicyType::SingleOrg && newly_enabled {
-        enforce_single_org_policy_for_org(&org_id, &headers.user.uuid, headers.device.atype, &headers.ip.ip, &conn)
+        enforce_single_org_policy_for_org(&org_id, &headers.user.uuid, headers.device.atype, &headers.ip.ip, nt, &conn)
             .await?;
     }
 
-    let policy_data = OrgPolicy::send_policy_data(pol_type_enum, data.enabled, data.data)?;
-
-    let mut policy = match current_policy {
-        Some(p) => p,
-        None => OrgPolicy::new(org_id.clone(), pol_type_enum, false, "{}".to_owned()),
-    };
-
-    // Bitwarden provisions default collections on first enable or re-enable, not on ordinary updates.
-    let policy_becomes_enabled = data.enabled && !policy.enabled;
-    policy.enabled = data.enabled;
-    policy.data = serde_json::to_string(&policy_data)?;
-    policy.save(&conn).await?;
+    // Commit the policy and mirrored Send policies together. Vaultwarden writes member revisions
+    // immediately after the commit, avoiding user-row locks while the policy transaction is open.
+    let policy = conn
+        .transaction(async || {
+            let policy = if is_send_policy {
+                OrgPolicy::save_send_policy(&org_id, pol_type_enum, data.enabled, policy_json, &conn).await?
+            } else {
+                let mut policy = current_policy
+                    .unwrap_or_else(|| OrgPolicy::new(org_id.clone(), pol_type_enum, false, String::new()));
+                policy.enabled = data.enabled;
+                policy.data = policy_json;
+                policy.save(&conn).await?;
+                policy
+            };
+            OrgPolicy::update_member_revisions(&org_id, &conn).await?;
+            Ok(policy)
+        })
+        .await?;
 
     log_event(
         EventType::PolicyUpdated,
@@ -2805,16 +2821,21 @@ async fn put_policy(
     )
     .await;
 
-    OrgPolicy::sync_send_policies(&policy, &conn).await?;
-
     // Like upstream, provision on first enable or re-enable, after the policy has been saved.
     // A subsequent ordinary policy update must not create new My Items collections.
-    if pol_type_enum == OrgPolicyType::PersonalOwnership && policy_becomes_enabled {
+    let post_upsert_result = if pol_type_enum == OrgPolicyType::PersonalOwnership && newly_enabled {
         let collection_name = metadata.as_ref().and_then(|m| m.default_user_collection_name.as_deref());
         // `create_default_user_collections()` only provisions the confirmed members the policy applies to
+        // and bumps their revisions after the collections are created.
         let members = Membership::find_by_org(&org_id, &conn).await;
-        Collection::create_default_user_collections(&members, collection_name, &conn).await?;
-    }
+        Collection::create_default_user_collections(&members, collection_name, &conn).await
+    } else {
+        Ok(())
+    };
+
+    // Notify after the post-upsert changes, including when a later side effect failed.
+    nt.send_policy_update(&policy, &conn, pool).await;
+    post_upsert_result?;
 
     Ok(Json(policy.to_json()))
 }
@@ -2824,9 +2845,11 @@ async fn enforce_single_org_policy_for_org(
     acting_user_id: &UserId,
     device_type: i32,
     ip: &std::net::IpAddr,
+    nt: Notify<'_>,
     conn: &DbConn,
 ) -> EmptyResult {
-    for mut member in Membership::find_by_org(org_id, conn).await {
+    let mut revoked_users = Vec::new();
+    for member in Membership::find_by_org(org_id, conn).await {
         // Enforcement at activation excludes the actor, Owners, Admins, invited and revoked members.
         // Later membership activation still checks the enabled policy independently.
         if member.atype < MembershipType::Admin
@@ -2835,12 +2858,10 @@ async fn enforce_single_org_policy_for_org(
             && Membership::count_accepted_confirmed_or_revoked_by_user(&member.user_uuid, &member.org_uuid, conn).await
                 > 0
         {
-            if CONFIG.mail_enabled() {
-                let org = Organization::find_by_uuid(&member.org_uuid, conn).await.unwrap();
-                let user = User::find_by_uuid(&member.user_uuid, conn).await.unwrap();
-                mail::send_single_org_removed_from_org(&user.email, &org.name).await?;
-            }
-
+            let Some(previous_status) = member.revoke_for_policy(conn).await? else {
+                continue;
+            };
+            nt.send_policy_member_revocation(&member.user_uuid, previous_status, conn).await;
             log_event(
                 EventType::OrganizationUserRevokedSingleOrganizationNonCompliance,
                 &member.uuid,
@@ -2851,12 +2872,24 @@ async fn enforce_single_org_policy_for_org(
                 conn,
             )
             .await;
-
-            member.revoke();
-            member.save(conn).await?;
+            if CONFIG.mail_enabled() {
+                revoked_users.push(member.user_uuid);
+            }
         }
     }
-    Ok(())
+    let mut result = Ok(());
+    if !revoked_users.is_empty()
+        && let Some(org) = Organization::find_by_uuid(org_id, conn).await
+    {
+        for user_id in revoked_users {
+            if let Some(user) = User::find_by_uuid(&user_id, conn).await
+                && let Err(e) = mail::send_single_org_removed_from_org(&user.email, &org.name).await
+            {
+                result = Err(e);
+            }
+        }
+    }
+    result
 }
 
 #[get("/plans")]
@@ -4239,7 +4272,11 @@ async fn rotate_api_key(
 mod tests {
     use super::*;
     #[cfg(sqlite)]
+    use crate::api::notifications::{WS_USERS, WebSocketUsers};
+    #[cfg(sqlite)]
     use crate::db::{models::test_flag, test_db};
+    #[cfg(sqlite)]
+    use std::sync::Arc;
 
     #[test]
     fn custom_members_manage_users_and_custom_members_only() {
@@ -4389,6 +4426,9 @@ mod tests {
     fn enabling_policy_exempts_actor_and_admin_and_revokes_only_on_transition() {
         test_db::run(async |db| {
             let conn = db.conn();
+            let rocket = rocket::build().manage(Arc::clone(&WS_USERS)).manage(db.pool());
+            let notify = rocket.state::<Arc<WebSocketUsers>>().unwrap();
+            let pool = rocket.state::<DbPool>().unwrap();
             for policy in [OrgPolicyType::TwoFactorAuthentication, OrgPolicyType::SingleOrg] {
                 let (org, _, actor) = test_db::custom_member(&conn, CustomPermission::ManagePolicies).await;
                 let (_, other) = test_db::member(&conn, &org.uuid, MembershipType::User, &[]).await;
@@ -4423,6 +4463,8 @@ mod tests {
                             metadata: None,
                         }),
                         headers,
+                        notify.into(),
+                        pool.into(),
                         db.conn(),
                     )
                     .await

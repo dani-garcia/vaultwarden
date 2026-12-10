@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{EmptyResult, JsonResult, PasswordOrOtpData, core::log_event},
+    api::{EmptyResult, JsonResult, Notify, PasswordOrOtpData, core::log_event},
     auth::Headers,
     crypto,
     db::{
@@ -176,9 +176,13 @@ pub async fn enforce_2fa_policy_for_org(
     act_user_id: &UserId,
     device_type: i32,
     ip: &std::net::IpAddr,
+    nt: Notify<'_>,
     conn: &DbConn,
 ) -> EmptyResult {
-    let org = Organization::find_by_uuid(org_id, conn).await.unwrap();
+    let Some(org) = Organization::find_by_uuid(org_id, conn).await else {
+        return Ok(());
+    };
+    let mut revoked_users = Vec::new();
     for member in Membership::find_by_org(org_id, conn).await {
         // As in Bitwarden, accepted and confirmed members lose access, except Owners, Admins and the member enabling
         // the policy.
@@ -187,13 +191,10 @@ pub async fn enforce_2fa_policy_for_org(
             && member.user_uuid != *act_user_id
             && TwoFactor::find_by_user(&member.user_uuid, conn).await.is_empty()
         {
-            if CONFIG.mail_enabled() {
-                let user = User::find_by_uuid(&member.user_uuid, conn).await.unwrap();
-                mail::send_2fa_removed_from_org(&user.email, &org.name).await?;
-            }
-            let mut member = member;
-            member.revoke();
-            member.save(conn).await?;
+            let Some(previous_status) = member.revoke_for_policy(conn).await? else {
+                continue;
+            };
+            nt.send_policy_member_revocation(&member.user_uuid, previous_status, conn).await;
 
             log_event(
                 EventType::OrganizationUserRevokedTwoFactorNonCompliance,
@@ -205,10 +206,21 @@ pub async fn enforce_2fa_policy_for_org(
                 conn,
             )
             .await;
+            if CONFIG.mail_enabled() {
+                revoked_users.push(member.user_uuid);
+            }
         }
     }
 
-    Ok(())
+    let mut result = Ok(());
+    for user_id in revoked_users {
+        if let Some(user) = User::find_by_uuid(&user_id, conn).await
+            && let Err(e) = mail::send_2fa_removed_from_org(&user.email, &org.name).await
+        {
+            result = Err(e);
+        }
+    }
+    result
 }
 
 pub async fn send_incomplete_2fa_notifications(pool: DbPool) {

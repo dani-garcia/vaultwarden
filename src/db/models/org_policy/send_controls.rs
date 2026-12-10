@@ -19,8 +19,9 @@ use crate::{
     db::{
         DbConn,
         models::{MembershipStatus, MembershipType, OrganizationId, Send, SendType, UserId},
-        schema::{org_policies, users_organizations},
+        schema::{org_policies, organizations, users_organizations},
     },
+    error::MapResult,
     http_client::get_valid_host,
 };
 
@@ -260,6 +261,10 @@ fn mirror_send_policies(saved: &OrgPolicy, policies: &[OrgPolicy]) -> ApiResult<
 }
 
 impl OrgPolicy {
+    pub fn is_send_policy(policy_type: OrgPolicyType) -> bool {
+        SEND_POLICIES.contains(&(policy_type as i32))
+    }
+
     /// Stored data was validated when saved; data that can not be read blocks Sends instead of allowing them.
     fn send_controls_data(&self) -> SendControlsPolicyData {
         let data = serde_json::from_str::<Value>(&self.data).ok();
@@ -303,15 +308,57 @@ impl OrgPolicy {
         }
     }
 
-    /// Keeps Send controls and the legacy Send policies in sync after one of them was saved.
-    pub async fn sync_send_policies(saved: &Self, conn: &DbConn) -> EmptyResult {
-        if !SEND_POLICIES.contains(&saved.atype) {
-            return Ok(());
-        }
-        for mut policy in mirror_send_policies(saved, &Self::find_by_org(&saved.org_uuid, conn).await)? {
+    /// Save mutually dependent Send policies in the caller's transaction.
+    pub async fn save_send_policy(
+        org_id: &OrganizationId,
+        policy_type: OrgPolicyType,
+        enabled: bool,
+        data: String,
+        conn: &DbConn,
+    ) -> ApiResult<Self> {
+        // Lock the organization before reading or writing any Send policy. The three entry points
+        // otherwise take their policy locks in different orders and can mirror a stale snapshot.
+        let _: () = db_run! { conn:
+            sqlite {
+                let updated: usize = diesel::update(organizations::table.find(org_id))
+                    .set(organizations::name.eq(organizations::name))
+                    .execute(conn)
+                    .map_res("Error locking Send policies")?;
+                if updated == 0 {
+                    err!("Organization not found");
+                }
+                Ok::<_, crate::Error>(())
+            }
+            mysql {
+                organizations::table.find(org_id).select(organizations::uuid).for_update()
+                    .first::<OrganizationId>(conn).map(|_| ()).map_res("Error locking Send policies")
+            }
+            postgresql {
+                organizations::table.find(org_id).select(organizations::uuid).for_no_key_update()
+                    .first::<OrganizationId>(conn).map(|_| ()).map_res("Error locking Send policies")
+            }
+        }?;
+
+        let mut policies = conn
+            .run(move |conn| {
+                org_policies::table
+                    .filter(org_policies::org_uuid.eq(org_id))
+                    .filter(org_policies::atype.eq_any(SEND_POLICIES))
+                    .load::<Self>(conn)
+            })
+            .await?;
+        let mut saved = policies.iter().position(|policy| policy.has_type(policy_type)).map_or_else(
+            || Self::new(org_id.clone(), policy_type, enabled, String::new()),
+            |i| policies.swap_remove(i),
+        );
+        saved.enabled = enabled;
+        saved.data = data;
+        saved.save(conn).await?;
+        policies.push(saved.clone());
+        for mut policy in mirror_send_policies(&saved, &policies)? {
             policy.save(conn).await?;
         }
-        Ok(())
+        Ok(saved)
     }
 
     /// Upstream's `PolicyQuery`: until Send controls is saved, it is derived from the legacy policies, so the

@@ -615,11 +615,11 @@ mod postgresql_migrations {
 /// A throwaway SQLite database with the real schema, for tests that need to run queries.
 #[cfg(all(test, sqlite))]
 pub mod test_db {
-    use super::{DbConn, DbConnManager, sqlite_migrations::MIGRATIONS};
+    use super::{DbConn, DbConnManager, DbPool, sqlite_migrations::MIGRATIONS};
     use diesel::{Connection, connection::SimpleConnection, r2d2::Pool, sqlite::SqliteConnection};
     use diesel_migrations::MigrationHarness;
     use std::sync::{Arc, atomic::AtomicBool};
-    use tokio::sync::Mutex;
+    use tokio::sync::{Mutex, Semaphore};
 
     pub struct TestDb {
         pool: Pool<DbConnManager>,
@@ -645,6 +645,13 @@ pub mod test_db {
                 permit: None,
                 transaction_open: AtomicBool::new(false),
                 deferred_revisions: std::sync::Mutex::default(),
+            }
+        }
+
+        pub fn pool(&self) -> DbPool {
+            DbPool {
+                pool: Some(self.pool.clone()),
+                semaphore: Arc::new(Semaphore::new(self.pool.max_size() as usize)),
             }
         }
     }

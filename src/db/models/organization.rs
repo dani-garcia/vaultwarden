@@ -1359,6 +1359,63 @@ impl Membership {
         .await
     }
 
+    pub async fn find_confirmed_user_ids_by_org(
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> Result<Vec<UserId>, Error> {
+        conn.run(move |conn| {
+            users_organizations::table
+                .filter(users_organizations::org_uuid.eq(org_uuid))
+                .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                .select(users_organizations::user_uuid)
+                .load::<UserId>(conn)
+                .map_res("Error loading confirmed organization members")
+        })
+        .await
+    }
+
+    // Update only the status of a membership still eligible for policy enforcement. A member can
+    // be removed, confirmed or have their role changed while the policy checks are running.
+    pub async fn revoke_for_policy(&self, conn: &DbConn) -> Result<Option<MembershipStatus>, Error> {
+        use self::users_organizations::dsl::{atype, org_uuid, status, user_uuid, users_organizations, uuid};
+
+        let statuses = if self.has_status(MembershipStatus::Confirmed) {
+            [MembershipStatus::Confirmed as i32, MembershipStatus::Accepted as i32]
+        } else {
+            [MembershipStatus::Accepted as i32, MembershipStatus::Confirmed as i32]
+        };
+        let previous = conn
+            .run(move |conn| {
+                for old_status in statuses {
+                    let changed: usize = diesel::update(
+                        users_organizations
+                            .filter(uuid.eq(&self.uuid))
+                            .filter(org_uuid.eq(&self.org_uuid))
+                            .filter(user_uuid.eq(&self.user_uuid))
+                            .filter(atype.eq_any([
+                                MembershipType::User as i32,
+                                MembershipType::Manager as i32,
+                                MembershipType::Custom as i32,
+                            ]))
+                            .filter(status.eq(old_status)),
+                    )
+                    .set(status.eq(old_status - ACTIVATE_REVOKE_DIFF))
+                    .execute(conn)
+                    .map_res("Error revoking membership for policy")?;
+                    if changed != 0 {
+                        return Ok(MembershipStatus::from_i32(old_status));
+                    }
+                }
+                Ok::<_, Error>(None)
+            })
+            .await?;
+        if previous.is_some() {
+            // Bump by user ID: Bitwarden's confirmed-only helper skips rows already marked revoked.
+            User::update_uuid_revision(&self.user_uuid, conn).await;
+        }
+        Ok(previous)
+    }
+
     // Get all users which are either owner or admin, or a manager which can manage/access all
     // A Custom member with Edit any collection is not listed: the Admin Console sends this list back when a collection
     // is saved, which would assign them to it for good, while the others are skipped there for their access_all.
