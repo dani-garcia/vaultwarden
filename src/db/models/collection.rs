@@ -1343,11 +1343,14 @@ pub struct CollectionMembership {
 
 impl CollectionMembership {
     pub fn to_json_details_for_member(&self, membership_type: i32) -> Value {
+        // Manage excludes the other two, the clients send this back when they save the collection. An Owner or Admin can
+        // still have them stored from before they got the role.
+        let manage = membership_type >= MembershipType::Admin || self.manage;
         json!({
             "id": self.membership_uuid,
-            "readOnly": self.read_only,
-            "hidePasswords": self.hide_passwords,
-            "manage": membership_type >= MembershipType::Admin || self.manage,
+            "readOnly": self.read_only && !manage,
+            "hidePasswords": self.hide_passwords && !manage,
+            "manage": manage,
         })
     }
 }
