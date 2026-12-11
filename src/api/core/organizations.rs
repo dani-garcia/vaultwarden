@@ -2835,12 +2835,6 @@ async fn enforce_single_org_policy_for_org(
             && Membership::count_accepted_confirmed_or_revoked_by_user(&member.user_uuid, &member.org_uuid, conn).await
                 > 0
         {
-            if CONFIG.mail_enabled() {
-                let org = Organization::find_by_uuid(&member.org_uuid, conn).await.unwrap();
-                let user = User::find_by_uuid(&member.user_uuid, conn).await.unwrap();
-                mail::send_single_org_removed_from_org(&user.email, &org.name).await?;
-            }
-
             log_event(
                 EventType::OrganizationUserRevokedSingleOrganizationNonCompliance,
                 &member.uuid,
@@ -2854,6 +2848,14 @@ async fn enforce_single_org_policy_for_org(
 
             member.revoke();
             member.save(conn).await?;
+
+            if CONFIG.mail_enabled() {
+                let org = Organization::find_by_uuid(&member.org_uuid, conn).await.unwrap();
+                let user = User::find_by_uuid(&member.user_uuid, conn).await.unwrap();
+                if let Err(e) = mail::send_single_org_removed_from_org(&user.email, &org.name).await {
+                    error!("Error sending the Single Organization policy removal email: {e:#?}");
+                }
+            }
         }
     }
     Ok(())
