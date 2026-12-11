@@ -106,7 +106,7 @@ async fn get_recover(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
 
-    data.validate(&mut user, true, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     Ok(Json(json!({
         "code": user.totp_recover,

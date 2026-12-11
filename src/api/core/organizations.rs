@@ -253,7 +253,7 @@ async fn delete_organization(
     }
     let data: PasswordOrOtpData = data.into_inner();
 
-    data.validate(&mut user, true, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     match Organization::find_by_uuid(&org_id, &conn).await {
         None => err!("Organization not found"),
@@ -4139,7 +4139,7 @@ async fn put_reset_password_enrollment(
             master_password_hash: reset_request.master_password_hash,
             otp: reset_request.otp,
         }
-        .validate(&mut user, true, &conn)
+        .validate(&mut user, &conn)
         .await?;
     }
 
@@ -4192,7 +4192,7 @@ async fn api_key(
     let mut user = headers.user;
 
     // Validate the owner users password/otp
-    data.validate(&mut user, true, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     let org_api_key = if let Some(mut org_api_key) = OrganizationApiKey::find_by_org_uuid(org_id, &conn).await {
         if rotate {

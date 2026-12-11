@@ -113,17 +113,10 @@ async fn verify_otp(data: Json<ProtectedActionVerify>, headers: Headers, conn: D
     let user = headers.user;
     let data: ProtectedActionVerify = data.into_inner();
 
-    // Delete the token after one validation attempt
-    // This endpoint only gets called for the vault export, and doesn't need a second attempt
-    validate_protected_action_otp(&data.otp, &user.uuid, true, &conn).await
+    validate_protected_action_otp(&data.otp, &user.uuid, &conn).await
 }
 
-pub async fn validate_protected_action_otp(
-    otp: &str,
-    user_id: &UserId,
-    delete_if_valid: bool,
-    conn: &DbConn,
-) -> EmptyResult {
+pub async fn validate_protected_action_otp(otp: &str, user_id: &UserId, conn: &DbConn) -> EmptyResult {
     let mut pa = TwoFactor::find_by_user_and_type(user_id, TwoFactorType::ProtectedActions, conn)
         .await
         .map_res("Protected action token not found, try sending the code again or restart the process")?;
@@ -150,9 +143,7 @@ pub async fn validate_protected_action_otp(
         err!("Token is invalid")
     }
 
-    if delete_if_valid {
-        pa.delete(conn).await?;
-    }
+    pa.delete(conn).await?;
 
     Ok(())
 }
