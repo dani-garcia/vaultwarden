@@ -287,6 +287,7 @@ async fn add_my_items_collection_ids(response: &mut Value, cipher: &Cipher, head
 #[serde(rename_all = "camelCase")]
 pub struct CipherData {
     // Id is optional as it is included only in bulk share
+    #[serde(alias = "Id")]
     pub id: Option<CipherId>,
     // Folder id is not included in import
     #[serde(default, deserialize_with = "deser_opt_nonempty_str")]
@@ -1442,7 +1443,9 @@ async fn put_cipher_share(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ShareSelectedCipherData {
+    #[serde(alias = "Ciphers")]
     ciphers: Vec<CipherData>,
+    #[serde(alias = "CollectionIds")]
     collection_ids: Vec<CollectionId>,
 }
 
