@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use chrono::{NaiveDateTime, Utc};
 use derive_more::{AsRef, Deref, Display, From};
 use diesel::prelude::*;
@@ -218,6 +220,20 @@ impl Group {
         .await
     }
 
+    pub async fn find_by_uuids(uuids: &[GroupId], conn: &DbConn) -> Vec<Self> {
+        let mut groups_found = Vec::new();
+        // Stay below SQLite's parameter limit while keeping bulk deletion to a small number of queries.
+        for chunk in uuids.chunks(500) {
+            let found = conn
+                .run(move |conn| {
+                    groups::table.filter(groups::uuid.eq_any(chunk)).load::<Self>(conn).expect("Error loading groups")
+                })
+                .await;
+            groups_found.extend(found);
+        }
+        groups_found
+    }
+
     pub async fn find_by_external_id_and_org(
         external_id: &str,
         org_uuid: &OrganizationId,
@@ -232,6 +248,40 @@ impl Group {
         })
         .await
     }
+
+    /// Serialize group updates before reading membership differences.
+    pub async fn find_by_uuid_and_org_for_update(
+        uuid: &GroupId,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> Result<Option<Self>, crate::error::Error> {
+        db_run! { conn:
+            sqlite {
+                // SQLite has no SELECT FOR UPDATE. Acquire the write lock before reading any rows.
+                diesel::update(groups::table.filter(groups::uuid.eq(uuid)).filter(groups::organizations_uuid.eq(org_uuid)))
+                    .set(groups::revision_date.eq(groups::revision_date))
+                    .execute(conn)
+                    .map(|_| ())
+                    .map_res("Error locking group")?;
+                groups::table
+                    .filter(groups::uuid.eq(uuid))
+                    .filter(groups::organizations_uuid.eq(org_uuid))
+                    .first::<Self>(conn)
+                    .optional()
+                    .map_res("Error loading group")
+            }
+            mysql, postgresql {
+                groups::table
+                    .filter(groups::uuid.eq(uuid))
+                    .filter(groups::organizations_uuid.eq(org_uuid))
+                    .for_update()
+                    .first::<Self>(conn)
+                    .optional()
+                    .map_res("Error loading group")
+            }
+        }
+    }
+
     //Returns all organizations the user has full access to
     pub async fn get_orgs_by_user_with_full_access(user_uuid: &UserId, conn: &DbConn) -> Vec<OrganizationId> {
         conn.run(move |conn| {
@@ -295,7 +345,48 @@ impl Group {
         }
     }
 
+    pub async fn try_update_revision(uuid: &GroupId, conn: &DbConn) -> EmptyResult {
+        Self::update_revision_impl(uuid, &Utc::now().naive_utc(), conn).await
+    }
+
+    /// Bump each affected group once, including both old and new collection assignments.
+    pub async fn try_update_revisions(
+        org_uuid: &OrganizationId,
+        uuids: &HashSet<GroupId>,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        let updated_at = Utc::now().naive_utc();
+        let mut ids: Vec<&GroupId> = uuids.iter().collect();
+        ids.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        // Updating an IN list does not guarantee row lock order on MySQL or PostgreSQL.
+        for uuid in ids {
+            conn.run(move |conn| {
+                diesel::update(
+                    groups::table.filter(groups::organizations_uuid.eq(org_uuid)).filter(groups::uuid.eq(uuid)),
+                )
+                .set(groups::revision_date.eq(updated_at))
+                .execute(conn)
+                .map(|_| ())
+                .map_res("Error updating group revisions")
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Bitwarden bumps the account revision of every confirmed member when group access changes.
+    pub async fn bump_org_user_revisions(org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
+        let users = Membership::find_by_org(org_uuid, conn)
+            .await
+            .into_iter()
+            .filter(|member| member.has_status(MembershipStatus::Confirmed))
+            .map(|member| member.user_uuid)
+            .collect();
+        User::try_update_uuid_revisions(users, conn).await
+    }
+
     async fn update_revision_impl(uuid: &GroupId, date: &NaiveDateTime, conn: &DbConn) -> EmptyResult {
+        let tries = conn.max_tries(10);
         conn.run(move |conn| {
             crate::util::retry(
                 || {
@@ -303,7 +394,7 @@ impl Group {
                         .set(groups::revision_date.eq(date))
                         .execute(conn)
                 },
-                10,
+                tries,
             )
             .map_res("Error updating group revision")
         })
@@ -313,11 +404,6 @@ impl Group {
 
 impl CollectionGroup {
     pub async fn save(&self, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        let group_users = GroupUser::find_by_group(&self.groups_uuid, org_uuid, conn).await;
-        for group_user in group_users {
-            group_user.update_user_revision(conn).await;
-        }
-
         let values = (
             collections_groups::collections_uuid.eq(&self.collections_uuid),
             collections_groups::groups_uuid.eq(&self.groups_uuid),
@@ -326,7 +412,7 @@ impl CollectionGroup {
             collections_groups::manage.eq(&self.manage),
         );
 
-        db_run! { conn:
+        let saved: EmptyResult = db_run! { conn:
             mysql {
                 diesel::insert_into(collections_groups::table)
                     .values(values)
@@ -345,7 +431,14 @@ impl CollectionGroup {
                     .execute(conn)
                     .map_res("Error adding group to collection")
             }
+        };
+        saved?;
+
+        let group_users = GroupUser::find_by_group(&self.groups_uuid, org_uuid, conn).await;
+        for group_user in group_users {
+            group_user.update_user_revision(conn).await;
         }
+        Ok(())
     }
 
     pub async fn find_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> Vec<Self> {
@@ -470,15 +563,39 @@ impl CollectionGroup {
 }
 
 impl GroupUser {
-    pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        self.update_user_revision(conn).await;
+    pub async fn delete(group_uuid: &GroupId, member_uuid: &MembershipId, conn: &DbConn) -> EmptyResult {
+        Self::delete_without_group_revision(group_uuid, member_uuid, conn).await?;
+        Group::update_revision_impl(group_uuid, &Utc::now().naive_utc(), conn).await
+    }
 
+    /// Used when the caller already bumps the group once for a whole membership update.
+    pub async fn delete_without_group_revision(
+        group_uuid: &GroupId,
+        member_uuid: &MembershipId,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::delete(groups_users::table)
+                .filter(groups_users::groups_uuid.eq(group_uuid))
+                .filter(groups_users::users_organizations_uuid.eq(member_uuid))
+                .execute(conn)
+                .map(|_| ())
+                .map_res("Error deleting group user")
+        })
+        .await?;
+        if let Some(member) = Membership::find_by_uuid(member_uuid, conn).await {
+            User::try_update_uuid_revision(&member.user_uuid, conn).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn save(&self, conn: &DbConn) -> EmptyResult {
         let values = (
             groups_users::users_organizations_uuid.eq(&self.users_organizations_uuid),
             groups_users::groups_uuid.eq(&self.groups_uuid),
         );
 
-        db_run! { conn:
+        let saved: EmptyResult = db_run! { conn:
             mysql {
                 diesel::insert_into(groups_users::table)
                     .values(values)
@@ -495,7 +612,10 @@ impl GroupUser {
                     .execute(conn)
                     .map_res("Error adding user to group")
             }
-        }
+        };
+        saved?;
+        self.update_user_revision(conn).await;
+        Ok(())
     }
 
     pub async fn find_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> Vec<Self> {

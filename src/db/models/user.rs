@@ -556,22 +556,26 @@ impl User {
             return Ok(());
         }
         let updated_at = Utc::now().naive_utc();
-        if let Err(e) = conn
-            .run(move |conn| {
-                retry(
-                    || {
-                        diesel::update(users::table.filter(users::uuid.eq_any(&uuids)))
-                            .set(users::updated_at.eq(updated_at))
-                            .execute(conn)
-                    },
-                    10,
-                )
-                .map(|_| ())
-                .map_res("Error updating user revisions")
-            })
-            .await
-        {
-            warn!("Failed to update user revisions: {e:#?}");
+        // A transaction may defer revisions for a whole organization; keep every SQL statement below SQLite's
+        // parameter limit (and avoid large IN lists on the other backends).
+        for chunk in uuids.chunks(500) {
+            if let Err(e) = conn
+                .run(move |conn| {
+                    retry(
+                        || {
+                            diesel::update(users::table.filter(users::uuid.eq_any(chunk)))
+                                .set(users::updated_at.eq(updated_at))
+                                .execute(conn)
+                        },
+                        10,
+                    )
+                    .map(|_| ())
+                    .map_res("Error updating user revisions")
+                })
+                .await
+            {
+                warn!("Failed to update user revisions: {e:#?}");
+            }
         }
         Ok(())
     }
