@@ -9,7 +9,8 @@ pub type SendHeaders = send::SendHeaders;
 use std::{
     env,
     net::IpAddr,
-    sync::{LazyLock, OnceLock},
+    sync::{LazyLock, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -66,6 +67,7 @@ static JWT_FILE_DOWNLOAD_ISSUER: LazyLock<String> =
 static JWT_REGISTER_VERIFY_ISSUER: LazyLock<String> =
     LazyLock::new(|| format!("{}|register_verify", CONFIG.domain_origin()));
 static JWT_2FA_REMEMBER_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|2faremember", CONFIG.domain_origin()));
+pub static JWT_WEBAUTHN_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|webauthn", CONFIG.domain_origin()));
 
 static PRIVATE_RSA_KEY: OnceLock<EncodingKey> = OnceLock::new();
 static PUBLIC_RSA_KEY: OnceLock<DecodingKey> = OnceLock::new();
@@ -95,10 +97,9 @@ pub async fn initialize_keys() -> Result<(), Error> {
         info!("Private key '{}' created correctly", CONFIG.private_rsa_key());
         (rsa_key, priv_key_buffer)
     };
-    let pub_key_buffer = priv_key.public_key_to_pem()?;
 
-    let enc = EncodingKey::from_rsa_pem(&priv_key_buffer)?;
-    let dec: DecodingKey = DecodingKey::from_rsa_pem(&pub_key_buffer)?;
+    let enc = EncodingKey::from_rsa_der(&priv_key.private_key_to_der()?);
+    let dec = DecodingKey::from_rsa_der(&priv_key.public_key_to_der_pkcs1()?);
     if PRIVATE_RSA_KEY.set(enc).is_err() {
         err!("PRIVATE_RSA_KEY must only be initialized once")
     }
@@ -976,22 +977,26 @@ pub enum CollectionAction {
     Delete,
 }
 
-/// Whether `member`, a confirmed Custom member, may `action` the collection `col_id` of their organization.
+/// Whether `member`, a confirmed member, may `action` the collection `col_id` of their organization.
 ///
-/// Deleting needs Delete any collection: the clients are told collection deletion is limited, so the manage option
-/// on a collection is no permission to delete it. Editing is open with Edit any collection, reading also with Delete
-/// any collection, and otherwise both need the manage option on the collection itself. Neither the role nor any
-/// `access_all` counts as that.
-pub async fn custom_member_may(
-    action: CollectionAction,
-    member: &Membership,
-    col_id: &CollectionId,
-    conn: &DbConn,
-) -> bool {
-    if !(member.has_type(MembershipType::Custom)
-        && member.has_status(MembershipStatus::Confirmed)
-        && custom_roles_enabled())
+/// Owners, Admins and legacy Managers manage the collections they did before: by their role, by access to all
+/// collections or by the manage option. Below them, like upstream's BulkCollectionAuthorizationHandler, every member
+/// may edit and read the collections they have the manage option on. A Custom member may also edit any collection with
+/// Edit any collection, and read them also with Delete any collection. Deleting needs Delete any collection: the
+/// clients are told collection deletion is limited, so the manage option on a collection is no permission to delete
+/// it. Neither the role nor any `access_all` counts as the manage option below Manager.
+pub async fn member_may(action: CollectionAction, member: &Membership, col_id: &CollectionId, conn: &DbConn) -> bool {
+    if !member.has_status(MembershipStatus::Confirmed)
+        || Collection::find_by_uuid_and_org(col_id, &member.org_uuid, conn).await.is_none()
     {
+        return false;
+    }
+    if member.atype >= MembershipType::Manager {
+        return Collection::is_coll_manageable_by_user(col_id, &member.user_uuid, conn).await;
+    }
+    // A User's access to all collections only extends their own vault and manages no collection. As long as they have
+    // it, the manage option doesn't count for them either, like in `is_collection_manager()`.
+    if member.has_full_access() {
         return false;
     }
     match action {
@@ -1009,13 +1014,12 @@ pub async fn custom_member_may(
     }
 }
 
-/// Checks a collection route for the collection provided via the <col_id>/collections/collectionId: a Manager, Admin
-/// or Owner needs to be able to manage the collection, a Custom member is checked for the `action`.
+/// Checks a collection route for the collection provided via the <col_id>/collections/collectionId: the confirmed
+/// member must be allowed the `action` on it.
 async fn collection_headers(request: &Request<'_>, action: CollectionAction) -> Outcome<OrgHeaders, &'static str> {
     let headers = try_outcome!(OrgHeaders::from_request(request).await);
-    let is_custom = headers.is_confirmed_and_custom();
-    if !headers.is_confirmed_and_manager() && !is_custom {
-        err_handler!("You need to be a Manager, Admin or Owner to call this endpoint")
+    if headers.membership_status != MembershipStatus::Confirmed {
+        err_handler!("You need to be a confirmed member of the organization to call this endpoint")
     }
 
     let Some(col_id) = get_col_id(request) else {
@@ -1025,12 +1029,7 @@ async fn collection_headers(request: &Request<'_>, action: CollectionAction) -> 
         err_handler!("Error getting DB")
     };
 
-    let allowed = if is_custom {
-        custom_member_may(action, &headers.membership, &col_id, &conn).await
-    } else {
-        Collection::is_coll_manageable_by_user(&col_id, &headers.membership.user_uuid, &conn).await
-    };
-    if !allowed {
+    if !member_may(action, &headers.membership, &col_id, &conn).await {
         // NotFound as in Bitwarden, the web vault logs the user out on a 401
         error!(target: "auth", "Collection not found. The current user isn't a manager for this collection");
         return Outcome::Error((rocket::http::Status::NotFound, "Collection not found"));
@@ -1079,9 +1078,8 @@ macro_rules! collection_headers {
 }
 
 collection_headers!(
-    /// The ManagerHeaders are used to check if you are at least a Manager
-    /// and have access to the specific collection provided via the <col_id>/collections/collectionId.
-    /// This does strict checking on the collection_id, ManagerHeadersLoose does not.
+    /// The ManagerHeaders are used to check if you may manage the specific collection provided via the
+    /// <col_id>/collections/collectionId. This does strict checking on the collection_id, ManagerHeadersLoose does not.
     ManagerHeaders,
     CollectionAction::Edit
 );
@@ -1101,9 +1099,19 @@ collection_headers!(
     CollectionAction::Delete
 );
 
+/// Whether `member` is let into the ManagerHeadersLoose routes by managing a collection, like in Bitwarden. A User's
+/// access to all collections only extends their own vault, so it never lets them in: these routes would take it for
+/// the organization-wide access of an Admin.
+async fn is_collection_manager(member: &Membership, conn: &DbConn) -> bool {
+    member.has_status(MembershipStatus::Confirmed)
+        && !member.has_full_access()
+        && Collection::has_manageable_collection_by_user(&member.org_uuid, &member.user_uuid, conn).await
+}
+
 /// The ManagerHeadersLoose is used when you at least need to be a Manager,
 /// but there is no collection_id sent with the request (either in the path or as form data).
-/// A Custom member is let through as well, the routes check what their permissions allow.
+/// A Custom member, and any member who manages a collection, is let through as well, the routes check what their
+/// permissions allow.
 pub struct ManagerHeadersLoose {
     pub host: String,
     pub device: Device,
@@ -1118,7 +1126,15 @@ impl<'r> FromRequest<'r> for ManagerHeadersLoose {
 
     async fn from_request(request: &'r Request<'_>) -> Outcome<Self, Self::Error> {
         let headers = try_outcome!(OrgHeaders::from_request(request).await);
-        if headers.is_confirmed_and_manager() || headers.is_confirmed_and_custom() {
+        let allowed = headers.is_confirmed_and_manager()
+            || headers.is_confirmed_and_custom()
+            || (headers.membership_status == MembershipStatus::Confirmed && {
+                let Outcome::Success(conn) = DbConn::from_request(request).await else {
+                    err_handler!("Error getting DB")
+                };
+                is_collection_manager(&headers.membership, &conn).await
+            });
+        if allowed {
             Outcome::Success(Self {
                 host: headers.host,
                 device: headers.device,
@@ -1127,7 +1143,7 @@ impl<'r> FromRequest<'r> for ManagerHeadersLoose {
                 ip: headers.ip,
             })
         } else {
-            err_handler!("You need to be a Manager, Admin or Owner to call this endpoint")
+            err_handler!("You need to be a Manager, Admin or Owner, or to manage a collection, to call this endpoint")
         }
     }
 }
@@ -1149,18 +1165,11 @@ impl CollectionDeleteHeaders {
         collections: &Vec<CollectionId>,
         conn: &DbConn,
     ) -> Result<Self, Error> {
-        let is_custom = h.membership.has_type(MembershipType::Custom) && custom_roles_enabled();
         for col_id in collections {
             if uuid::Uuid::parse_str(col_id.as_ref()).is_err() {
                 err!("Collection Id is malformed!");
             }
-            let allowed = if is_custom {
-                Collection::find_by_uuid_and_org(col_id, &h.membership.org_uuid, conn).await.is_some()
-                    && custom_member_may(CollectionAction::Delete, &h.membership, col_id, conn).await
-            } else {
-                Collection::is_coll_manageable_by_user(col_id, &h.membership.user_uuid, conn).await
-            };
-            if !allowed {
+            if !member_may(CollectionAction::Delete, &h.membership, col_id, conn).await {
                 err!("Collection not found", "The current user isn't a manager for this collection")
             }
         }
@@ -1303,6 +1312,43 @@ fn client_ip_from_header_values(values: &[&str], header: &str, is_trusted: impl 
     client_ip
 }
 
+/// How often to repeat the untrusted proxy warning, so a misconfiguration stays visible in the log
+/// without adding a line to every single request.
+const UNTRUSTED_PROXY_WARN_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// Warns that the client IP header was dropped because it did not come from a trusted proxy.
+///
+/// Reaching here is nearly always a misconfiguration: something in front of us sets the header, but
+/// it connects from an address `ip_header_trusted_proxies` does not cover. Every client then shares
+/// that one address, which the login, admin and unauthenticated rate limits are keyed on, so this
+/// has to be more visible than a debug line. Throttled per address, as it is on the request path.
+fn warn_untrusted_ip_header(remote: Option<IpAddr>) {
+    static LAST_WARNED: Mutex<Option<(Option<IpAddr>, Instant)>> = Mutex::new(None);
+
+    // Report the canonical IP, which is what the trusted proxies list has to match against
+    let remote = remote.map(|ip| ip.to_canonical());
+
+    {
+        let mut guard = LAST_WARNED.lock().unwrap();
+        if let Some((warned, at)) = *guard
+            && warned == remote
+            && at.elapsed() < UNTRUSTED_PROXY_WARN_INTERVAL
+        {
+            return;
+        }
+        *guard = Some((remote, Instant::now()));
+    }
+
+    let remote = remote.map_or_else(|| "<unknown>".to_owned(), |ip| ip.to_string());
+    warn!(
+        "Ignoring the '{}' header sent from {remote}, which is not a trusted proxy. \
+         Every client behind it now shares that single address for the rate limits. \
+         If this is your reverse proxy, add it to `IP_HEADER_TRUSTED_PROXIES` (currently `{}`).",
+        CONFIG.ip_header(),
+        CONFIG.ip_header_trusted_proxies()
+    );
+}
+
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for ClientIp {
     type Error = ();
@@ -1314,9 +1360,7 @@ impl<'r> FromRequest<'r> for ClientIp {
             client_ip_from_header(req, &CONFIG.ip_header(), |ip| ip_header_is_trusted(Some(ip)))
         } else {
             if CONFIG._ip_header_enabled() && req.headers().get_one(&CONFIG.ip_header()).is_some() {
-                // Log the canonical IP, which is what the user filter will need to match against
-                let remote = remote.map(|ip| ip.to_canonical());
-                debug!("Ignoring the '{}' header, {remote:?} is not a trusted proxy", CONFIG.ip_header());
+                warn_untrusted_ip_header(remote);
             }
             None
         };
@@ -1410,6 +1454,7 @@ pub enum AuthMethod {
     Password,
     Sso,
     UserApiKey,
+    Webauthn,
 }
 
 impl AuthMethod {
@@ -1417,7 +1462,7 @@ impl AuthMethod {
         match self {
             Self::OrgApiKey => "api.organization".to_owned(),
             Self::UserApiKey => "api".to_owned(),
-            Self::Password | Self::Sso => "api offline_access".to_owned(),
+            Self::Password | Self::Sso | Self::Webauthn => "api offline_access".to_owned(),
         }
     }
 
@@ -1542,8 +1587,10 @@ pub async fn refresh_tokens(
             sso::exchange_refresh_token(&device, &user, client_id, refresh_claims).await?
         }
         AuthMethod::Sso => err!("SSO is now disabled, Login again using email and master password"),
-        AuthMethod::Password if CONFIG.sso_enabled() && CONFIG.sso_only() => err!("SSO is now required, Login again"),
-        AuthMethod::Password => AuthTokens::new(&device, &user, refresh_claims.sub, client_id),
+        AuthMethod::Password | AuthMethod::Webauthn if CONFIG.sso_enabled() && CONFIG.sso_only() => {
+            err!("SSO is now required, Login again")
+        }
+        AuthMethod::Password | AuthMethod::Webauthn => AuthTokens::new(&device, &user, refresh_claims.sub, client_id),
         _ => err!("Invalid auth method, cannot refresh token"),
     };
 
@@ -1596,5 +1643,30 @@ mod tests {
         assert_eq!(client_ip(&["203.0.113.5, not-an-ip"]), None);
         // Stops at the malformed entry and keeps the closest proxy
         assert_eq!(client_ip(&["not-an-ip, 10.0.0.2"]), ip("10.0.0.2"));
+    }
+
+    #[cfg(sqlite)]
+    use crate::db::{models::test_flag, test_db};
+
+    #[cfg(sqlite)]
+    #[test]
+    fn custom_member_may_tests() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let (org, _, mut member) = test_db::custom_member(&conn, CustomPermission::ManageUsers).await;
+            let collection = test_db::collection(&conn, &org.uuid).await;
+
+            for (enabled, status) in [(true, 2), (true, 1), (true, -126), (false, 2)] {
+                test_flag::CUSTOM_ROLES_ENABLED.set(Some(enabled));
+                member.status = status;
+
+                assert_eq!(
+                    member_may(CollectionAction::Read, &member, &collection.uuid, &conn).await,
+                    enabled && status == 2
+                );
+                assert!(!member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
+                assert!(!member_may(CollectionAction::ReadAccess, &member, &collection.uuid, &conn).await);
+            }
+        });
     }
 }

@@ -2,7 +2,7 @@
 // The recursion_limit is mainly triggered by the json!() macro.
 // The more key/value pairs there are the more recursion occurs.
 // We want to keep this as low as possible!
-#![recursion_limit = "192"]
+#![recursion_limit = "195"]
 
 // When enabled use MiMalloc as malloc instead of the default malloc
 #[cfg(feature = "enable_mimalloc")]
@@ -740,6 +740,13 @@ fn schedule_jobs(pool: db::DbPool) {
             if !CONFIG.purge_incomplete_sso_auth().is_empty() {
                 sched.add(Job::new(CONFIG.purge_incomplete_sso_auth().parse().unwrap(), || {
                     runtime.spawn(db::models::SsoAuth::delete_expired(pool.clone()));
+                }));
+            }
+
+            // Purge expired sends OTP (default to daily at 00h22).
+            if !CONFIG.purge_sends_otp().is_empty() {
+                sched.add(Job::new(CONFIG.purge_sends_otp().parse().unwrap(), || {
+                    runtime.spawn(db::models::SendOTP::delete_expired(pool.clone()));
                 }));
             }
 

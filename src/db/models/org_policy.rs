@@ -72,8 +72,36 @@ pub struct SendOptionsPolicyData {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResetPasswordDataModel {
-    #[serde(rename = "autoEnrollEnabled", alias = "AutoEnrollEnabled")]
+    #[serde(default, rename = "autoEnrollEnabled", alias = "AutoEnrollEnabled")]
     pub auto_enroll_enabled: bool,
+}
+
+// https://github.com/bitwarden/server/blob/341acc9d3d8988cec8fe05debfa6d557cf5ab749/src/Core/AdminConsole/Models/Data/Organizations/Policies/MasterPasswordPolicyData.cs#L5-L29
+// Only to check the data when it is saved: logins merge the policies with `api::MasterPasswordPolicy`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(dead_code, reason = "The flags are only parsed, to refuse a wrong type")]
+pub struct MasterPasswordPolicyData {
+    min_complexity: Option<i32>,
+    min_length: Option<i32>,
+    require_lower: Option<bool>,
+    require_upper: Option<bool>,
+    require_numbers: Option<bool>,
+    require_special: Option<bool>,
+    enforce_on_login: Option<bool>,
+}
+
+impl MasterPasswordPolicyData {
+    pub fn range_errors(&self) -> Vec<&'static str> {
+        let mut errors = Vec::new();
+        if self.min_complexity.is_some_and(|complexity| !(0..=4).contains(&complexity)) {
+            errors.push("The field MinComplexity must be between 0 and 4.");
+        }
+        if self.min_length.is_some_and(|length| !(12..=128).contains(&length)) {
+            errors.push("The field MinLength must be between 12 and 128.");
+        }
+        errors
+    }
 }
 
 // https://github.com/bitwarden/server/blob/13bc813de8e715a71d3410f1e584e87ccdf76025/src/Core/AdminConsole/Models/Data/Organizations/Policies/FillAssistPolicyData.cs
@@ -360,6 +388,16 @@ impl OrgPolicy {
         }
 
         false
+    }
+
+    /// Whether the personal ownership (upstream: organization data ownership) policy of the member's organization
+    /// applies to them. Like upstream, it exempts Owners, Admins and members that are not confirmed.
+    pub async fn is_personal_ownership_enforced_for(member: &Membership, conn: &DbConn) -> bool {
+        member.has_status(MembershipStatus::Confirmed)
+            && member.atype < MembershipType::Admin
+            && Self::find_by_org_and_type(&member.org_uuid, OrgPolicyType::PersonalOwnership, conn)
+                .await
+                .is_some_and(|p| p.enabled)
     }
 
     pub async fn is_enabled_for_member(member_uuid: &MembershipId, policy_type: OrgPolicyType, conn: &DbConn) -> bool {
