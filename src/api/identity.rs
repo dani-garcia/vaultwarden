@@ -57,6 +57,13 @@ pub fn routes() -> Vec<Route> {
     ]
 }
 
+fn is_recovery_code_password_login(data: &ConnectData) -> bool {
+    data.grant_type == "password"
+        && data.auth_request.is_none()
+        && data.two_factor_provider == Some(TwoFactorType::RecoveryCode as i32)
+        && data.two_factor_token.as_deref().is_some_and(|t| !t.trim().is_empty())
+}
+
 #[post("/connect/token", data = "<data>")]
 async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbConn) -> JsonResult {
     let data: ConnectData = data.into_inner();
@@ -68,7 +75,11 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
             check_is_some(data.refresh_token.as_ref(), "refresh_token cannot be blank")?;
             refresh_login(data, &conn, &client_header.ip).await
         }
-        "password" | "webauthn" if CONFIG.sso_enabled() && CONFIG.sso_only() => err!("SSO sign-in is required"),
+        "password" | "webauthn"
+            if CONFIG.sso_enabled() && CONFIG.sso_only() && !is_recovery_code_password_login(&data) =>
+        {
+            err!("SSO sign-in is required")
+        }
         "password" => {
             check_is_some(data.client_id.as_ref(), "client_id cannot be blank")?;
             check_is_some(data.password.as_ref(), "password cannot be blank")?;
@@ -408,6 +419,9 @@ async fn password_login(
     client_header: &ClientHeaders,
 ) -> JsonResult {
     let ip = &client_header.ip;
+    if CONFIG.sso_enabled() && CONFIG.sso_only() && !is_recovery_code_password_login(&data) {
+        err!("SSO sign-in is required")
+    }
     // Validate scope
     AuthMethod::Password.check_scope(data.scope.as_ref())?;
 
@@ -497,9 +511,17 @@ async fn password_login(
         )
     }
 
+    if CONFIG.sso_enabled() && CONFIG.sso_only() && TwoFactor::find_by_user(&user.uuid, conn).await.is_empty() {
+        err!("SSO sign-in is required")
+    }
+
     let mut device = get_device(&data, conn, &user).await?;
 
     let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
+
+    if CONFIG.sso_enabled() && CONFIG.sso_only() {
+        err_silent!("Two-step login has been removed. Sign in with SSO.")
+    }
 
     // Like upstream, an auth request can be used for one login only. Marked after 2FA so a 2FA prompt doesn't use it up.
     if let Some(ref auth_request_id) = data.auth_request
@@ -1528,6 +1550,37 @@ mod tests {
         );
         assert_eq!(client_version_error(true, Some(&version("2026.10.2")), DeviceType::Uwp as i32), None);
         assert_eq!(client_version_error(true, Some(&version("2026.11.0")), desktop), None);
+    }
+
+    #[test]
+    fn test_is_recovery_code_password_login() {
+        let recovery = ConnectData {
+            grant_type: "password".to_owned(),
+            two_factor_provider: Some(TwoFactorType::RecoveryCode as i32),
+            two_factor_token: Some("recovery-code".to_owned()),
+            ..Default::default()
+        };
+        assert!(is_recovery_code_password_login(&recovery));
+        assert!(!is_recovery_code_password_login(&ConnectData {
+            two_factor_provider: None,
+            ..recovery.clone()
+        }));
+        assert!(!is_recovery_code_password_login(&ConnectData {
+            two_factor_provider: Some(TwoFactorType::Authenticator as i32),
+            ..recovery.clone()
+        }));
+        assert!(!is_recovery_code_password_login(&ConnectData {
+            two_factor_token: Some("  ".to_owned()),
+            ..recovery.clone()
+        }));
+        assert!(!is_recovery_code_password_login(&ConnectData {
+            two_factor_token: None,
+            ..recovery.clone()
+        }));
+        assert!(!is_recovery_code_password_login(&ConnectData {
+            grant_type: "webauthn".to_owned(),
+            ..recovery
+        }));
     }
 
     #[test]
