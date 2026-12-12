@@ -40,8 +40,15 @@ async fn get_folder(folder_id: FolderId, headers: Headers, conn: DbConn) -> Json
 #[serde(rename_all = "camelCase")]
 pub struct FolderData {
     pub name: String,
+    #[serde(default, deserialize_with = "deserialize_icon")]
+    pub icon: Option<Option<String>>,
     #[serde(default, deserialize_with = "deser_opt_nonempty_str")]
     pub id: Option<FolderId>,
+}
+
+// Omitting the field on an older client preserves the icon; explicit null resets it.
+fn deserialize_icon<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Option<String>>, D::Error> {
+    <Option<String> as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
 #[post("/folders", data = "<data>")]
@@ -50,6 +57,7 @@ async fn post_folders(data: Json<FolderData>, headers: Headers, conn: DbConn, nt
 
     let mut folder = Folder::new(headers.user.uuid, data.name);
 
+    folder.icon = data.icon.flatten();
     folder.save(&conn).await?;
     nt.send_folder_update(UpdateType::SyncFolderCreate, &folder, &headers.device, &conn).await;
 
@@ -81,9 +89,7 @@ async fn put_folder(
         err!("Invalid folder", "Folder does not exist or belongs to another user")
     };
 
-    folder.name = data.name;
-
-    folder.save(&conn).await?;
+    folder.update(data.name, data.icon, &conn).await?;
     nt.send_folder_update(UpdateType::SyncFolderUpdate, &folder, &headers.device, &conn).await;
 
     Ok(Json(folder.to_json()))
@@ -105,4 +111,21 @@ async fn delete_folder(folder_id: FolderId, headers: Headers, conn: DbConn, nt: 
 
     nt.send_folder_update(UpdateType::SyncFolderDelete, &folder, &headers.device, &conn).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_icon_distinguishes_legacy_update_set_and_reset() {
+        for (body, expected) in [
+            (json!({"name": "name"}), None),
+            (json!({"name": "name", "icon": null}), Some(None)),
+            (json!({"name": "name", "icon": "encrypted"}), Some(Some("encrypted".to_owned()))),
+        ] {
+            let data: FolderData = serde_json::from_value(body).unwrap();
+            assert_eq!(data.icon, expected);
+        }
+    }
 }

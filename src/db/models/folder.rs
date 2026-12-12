@@ -18,12 +18,14 @@ use super::{CipherId, User, UserId};
 #[derive(Identifiable, Queryable, Insertable, AsChangeset)]
 #[diesel(table_name = folders)]
 #[diesel(primary_key(uuid))]
+#[diesel(treat_none_as_null = true)]
 pub struct Folder {
     pub uuid: FolderId,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
     pub user_uuid: UserId,
     pub name: String,
+    pub icon: Option<String>,
 }
 
 #[derive(Identifiable, Queryable, Insertable)]
@@ -46,6 +48,7 @@ impl Folder {
 
             user_uuid,
             name,
+            icon: None,
         }
     }
 
@@ -56,6 +59,7 @@ impl Folder {
             "id": self.uuid,
             "revisionDate": format_date(&self.updated_at),
             "name": self.name,
+            "icon": self.icon,
             "object": "folder",
         })
     }
@@ -96,6 +100,26 @@ impl Folder {
                     .map_res("Error saving folder")
             }
         }
+    }
+
+    pub async fn update(&mut self, name: String, icon: Option<Option<String>>, conn: &DbConn) -> EmptyResult {
+        User::update_uuid_revision(&self.user_uuid, conn).await;
+        self.updated_at = Utc::now().naive_utc();
+        self.name = name;
+
+        conn.run(|conn| {
+            let folder = folders::table.filter(folders::uuid.eq(&self.uuid)).filter(folders::user_uuid.eq(&self.user_uuid));
+            diesel::update(folder)
+                .set((
+                    folders::name.eq(&self.name),
+                    folders::updated_at.eq(self.updated_at),
+                    icon.as_ref().map(|value| folders::icon.eq(value)),
+                ))
+                .execute(conn)?;
+            self.icon = folder.select(folders::icon).first(conn)?;
+            Ok(())
+        })
+        .await
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
@@ -246,3 +270,28 @@ impl FolderCipher {
     UuidFromParam,
 )]
 pub struct FolderId(String);
+
+#[cfg(all(test, sqlite))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_icon_survives_stale_rename_and_resets() {
+        crate::db::test_db::run(async |db| {
+            let conn = db.conn();
+            let mut user = User::new("folder-icons@example.test", None);
+            user.save(&conn).await.unwrap();
+            let mut folder = Folder::new(user.uuid.clone(), "name".into());
+            folder.save(&conn).await.unwrap();
+            let mut stale = Folder::find_by_uuid_and_user(&folder.uuid, &user.uuid, &conn).await.unwrap();
+
+            folder.update("name".into(), Some(Some("encrypted".into())), &conn).await.unwrap();
+            stale.update("renamed".into(), None, &conn).await.unwrap();
+            assert_eq!(stale.to_json()["icon"], "encrypted");
+            stale.update("renamed".into(), Some(None), &conn).await.unwrap();
+            let saved = Folder::find_by_uuid_and_user(&folder.uuid, &user.uuid, &conn).await.unwrap();
+            assert!(saved.icon.is_none());
+            assert_eq!(saved.name, "renamed");
+        });
+    }
+}

@@ -962,6 +962,7 @@ pub async fn import_folders(
             folder.id.unwrap()
         } else {
             let mut new_folder = Folder::new(user_id.clone(), folder.name);
+            new_folder.icon = folder.icon.flatten();
             new_folder.save(conn).await?;
             new_folder.uuid
         };
