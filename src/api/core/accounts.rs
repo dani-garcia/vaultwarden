@@ -49,6 +49,7 @@ pub fn routes() -> Vec<rocket::Route> {
         post_keys,
         post_password,
         post_set_password,
+        post_sso_jit_provision_finish_password,
         post_kdf,
         get_key_rotation_data,
         post_rotatekey,
@@ -486,6 +487,20 @@ pub struct SetPasswordData {
     org_identifier: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SsoJitProvisionFinishPasswordData {
+    #[serde(flatten)]
+    master_password: RegisterDataCur,
+
+    keys: Option<KeysData>,
+    account_keys: Option<AccountKeysData>,
+
+    master_password_hint: Option<String>,
+    org_identifier: String,
+    accept_organization_invite: bool,
+}
+
 /// Trims whitespace from password hints, and converts blank password hints to `None`.
 fn clean_password_hint(password_hint: Option<&String>) -> Option<String> {
     match password_hint {
@@ -738,6 +753,40 @@ async fn post_set_password(data: Json<Value>, headers: Headers, conn: DbConn) ->
     let Ok(data) = serde_json::from_value::<SetPasswordData>(data) else {
         err_code!("Unexpected SetPasswordData format", Status::UnprocessableEntity.code)
     };
+    set_initial_password(data, true, headers, &conn).await?;
+
+    Ok(Json(json!({
+      "object": "set-password",
+    })))
+}
+
+/// Ref: <https://github.com/bitwarden/server/blob/98d3ed2bdcdba92612674ea048b3d8a64c9ca890/src/Api/Auth/Controllers/SsoJitProvisionFinishController.cs#L47-L60>
+#[post("/sso-jit-provision-finish/password", data = "<data>")]
+async fn post_sso_jit_provision_finish_password(
+    data: Json<SsoJitProvisionFinishPasswordData>,
+    headers: Headers,
+    conn: DbConn,
+) -> EmptyResult {
+    let data = data.into_inner();
+    if data.account_keys.is_some() == data.keys.is_some() {
+        err!("Must specify exactly one of AccountKeys or Keys.")
+    }
+    let set_password = SetPasswordData {
+        compat: RegisterDataCompat::RegisterDataCur(data.master_password),
+        keys: data.keys,
+        account_keys: data.account_keys,
+        master_password_hint: data.master_password_hint,
+        org_identifier: Some(data.org_identifier),
+    };
+    set_initial_password(set_password, data.accept_organization_invite, headers, &conn).await
+}
+
+async fn set_initial_password(
+    data: SetPasswordData,
+    accept_invitation: bool,
+    headers: Headers,
+    conn: &DbConn,
+) -> EmptyResult {
     if data.master_password_hint.as_ref().is_some_and(|h| h.encode_utf16().nth(50).is_some()) {
         err!("The field MasterPasswordHint must be a string with a maximum length of 50.")
     }
@@ -765,7 +814,7 @@ async fn post_set_password(data: Json<Value>, headers: Headers, conn: DbConn) ->
         Some(data.compat.key()),
         false,
         Some(vec![String::from("revision_date")]), // We need to allow revision-date to use the old security_timestamp
-        &conn,
+        conn,
     )
     .await?;
     user.password_hint = password_hint;
@@ -779,40 +828,37 @@ async fn post_set_password(data: Json<Value>, headers: Headers, conn: DbConn) ->
     }
 
     // Accepts without the invitation token, so only the ids `SSO_ONLY` invitation links carry (`mail::send_invite`)
-    if let Some(identifier) = data.org_identifier
+    if accept_invitation
+        && let Some(identifier) = data.org_identifier
         && CONFIG.sso_enabled()
         && CONFIG.sso_only()
         && identifier != crate::sso::FAKE_SSO_IDENTIFIER
         && identifier != crate::api::admin::FAKE_ADMIN_UUID
     {
-        let Some(org) = Organization::find_by_uuid(&identifier.into(), &conn).await else {
+        let Some(org) = Organization::find_by_uuid(&identifier.into(), conn).await else {
             err!("Failed to retrieve the associated organization")
         };
 
-        let Some(membership) = Membership::find_by_user_and_org(&user.uuid, &org.uuid, &conn).await else {
+        let Some(membership) = Membership::find_by_user_and_org(&user.uuid, &org.uuid, conn).await else {
             err!("Failed to retrieve the invitation")
         };
 
-        accept_org_invite(&user, membership, None, &conn).await?;
+        accept_org_invite(&user, membership, None, conn).await?;
     }
 
     if CONFIG.mail_enabled() {
         mail::send_welcome(&user.email.to_lowercase()).await?;
-    } else {
-        Membership::accept_user_invitations(&user.uuid, &conn).await?;
+    } else if accept_invitation {
+        Membership::accept_user_invitations(&user.uuid, conn).await?;
     }
 
-    log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
+    log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, conn).await;
 
     // The key pair first, as in a rotation: if saving the user then fails, the password isn't set either
     if let Some(account_keys) = account_keys {
-        account_keys.save_signature_key_pair(&user.uuid, &conn).await?;
+        account_keys.save_signature_key_pair(&user.uuid, conn).await?;
     }
-    user.save(&conn).await?;
-
-    Ok(Json(json!({
-      "object": "set-password",
-    })))
+    user.save(conn).await
 }
 
 #[get("/accounts/profile")]
@@ -1946,7 +1992,7 @@ async fn post_sstamp(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
 
-    data.validate(&mut user, true, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     user.reset_security_stamp(&conn).await?;
     let save_result = user.save(&conn).await;
@@ -2206,7 +2252,7 @@ async fn delete_account(data: Json<PasswordOrOtpData>, headers: Headers, conn: D
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
 
-    data.validate(&mut user, true, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     // The devices are deleted together with the user, so check for push devices beforehand
     let has_push_device = CONFIG.push_enabled() && Device::check_user_has_push_device(&user.uuid, &conn).await;
@@ -2350,7 +2396,7 @@ async fn update_api_key(data: Json<PasswordOrOtpData>, rotate: bool, headers: He
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
 
-    data.validate(&mut user, true, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     if rotate || user.api_key.is_none() {
         user.api_key = Some(crypto::generate_api_key());

@@ -462,9 +462,19 @@ impl SendOTP {
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
-            diesel::delete(sends_otp::table.filter(sends_otp::send_uuid.eq(&self.send_uuid)))
-                .execute(conn)
-                .map_res("Error deleting send_otp")
+            let deleted: usize = diesel::delete(
+                sends_otp::table
+                    .filter(sends_otp::send_uuid.eq(&self.send_uuid))
+                    .filter(sends_otp::email.eq(&self.email))
+                    .filter(sends_otp::code.eq(&self.code)),
+            )
+            .execute(conn)
+            .map_res("Error deleting send_otp")?;
+            // Another request with the same code got here first
+            if deleted == 0 {
+                err!("Send OTP already used")
+            }
+            Ok(())
         })
         .await
     }

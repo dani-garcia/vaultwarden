@@ -153,10 +153,10 @@ pub enum EventType {
 
     // Send
     SendCreatedText = 2500,
-    // SendCreatedTextWithEmailVerification = 2501, // Not supported
+    SendCreatedTextWithEmailVerification = 2501,
     SendCreatedTextWithPasswordProtection = 2502,
     SendCreatedFile = 2503,
-    // SendCreatedFileWithEmailVerification = 2504, // Not supported
+    SendCreatedFileWithEmailVerification = 2504,
     SendCreatedFileWithPasswordProtection = 2505,
     SendEditedText = 2506,
     SendEditedFile = 2507,

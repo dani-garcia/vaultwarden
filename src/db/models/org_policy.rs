@@ -326,7 +326,17 @@ impl OrgPolicy {
     }
 
     pub async fn check_user_allowed(m: &Membership, action: &str, conn: &DbConn) -> EmptyResult {
-        if m.atype < MembershipType::Admin && m.status > (MembershipStatus::Invited as i32) {
+        // Skip revoked users and invited users who haven't accepted yet
+        if m.status <= (MembershipStatus::Invited as i32) {
+            return Ok(());
+        }
+
+        // Check if the user is part of another Organization with SingleOrg activated
+        if Self::is_applicable_to_user(&m.user_uuid, OrgPolicyType::SingleOrg, Some(&m.org_uuid), conn).await {
+            err!(format!("Cannot {} because another organization policy forbids it (membership {})", action, m.uuid));
+        }
+
+        if m.atype < MembershipType::Admin {
             // Enforce TwoFactor/TwoStep login
             if let Some(p) = Self::find_by_org_and_type(&m.org_uuid, OrgPolicyType::TwoFactorAuthentication, conn).await
                 && p.enabled
@@ -337,14 +347,6 @@ impl OrgPolicy {
                 } else {
                     err!(format!("Cannot {} because 2FA is required (membership {})", action, m.uuid));
                 }
-            }
-
-            // Check if the user is part of another Organization with SingleOrg activated
-            if Self::is_applicable_to_user(&m.user_uuid, OrgPolicyType::SingleOrg, Some(&m.org_uuid), conn).await {
-                err!(format!(
-                    "Cannot {} because another organization policy forbids it (membership {})",
-                    action, m.uuid
-                ));
             }
 
             if let Some(p) = Self::find_by_org_and_type(&m.org_uuid, OrgPolicyType::SingleOrg, conn).await

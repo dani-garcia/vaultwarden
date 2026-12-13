@@ -83,9 +83,15 @@ fn send_event_type(send: &Send, text: EventType, file: EventType) -> EventType {
     }
 }
 
-/// Upstream logs which protection a new Send has. Sends with email verification are not supported.
+/// Upstream logs which protection a new Send has.
 fn send_created_event_type(send: &Send) -> EventType {
-    if send.password_hash.is_some() {
+    if send.auth_type == SendAuthType::Email as i32 {
+        send_event_type(
+            send,
+            EventType::SendCreatedTextWithEmailVerification,
+            EventType::SendCreatedFileWithEmailVerification,
+        )
+    } else if send.password_hash.is_some() {
         send_event_type(
             send,
             EventType::SendCreatedTextWithPasswordProtection,

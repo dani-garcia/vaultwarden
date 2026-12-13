@@ -45,7 +45,7 @@ async fn get_duo(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbConn) 
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
 
-    data.validate(&mut user, false, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     let (enabled, duo) = match get_user_duo_data(&user.uuid, &conn).await {
         DuoStatus::Global(_) => (true, Some(DuoData::secret())),
@@ -116,8 +116,10 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: Headers, conn: DbConn)
         let data_str = serde_json::to_string(&data_req)?;
         duo_api_request("GET", "/auth/v2/check", "", &data_req).await.map_res("Failed to validate Duo credentials")?;
         (data_req.obscure(), data_str)
-    } else {
+    } else if DuoData::global().is_some() {
         (DuoData::secret(), String::new())
+    } else {
+        err!("Duo is not configured on this server, enter the keys of your own Duo application")
     };
 
     let type_ = TwoFactorType::Duo;

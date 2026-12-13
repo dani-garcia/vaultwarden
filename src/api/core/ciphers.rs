@@ -287,6 +287,7 @@ async fn add_my_items_collection_ids(response: &mut Value, cipher: &Cipher, head
 #[serde(rename_all = "camelCase")]
 pub struct CipherData {
     // Id is optional as it is included only in bulk share
+    #[serde(alias = "Id")]
     pub id: Option<CipherId>,
     // Folder id is not included in import
     #[serde(default, deserialize_with = "deser_opt_nonempty_str")]
@@ -1442,7 +1443,9 @@ async fn put_cipher_share(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ShareSelectedCipherData {
+    #[serde(alias = "Ciphers")]
     ciphers: Vec<CipherData>,
+    #[serde(alias = "CollectionIds")]
     collection_ids: Vec<CollectionId>,
 }
 
@@ -2443,7 +2446,7 @@ async fn purge_org_vault(
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
 
-    data.validate(&mut user, true, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     match Membership::find_confirmed_by_user_and_org(&user.uuid, &organization.org_id, &conn).await {
         Some(member) if member.atype == MembershipType::Owner => {
@@ -2477,7 +2480,7 @@ async fn purge_personal_vault(
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
 
-    data.validate(&mut user, true, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     for cipher in Cipher::find_owned_by_user(&user.uuid, &conn).await {
         cipher.delete(&conn).await?;

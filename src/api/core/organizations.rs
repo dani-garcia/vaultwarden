@@ -253,7 +253,7 @@ async fn delete_organization(
     }
     let data: PasswordOrOtpData = data.into_inner();
 
-    data.validate(&mut user, true, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     match Organization::find_by_uuid(&org_id, &conn).await {
         None => err!("Organization not found"),
@@ -2835,12 +2835,6 @@ async fn enforce_single_org_policy_for_org(
             && Membership::count_accepted_confirmed_or_revoked_by_user(&member.user_uuid, &member.org_uuid, conn).await
                 > 0
         {
-            if CONFIG.mail_enabled() {
-                let org = Organization::find_by_uuid(&member.org_uuid, conn).await.unwrap();
-                let user = User::find_by_uuid(&member.user_uuid, conn).await.unwrap();
-                mail::send_single_org_removed_from_org(&user.email, &org.name).await?;
-            }
-
             log_event(
                 EventType::OrganizationUserRevokedSingleOrganizationNonCompliance,
                 &member.uuid,
@@ -2854,6 +2848,14 @@ async fn enforce_single_org_policy_for_org(
 
             member.revoke();
             member.save(conn).await?;
+
+            if CONFIG.mail_enabled() {
+                let org = Organization::find_by_uuid(&member.org_uuid, conn).await.unwrap();
+                let user = User::find_by_uuid(&member.user_uuid, conn).await.unwrap();
+                if let Err(e) = mail::send_single_org_removed_from_org(&user.email, &org.name).await {
+                    error!("Error sending the Single Organization policy removal email: {e:#?}");
+                }
+            }
         }
     }
     Ok(())
@@ -4139,7 +4141,7 @@ async fn put_reset_password_enrollment(
             master_password_hash: reset_request.master_password_hash,
             otp: reset_request.otp,
         }
-        .validate(&mut user, true, &conn)
+        .validate(&mut user, &conn)
         .await?;
     }
 
@@ -4192,7 +4194,7 @@ async fn api_key(
     let mut user = headers.user;
 
     // Validate the owner users password/otp
-    data.validate(&mut user, true, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     let org_api_key = if let Some(mut org_api_key) = OrganizationApiKey::find_by_org_uuid(org_id, &conn).await {
         if rotate {

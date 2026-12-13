@@ -22,7 +22,7 @@ pub fn routes() -> Vec<Route> {
 async fn generate_authenticator(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbConn) -> JsonResult {
     let mut user = headers.user;
 
-    data.validate(&mut user, false, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     let twofactor = TwoFactor::find_by_user_and_type(&user.uuid, TwoFactorType::Authenticator, &conn).await;
 

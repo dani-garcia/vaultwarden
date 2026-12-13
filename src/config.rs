@@ -1403,6 +1403,10 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
         err!("`PURGE_INCOMPLETE_SSO_AUTH` is not a valid cron expression")
     }
 
+    if !cfg.purge_sends_otp.is_empty() && cfg.purge_sends_otp.parse::<Schedule>().is_err() {
+        err!("`PURGE_SENDS_OTP` is not a valid cron expression")
+    }
+
     if cfg.login_ratelimit_seconds < 1 {
         err!("`LOGIN_RATELIMIT_SECONDS` must be at least 1 second");
     }

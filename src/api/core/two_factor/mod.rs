@@ -106,7 +106,7 @@ async fn get_recover(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
 
-    data.validate(&mut user, true, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     Ok(Json(json!({
         "code": user.totp_recover,
@@ -147,10 +147,6 @@ pub async fn enforce_2fa_policy(
     for member in Membership::find_by_user_and_policy(&user.uuid, OrgPolicyType::TwoFactorAuthentication, conn).await {
         // Policy only applies to non-Owner/non-Admin members who have accepted joining the org
         if member.atype < MembershipType::Admin && (accepted_too || member.has_status(MembershipStatus::Confirmed)) {
-            if CONFIG.mail_enabled() {
-                let org = Organization::find_by_uuid(&member.org_uuid, conn).await.unwrap();
-                mail::send_2fa_removed_from_org(&user.email, &org.name).await?;
-            }
             let mut member = member;
             member.revoke();
             member.save(conn).await?;
@@ -165,6 +161,13 @@ pub async fn enforce_2fa_policy(
                 conn,
             )
             .await;
+
+            if CONFIG.mail_enabled() {
+                let org = Organization::find_by_uuid(&member.org_uuid, conn).await.unwrap();
+                if let Err(e) = mail::send_2fa_removed_from_org(&user.email, &org.name).await {
+                    error!("Error sending the 2FA policy removal email: {e:#?}");
+                }
+            }
         }
     }
 
@@ -187,10 +190,6 @@ pub async fn enforce_2fa_policy_for_org(
             && member.user_uuid != *act_user_id
             && TwoFactor::find_by_user(&member.user_uuid, conn).await.is_empty()
         {
-            if CONFIG.mail_enabled() {
-                let user = User::find_by_uuid(&member.user_uuid, conn).await.unwrap();
-                mail::send_2fa_removed_from_org(&user.email, &org.name).await?;
-            }
             let mut member = member;
             member.revoke();
             member.save(conn).await?;
@@ -205,6 +204,13 @@ pub async fn enforce_2fa_policy_for_org(
                 conn,
             )
             .await;
+
+            if CONFIG.mail_enabled() {
+                let user = User::find_by_uuid(&member.user_uuid, conn).await.unwrap();
+                if let Err(e) = mail::send_2fa_removed_from_org(&user.email, &org.name).await {
+                    error!("Error sending the 2FA policy removal email: {e:#?}");
+                }
+            }
         }
     }
 

@@ -59,15 +59,8 @@ test('Change Key settings', async ({ page }) => {
     await logUser(test, page, users.user1);
 });
 
-// Before web vault 2026.10 a KDF change logged the user out, with "Please log back in." in the toast.
+// The session survives a KDF change, so log out to log in again with the new settings
 async function kdfChanged(test, page: Page) {
-    const toast = page.locator('bit-toast', { hasText: 'Encryption key settings changed' });
-    await expect(toast).toBeVisible();
-    const loggedOut = await toast.filter({ hasText: 'Please log back in' }).count() > 0;
     await utils.checkNotification(page, 'Encryption key settings changed');
-    if (loggedOut) {
-        await expect(page.getByRole('heading', { name: 'Log in' })).toBeVisible();
-    } else {
-        await utils.logout(test, page, users.user1);
-    }
+    await utils.logout(test, page, users.user1);
 }
