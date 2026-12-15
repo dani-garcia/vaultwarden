@@ -49,8 +49,9 @@ a[href$="/settings/sponsored-families"] {
 {{/if}}
 
 {{#unless webauthn_2fa_supported}}
-/* Hide the `Log in with passkey` settings when the `DOMAIN` can't use passkeys */
-app-user-layout app-password-settings app-webauthn-login-settings {
+/* Hide the `Log in with passkey` settings, and the `Passkeys` tab holding them, when the `DOMAIN` can't use passkeys */
+app-user-layout app-webauthn-login-settings,
+app-user-layout bit-tab-link:has(> a[href$="/settings/security/passkeys"]) {
   @extend %vw-hide;
 }
 {{/unless}}
@@ -58,7 +59,7 @@ app-user-layout app-password-settings app-webauthn-login-settings {
 /* Hide Log in with passkey on the login page and adding passkeys. SSO_ONLY keeps the list, so that passkeys can still
    be removed. */
 .vw-passkey-login,
-app-user-layout app-password-settings app-webauthn-login-settings > button {
+app-user-layout app-webauthn-login-settings > button {
   @extend %vw-hide;
 }
 {{/unless}}
