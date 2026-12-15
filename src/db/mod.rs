@@ -713,7 +713,7 @@ pub mod test_db {
         }
     }
 
-    const REMOVE_ACCESS_ALL: &str = "20261115140000";
+    const REMOVE_ACCESS_ALL: &str = "20261215120000";
 
     #[test]
     fn custom_role_migration_preserves_memberships_and_guards_downgrade() {
