@@ -6037,6 +6037,7 @@ dependencies = [
  "serde_cbor_2",
  "serde_json",
  "serde_repr",
+ "serde_with",
  "subtle",
  "svg-hush",
  "syslog",

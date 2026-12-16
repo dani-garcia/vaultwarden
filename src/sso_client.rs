@@ -18,6 +18,7 @@ use openidconnect::{
     http,
 };
 use regex::Regex;
+use serde_with::{DefaultOnError, DeserializeAs, Same, serde_as};
 use url::Url;
 
 use crate::{
@@ -35,9 +36,6 @@ static CLIENT_CACHE: LazyLock<moka::sync::Cache<&'static str, Client>> = LazyLoc
         .time_to_live(Duration::from_secs(u64::from(CONFIG.sso_client_cache_expiration())))
         .build()
 });
-static REFRESH_CACHE: LazyLock<moka::future::Cache<String, Result<RefreshTokenResponse, String>>> =
-    LazyLock::new(|| moka::future::Cache::builder().max_capacity(1000).time_to_live(Duration::from_secs(30)).build());
-
 /// OpenID Connect Core client.
 pub type CustomClient = openidconnect::Client<
     EmptyAdditionalClaims,
@@ -59,24 +57,33 @@ pub type CustomClient = openidconnect::Client<
     EndpointSet,
 >;
 
+#[serde_as]
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct IntrospectionMetadata {
-    // Keep extension fields untyped so invalid introspection metadata cannot break OIDC discovery.
-    #[serde(flatten)]
-    fields: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    #[serde_as(deserialize_as = "DefaultOnError")]
+    introspection_endpoint: Option<IntrospectionUrl>,
+    #[serde(default, deserialize_with = "IntrospectionMetadata::deserialize_auth_methods")]
+    introspection_endpoint_auth_methods_supported: Option<Vec<CoreClientAuthMethod>>,
 }
 
 impl AdditionalProviderMetadata for IntrospectionMetadata {}
 
 impl IntrospectionMetadata {
+    fn deserialize_auth_methods<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<CoreClientAuthMethod>>, D::Error> {
+        // An invalid advertisement is an empty list. An omitted field inherits the token endpoint auth method.
+        DefaultOnError::<Same>::deserialize_as(deserializer).map(Some)
+    }
+
     fn introspection(&self) -> Option<Introspection> {
-        let endpoint = IntrospectionUrl::new(self.fields.get("introspection_endpoint")?.as_str()?.to_owned()).ok()?;
+        let endpoint = self.introspection_endpoint.as_ref()?;
         if endpoint.url().scheme() != "https" {
             return None;
         }
 
-        let auth_type = if let Some(methods) = self.fields.get("introspection_endpoint_auth_methods_supported") {
-            let methods: Vec<CoreClientAuthMethod> = serde_json::from_value(methods.clone()).ok()?;
+        let auth_type = if let Some(methods) = &self.introspection_endpoint_auth_methods_supported {
             if methods.contains(&CoreClientAuthMethod::ClientSecretBasic) {
                 Some(AuthType::BasicAuth)
             } else if methods.contains(&CoreClientAuthMethod::ClientSecretPost) {
@@ -90,7 +97,7 @@ impl IntrospectionMetadata {
         };
 
         Some(Introspection {
-            endpoint,
+            endpoint: endpoint.clone(),
             auth_type,
         })
     }
@@ -116,14 +123,6 @@ type SsoProviderMetadata = ProviderMetadata<
     CoreResponseType,
     CoreSubjectIdentifierType,
 >;
-
-#[derive(Clone)]
-pub struct RefreshTokenResponse {
-    pub refresh_token: String,
-    pub access_token: String,
-    pub expires_in: Option<Duration>,
-    pub refresh_token_expires_at: Option<i64>,
-}
 
 #[derive(Clone)]
 pub struct Client {
@@ -396,30 +395,22 @@ impl Client {
         verifier
     }
 
-    pub async fn refresh_token_expiry(&self, refresh_token: Option<&str>) -> Option<i64> {
-        if CONFIG.sso_auth_only_not_session() {
-            return None;
-        }
-        self.refresh_token_expiry_with_client(refresh_token, &self.http_client).await
+    pub async fn introspect_refresh_token(&self, refresh_token: &str) -> Option<i64> {
+        self.introspect_refresh_token_with_client(refresh_token, &self.http_client).await
     }
 
-    async fn refresh_token_expiry_with_client<C>(&self, refresh_token: Option<&str>, http_client: &C) -> Option<i64>
+    async fn introspect_refresh_token_with_client<C>(&self, refresh_token: &str, http_client: &C) -> Option<i64>
     where
         C: for<'c> AsyncHttpClient<'c>,
     {
-        let (Some(introspection), Some(token)) = (&self.introspection, refresh_token) else {
-            return None;
-        };
-        if jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token).is_ok() {
-            return None;
-        }
+        let introspection = self.introspection.as_ref()?;
 
         let mut client = self.core_client.clone().set_introspection_url(introspection.endpoint.clone());
         if let Some(auth_type) = &introspection.auth_type {
             client = client.set_auth_type(auth_type.clone());
         }
         // The library uses AccessToken for the token parameter; RFC 7662 also supports refresh tokens.
-        let token = AccessToken::new(token.to_owned());
+        let token = AccessToken::new(refresh_token.to_owned());
         let Ok(response) =
             client.introspect(&token).set_token_type_hint("refresh_token").request_async(http_client).await
         else {
@@ -434,33 +425,15 @@ impl Client {
         response.exp().map(|exp| exp.timestamp()).filter(|exp| *exp > Utc::now().timestamp())
     }
 
-    pub async fn exchange_refresh_token(refresh_token: String) -> ApiResult<RefreshTokenResponse> {
-        let client = Self::cached().await?;
-
-        REFRESH_CACHE
-            .get_with(refresh_token.clone(), async move { client.exchange_refresh_token_impl(refresh_token).await })
-            .await
-            .map_err(Into::into)
-    }
-
-    async fn exchange_refresh_token_impl(&self, refresh_token: String) -> Result<RefreshTokenResponse, String> {
-        let rt = RefreshToken::new(refresh_token);
+    pub async fn exchange_refresh_token(&self, refresh_token: &str) -> Result<CoreTokenResponse, String> {
+        let rt = RefreshToken::new(refresh_token.to_owned());
 
         match self.core_client.exchange_refresh_token(&rt).request_async(&self.http_client).await {
             Err(err) => {
                 error!("Request to exchange_refresh_token endpoint failed: {err}");
                 Err(format!("Request to exchange_refresh_token endpoint failed: {err}"))
             }
-            Ok(token_response) => {
-                let refresh_token = token_response.refresh_token().unwrap_or(&rt).secret();
-                let refresh_token_expires_at = self.refresh_token_expiry(Some(refresh_token)).await;
-                Ok(RefreshTokenResponse {
-                    refresh_token: refresh_token.clone(),
-                    access_token: token_response.access_token().secret().clone(),
-                    expires_in: token_response.expires_in(),
-                    refresh_token_expires_at,
-                })
-            }
+            Ok(token_response) => Ok(token_response),
         }
     }
 }
@@ -574,7 +547,7 @@ mod tests {
             assert_eq!(params.get("token_type_hint").unwrap(), "refresh_token");
             ready(response(200, r#"{"active":true,"exp":4000000000}"#))
         };
-        let expires_at = client().refresh_token_expiry_with_client(Some("opaque-refresh-token"), &http_client).await;
+        let expires_at = client().introspect_refresh_token_with_client("opaque-refresh-token", &http_client).await;
         assert_eq!(expires_at, Some(4_000_000_000));
     }
 
@@ -591,13 +564,13 @@ mod tests {
         ] {
             let http_client = |_: HttpRequest| ready(response(status, body));
             assert_eq!(
-                client().refresh_token_expiry_with_client(Some("opaque"), &http_client).await,
+                client().introspect_refresh_token_with_client("opaque", &http_client).await,
                 None,
                 "status={status}, body={body}"
             );
         }
         let http_client = |_: HttpRequest| ready(Err::<HttpResponse, _>(io::Error::other("provider unavailable")));
-        assert_eq!(client().refresh_token_expiry_with_client(Some("opaque"), &http_client).await, None);
+        assert_eq!(client().introspect_refresh_token_with_client("opaque", &http_client).await, None);
     }
 
     #[tokio::test]
@@ -611,35 +584,36 @@ mod tests {
             assert_eq!(params.get("client_secret").unwrap(), "secret");
             ready(response(200, r#"{"active":true,"exp":4000000000}"#))
         };
-        assert_eq!(client.refresh_token_expiry_with_client(Some("opaque"), &http_client).await, Some(4_000_000_000));
+        assert_eq!(client.introspect_refresh_token_with_client("opaque", &http_client).await, Some(4_000_000_000));
     }
 
     #[tokio::test]
-    async fn skips_introspection_without_endpoint_or_token_and_for_jwt() {
+    async fn skips_introspection_without_endpoint() {
         let http_client = |_: HttpRequest| -> std::future::Ready<Result<HttpResponse, io::Error>> {
             panic!("Introspection should not be called");
         };
         let mut client = client();
-        assert_eq!(client.refresh_token_expiry_with_client(None, &http_client).await, None);
-        let jwt = jsonwebtoken::encode(
-            &jsonwebtoken::Header::default(),
-            &json!({"exp": 4_000_000_000_i64, "iss": "https://sso.example.com/"}),
-            &jsonwebtoken::EncodingKey::from_secret(&[0; 32]).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(client.refresh_token_expiry_with_client(Some(&jwt), &http_client).await, None);
         client.introspection = None;
-        assert_eq!(client.refresh_token_expiry_with_client(Some("opaque"), &http_client).await, None);
+        assert_eq!(client.introspect_refresh_token_with_client("opaque", &http_client).await, None);
     }
 
     #[tokio::test]
-    async fn refresh_jwt_uses_expiry_of_the_retained_provider_token() {
+    async fn refresh_jwt_uses_provider_expiry_only_on_rotation() {
         use crate::{
             auth::{self, AuthMethod, AuthTokens, TokenWrapper},
             db::models::{Device, User},
             sso,
             util::get_uuid,
         };
+
+        fn replacement_jwt() -> String {
+            jsonwebtoken::encode(
+                &jsonwebtoken::Header::default(),
+                &json!({"exp": 4_100_000_000_i64, "nbf": 1_700_000_100, "iss": "https://sso.example.com/"}),
+                &jsonwebtoken::EncodingKey::from_secret(&[0; 32]).unwrap(),
+            )
+            .unwrap()
+        }
 
         // CONFIG and the JWT signing keys are process global.
         if std::env::var_os("VAULTWARDEN_SSO_REFRESH_TEST").is_none() {
@@ -683,11 +657,26 @@ mod tests {
                         r#"{"access_token":"access","token_type":"Bearer","expires_in":3600,"refresh_token":"new-token"}"#
                     }
                     "retained-token" => r#"{"access_token":"access","token_type":"Bearer","expires_in":3600}"#,
+                    "same-token" => {
+                        r#"{"access_token":"access","token_type":"Bearer","expires_in":3600,"refresh_token":"same-token"}"#
+                    }
+                    "before-jwt" => {
+                        return response(
+                            200,
+                            &json!({
+                                "access_token": "access",
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                                "refresh_token": replacement_jwt(),
+                            })
+                            .to_string(),
+                        )
+                        .unwrap();
+                    }
                     token => panic!("Unexpected token in refresh exchange: {token}"),
                 },
                 "/introspect" => match params["token"].as_ref() {
                     "new-token" => r#"{"active":true,"exp":4000000000}"#,
-                    "retained-token" => r#"{"active":true,"exp":4100000000}"#,
                     token => panic!("Unexpected token in introspection: {token}"),
                 },
                 path => panic!("Unexpected request: {path}"),
@@ -698,14 +687,25 @@ mod tests {
 
         let user = User::new("user@example.com", None);
         let device = Device::new(get_uuid().into(), user.uuid.clone(), "Test device".to_owned(), 0);
-        for (incoming, expected, exp) in
-            [("old-token", "new-token", 4_000_000_000), ("retained-token", "retained-token", 4_100_000_000)]
-        {
+        let provider_jwt = replacement_jwt();
+        let existing_nbf = 1_700_000_000;
+        let existing_exp = 3_900_000_000;
+        for (incoming, expected, nbf, exp) in [
+            ("old-token", "new-token", None, 4_000_000_000),
+            ("retained-token", "retained-token", Some(existing_nbf), existing_exp),
+            ("same-token", "same-token", Some(existing_nbf), existing_exp),
+            ("before-jwt", provider_jwt.as_str(), Some(1_700_000_100), 4_100_000_000),
+        ] {
             let mut claims = AuthTokens::new(&device, &user, AuthMethod::Sso, None).refresh_claims;
             claims.token = Some(TokenWrapper::Refresh(incoming.to_owned()));
+            claims.nbf = existing_nbf;
+            claims.exp = existing_exp;
             let tokens = sso::exchange_refresh_token(&device, &user, None, claims).await.unwrap();
             let claims = auth::decode_refresh(&tokens.refresh_token()).unwrap();
             assert_eq!(claims.exp, exp);
+            if let Some(nbf) = nbf {
+                assert_eq!(claims.nbf, nbf);
+            }
             assert!(matches!(claims.token, Some(TokenWrapper::Refresh(token)) if token == expected));
         }
     }

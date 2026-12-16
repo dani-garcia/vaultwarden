@@ -2,6 +2,7 @@ use std::{sync::LazyLock, time::Duration};
 
 use chrono::Utc;
 use derive_more::{AsRef, Deref, Display, From, Into};
+use openidconnect::OAuth2TokenResponse;
 use url::Url;
 
 use crate::{
@@ -22,6 +23,32 @@ static SSO_JWT_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|sso", CON
 
 pub static SSO_AUTH_EXPIRATION: LazyLock<chrono::Duration> =
     LazyLock::new(|| chrono::TimeDelta::try_minutes(10).unwrap());
+
+static REFRESH_CACHE: LazyLock<moka::future::Cache<String, Result<RefreshTokenResponse, String>>> =
+    LazyLock::new(|| moka::future::Cache::builder().max_capacity(1000).time_to_live(Duration::from_secs(30)).build());
+
+#[derive(Clone)]
+struct RefreshTokenResponse {
+    access_token: String,
+    expires_in: Option<Duration>,
+    replacement: Option<SsoRefreshToken>,
+}
+
+#[derive(Clone)]
+struct SsoRefreshToken {
+    token: String,
+    lifetime: RefreshTokenLifetime,
+}
+
+#[derive(Clone)]
+enum RefreshTokenLifetime {
+    Jwt(BasicTokenClaims),
+    Opaque(Option<i64>),
+    Preserved {
+        nbf: i64,
+        exp: i64,
+    },
+}
 
 #[derive(
     Clone,
@@ -250,8 +277,6 @@ pub async fn exchange_code(
     client_verifier: OIDCCodeVerifier,
     conn: &DbConn,
 ) -> ApiResult<(SsoAuth, OIDCAuthenticatedUser)> {
-    use openidconnect::OAuth2TokenResponse;
-
     let Some(mut sso_auth) = SsoAuth::find_by_code(code, conn).await else {
         err!("Invalid code cannot retrieve sso auth")
     };
@@ -297,12 +322,20 @@ pub async fn exchange_code(
     if refresh_token.is_none() && CONFIG.sso_scopes_vec().contains(&"offline_access".to_owned()) {
         error!("Scope offline_access is present but response contain no refresh_token");
     }
+    let refresh_token_expires_at = if let Some(token) = refresh_token
+        && !CONFIG.sso_auth_only_not_session()
+        && jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token).is_err()
+    {
+        client.introspect_refresh_token(token).await
+    } else {
+        None
+    };
 
     let identifier = OIDCIdentifier::new(id_claims.issuer(), id_claims.subject());
 
     let authenticated_user = OIDCAuthenticatedUser {
         refresh_token: refresh_token.cloned(),
-        refresh_token_expires_at: client.refresh_token_expiry(refresh_token.map(String::as_str)).await,
+        refresh_token_expires_at,
         access_token: token_response.access_token().secret().clone(),
         expires_in: token_response.expires_in(),
         identifier: identifier.clone(),
@@ -358,26 +391,32 @@ pub async fn redeem(
         let access_claims =
             auth::LoginJwtClaims::new(device, user, ap_nbf, ap_exp, AuthMethod::Sso.scope_vec(), client_id, now);
 
-        create_auth_tokens_impl(
-            device,
-            auth_user.refresh_token,
-            access_claims,
-            auth_user.access_token,
-            auth_user.refresh_token_expires_at,
-        )
+        let refresh_token = auth_user.refresh_token.map(|token| {
+            let lifetime = match auth_user.refresh_token_expires_at {
+                Some(exp) => RefreshTokenLifetime::Opaque(Some(exp)),
+                None => match decode_token_claims("refresh_token", &token) {
+                    Ok(claims) => RefreshTokenLifetime::Jwt(claims),
+                    Err(_) => RefreshTokenLifetime::Opaque(None),
+                },
+            };
+            SsoRefreshToken {
+                token,
+                lifetime,
+            }
+        });
+        create_auth_tokens_impl(device, refresh_token, access_claims, auth_user.access_token)
     }
 }
 
 // We always return a refresh_token (with no refresh_token some secrets are not displayed in the web front).
 // If there is no SSO refresh_token, we keep the access_token to be able to call user_info to check for validity
-pub fn create_auth_tokens(
+fn create_auth_tokens(
     device: &Device,
     user: &User,
     client_id: Option<String>,
-    refresh_token: Option<String>,
+    refresh_token: SsoRefreshToken,
     access_token: String,
     expires_in: Option<Duration>,
-    refresh_token_expires_at: Option<i64>,
 ) -> ApiResult<AuthTokens> {
     if CONFIG.sso_auth_only_not_session() {
         Ok(AuthTokens::new(device, user, AuthMethod::Sso, client_id))
@@ -393,33 +432,37 @@ pub fn create_auth_tokens(
         let access_claims =
             auth::LoginJwtClaims::new(device, user, ap_nbf, ap_exp, AuthMethod::Sso.scope_vec(), client_id, now);
 
-        create_auth_tokens_impl(device, refresh_token, access_claims, access_token, refresh_token_expires_at)
+        create_auth_tokens_impl(device, Some(refresh_token), access_claims, access_token)
     }
 }
 
 fn create_auth_tokens_impl(
     device: &Device,
-    refresh_token: Option<String>,
+    refresh_token: Option<SsoRefreshToken>,
     access_claims: auth::LoginJwtClaims,
     access_token: String,
-    refresh_token_expires_at: Option<i64>,
 ) -> ApiResult<AuthTokens> {
-    let (nbf, exp, token) = if let Some(rt) = refresh_token {
-        match decode_token_claims("refresh_token", &rt) {
-            Err(_) => {
+    let (nbf, exp, token) = if let Some(refresh_token) = refresh_token {
+        let (nbf, exp) = match refresh_token.lifetime {
+            RefreshTokenLifetime::Opaque(expires_at) => {
                 let time_now = Utc::now();
-                let exp = refresh_token_expires_at.unwrap_or_else(|| (time_now + DEFAULT_REFRESH_VALIDITY).timestamp());
+                let exp = expires_at.unwrap_or_else(|| (time_now + DEFAULT_REFRESH_VALIDITY).timestamp());
                 if exp <= time_now.timestamp() {
                     err_silent!("SSO refresh token has expired");
                 }
                 debug!("Non jwt refresh_token (expiration set to {exp})");
-                (time_now.timestamp(), exp, TokenWrapper::Refresh(rt))
+                (time_now.timestamp(), exp)
             }
-            Ok(refresh_payload) => {
+            RefreshTokenLifetime::Jwt(refresh_payload) => {
                 debug!("Refresh_payload: {refresh_payload:?}");
-                (refresh_payload.nbf(), refresh_payload.exp, TokenWrapper::Refresh(rt))
+                (refresh_payload.nbf(), refresh_payload.exp)
             }
-        }
+            RefreshTokenLifetime::Preserved {
+                nbf,
+                exp,
+            } => (nbf, exp),
+        };
+        (nbf, exp, TokenWrapper::Refresh(refresh_token.token))
     } else {
         debug!("No refresh_token present");
         (access_claims.nbf, access_claims.exp, TokenWrapper::Access(access_token))
@@ -440,6 +483,29 @@ fn create_auth_tokens_impl(
     })
 }
 
+async fn exchange_provider_refresh_token(client: &Client, refresh_token: &str) -> Result<RefreshTokenResponse, String> {
+    let response = client.exchange_refresh_token(refresh_token).await?;
+    let new_token = response.refresh_token().map(openidconnect::RefreshToken::secret);
+    let replacement = if let Some(token) = new_token.filter(|token| token.as_str() != refresh_token) {
+        let lifetime = match decode_token_claims("refresh_token", token) {
+            Ok(claims) => RefreshTokenLifetime::Jwt(claims),
+            Err(_) => RefreshTokenLifetime::Opaque(client.introspect_refresh_token(token).await),
+        };
+        Some(SsoRefreshToken {
+            token: token.clone(),
+            lifetime,
+        })
+    } else {
+        None
+    };
+
+    Ok(RefreshTokenResponse {
+        access_token: response.access_token().secret().clone(),
+        expires_in: response.expires_in(),
+        replacement,
+    })
+}
+
 // This endpoint is called in two case
 //  - the session is close to expiration we will try to extend it
 //  - the user is going to make an action and we check that the session is still valid
@@ -452,17 +518,19 @@ pub async fn exchange_refresh_token(
     let exp = refresh_claims.exp;
     match refresh_claims.token {
         Some(TokenWrapper::Refresh(refresh_token)) => {
-            let response = Client::exchange_refresh_token(refresh_token).await?;
+            let client = Client::cached().await?;
+            let response = REFRESH_CACHE
+                .get_with(refresh_token.clone(), exchange_provider_refresh_token(&client, &refresh_token))
+                .await?;
+            let refresh_token = response.replacement.unwrap_or(SsoRefreshToken {
+                token: refresh_token,
+                lifetime: RefreshTokenLifetime::Preserved {
+                    nbf: refresh_claims.nbf,
+                    exp,
+                },
+            });
 
-            create_auth_tokens(
-                device,
-                user,
-                client_id,
-                Some(response.refresh_token),
-                response.access_token,
-                response.expires_in,
-                response.refresh_token_expires_at,
-            )
+            create_auth_tokens(device, user, client_id, refresh_token, response.access_token, response.expires_in)
         }
         Some(TokenWrapper::Access(access_token)) => {
             let now = Utc::now();
@@ -484,7 +552,7 @@ pub async fn exchange_refresh_token(
                 now,
             );
 
-            create_auth_tokens_impl(device, None, access_claims, access_token, None)
+            create_auth_tokens_impl(device, None, access_claims, access_token)
         }
         None => err!("No token present while in SSO"),
     }
