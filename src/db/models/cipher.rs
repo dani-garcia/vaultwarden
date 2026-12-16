@@ -602,6 +602,17 @@ impl Cipher {
         }
     }
 
+    /// Saves the cipher and its changed `attachments` in one transaction, so a failed write keeps the old keys of both.
+    pub async fn save_with_attachments(&mut self, attachments: &[Attachment], conn: &DbConn) -> EmptyResult {
+        conn.transaction(async || {
+            for attachment in attachments {
+                attachment.save(conn).await?;
+            }
+            self.save(conn).await
+        })
+        .await
+    }
+
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
         self.update_users_revision(conn).await;
 
