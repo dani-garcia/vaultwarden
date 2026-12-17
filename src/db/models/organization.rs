@@ -50,6 +50,11 @@ pub struct Organization {
     pub billing_email: String,
     pub private_key: Option<String>,
     pub public_key: Option<String>,
+    /// The id of the organization key, which organizations aren't created with. An Owner or Admin client reports it.
+    /// Only dedicated updates write it (`set_key_id_if_absent` for now). `save` leaves it alone, so a copy read earlier
+    /// can't put an older id back.
+    #[diesel(skip_update)]
+    pub key_id: Option<KeyId>,
 }
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset)]
@@ -85,6 +90,18 @@ pub struct Membership {
 
     /// The user's v2 upgrade token, for the org to unwrap the v2 user key after an upgrade. Opaque to us.
     pub v2_upgrade_token: Option<String>,
+}
+
+impl Membership {
+    #[inline(always)]
+    pub fn is_admin(&self) -> bool {
+        self.atype == MembershipType::Admin as i32
+    }
+
+    #[inline(always)]
+    pub fn is_owner(&self) -> bool {
+        self.atype == MembershipType::Owner as i32
+    }
 }
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset)]
@@ -382,6 +399,7 @@ impl Organization {
             billing_email,
             private_key,
             public_key,
+            key_id: None,
         }
     }
     // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/AdminConsole/Models/Response/Organizations/OrganizationResponseModel.cs
@@ -448,6 +466,13 @@ impl Organization {
 // It should also provide enough room for 100+ types, which i doubt will ever happen.
 const ACTIVATE_REVOKE_DIFF: i32 = 128;
 
+const ACCEPTED_INVITATION_STATUSES: [i32; 4] = [
+    MembershipStatus::Accepted as i32,
+    MembershipStatus::Confirmed as i32,
+    MembershipStatus::Accepted as i32 - ACTIVATE_REVOKE_DIFF,
+    MembershipStatus::Confirmed as i32 - ACTIVATE_REVOKE_DIFF,
+];
+
 impl Membership {
     pub fn new(user_uuid: UserId, org_uuid: OrganizationId, invited_by_email: Option<String>) -> Self {
         Self {
@@ -507,6 +532,33 @@ impl Membership {
             self.access_all = false;
         }
         self.atype = new_type as i32;
+    }
+
+    /// The caller logs the event and saves the member.
+    pub async fn change_type(
+        &mut self,
+        new_type: MembershipType,
+        manages_all_collections: bool,
+        custom_permissions: Option<&HashSet<CustomPermission>>,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        if self.has_type(MembershipType::Owner)
+            && new_type != MembershipType::Owner
+            && self.has_status(MembershipStatus::Confirmed)
+            && Self::count_confirmed_by_org_and_type(&self.org_uuid, MembershipType::Owner, conn).await <= 1
+        {
+            err!("Can't change the type of the last owner")
+        }
+
+        self.set_type(new_type);
+        self.access_all =
+            new_type >= MembershipType::Admin || (new_type == MembershipType::Manager && manages_all_collections);
+        if let Some(permissions) = custom_permissions.filter(|_| new_type == MembershipType::Custom) {
+            self.set_custom_permissions(permissions);
+        }
+
+        // After the role change, since Owners and Admins are exempt
+        OrgPolicy::check_user_allowed(self, "modify", conn).await
     }
 
     /// Grant this Custom member exactly `permissions` out of those this version enforces. A stored grant of a
@@ -643,6 +695,11 @@ impl Membership {
         self.status
     }
 
+    /// Revoked members count too.
+    pub fn has_accepted_invitation(&self) -> bool {
+        ACCEPTED_INVITATION_STATUSES.contains(&self.status)
+    }
+
     pub fn set_external_id(&mut self, external_id: Option<String>) -> bool {
         // Check if external id is empty. We don't want to have empty strings in the database
         let external_id = external_id.filter(|e| !e.trim().is_empty());
@@ -735,46 +792,26 @@ impl Organization {
         conn.run(move |conn| organizations::table.filter(organizations::uuid.eq(uuid)).first::<Self>(conn).ok()).await
     }
 
+    /// Records the organization key id, only while none is recorded. Returns whether it did.
+    pub async fn set_key_id_if_absent(uuid: &OrganizationId, key_id: &KeyId, conn: &DbConn) -> Result<bool, Error> {
+        conn.run(move |conn| {
+            diesel::update(organizations::table)
+                .filter(organizations::uuid.eq(uuid))
+                .filter(organizations::key_id.is_null())
+                .set(organizations::key_id.eq(key_id))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error setting the organization key id")
+        })
+        .await
+    }
+
     pub async fn find_by_name(name: &str, conn: &DbConn) -> Option<Self> {
         conn.run(move |conn| organizations::table.filter(organizations::name.eq(name)).first::<Self>(conn).ok()).await
     }
 
     pub async fn get_all(conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| organizations::table.load::<Self>(conn).expect("Error loading organizations")).await
-    }
-
-    pub async fn find_main_org_user_email(user_email: &str, conn: &DbConn) -> Option<Self> {
-        let lower_mail = user_email.to_lowercase();
-
-        conn.run(move |conn| {
-            organizations::table
-                .inner_join(users_organizations::table.on(users_organizations::org_uuid.eq(organizations::uuid)))
-                .inner_join(users::table.on(users::uuid.eq(users_organizations::user_uuid)))
-                .filter(users::email.eq(lower_mail))
-                .filter(users_organizations::status.ne(MembershipStatus::Revoked as i32))
-                .order(users_organizations::atype.asc())
-                .select(organizations::all_columns)
-                .first::<Self>(conn)
-                .ok()
-        })
-        .await
-    }
-
-    pub async fn find_org_user_email(user_email: &str, conn: &DbConn) -> Vec<Self> {
-        let lower_mail = user_email.to_lowercase();
-
-        conn.run(move |conn| {
-            organizations::table
-                .inner_join(users_organizations::table.on(users_organizations::org_uuid.eq(organizations::uuid)))
-                .inner_join(users::table.on(users::uuid.eq(users_organizations::user_uuid)))
-                .filter(users::email.eq(lower_mail))
-                .filter(users_organizations::status.ne(MembershipStatus::Revoked as i32))
-                .order(users_organizations::atype.asc())
-                .select(organizations::all_columns)
-                .load::<Self>(conn)
-                .expect("Error loading user orgs")
-        })
-        .await
     }
 }
 
@@ -807,6 +844,7 @@ impl Membership {
             "useApi": true,
             "selfHost": true,
             "hasPublicAndPrivateKeys": org.private_key.is_some() && org.public_key.is_some(),
+            "organizationKeyId": org.key_id,
             "resetPasswordEnrolled": self.reset_password_key.is_some(),
             "useResetPassword": CONFIG.mail_enabled(),
             "ssoBound": false, // Not supported
@@ -1299,17 +1337,11 @@ impl Membership {
         excluded_org: &OrganizationId,
         conn: &DbConn,
     ) -> i64 {
-        let statuses = [
-            MembershipStatus::Accepted as i32,
-            MembershipStatus::Confirmed as i32,
-            MembershipStatus::Accepted as i32 - ACTIVATE_REVOKE_DIFF,
-            MembershipStatus::Confirmed as i32 - ACTIVATE_REVOKE_DIFF,
-        ];
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::user_uuid.eq(user_uuid))
                 .filter(users_organizations::org_uuid.ne(excluded_org))
-                .filter(users_organizations::status.eq_any(statuses))
+                .filter(users_organizations::status.eq_any(ACCEPTED_INVITATION_STATUSES))
                 .count()
                 .first::<i64>(conn)
                 .unwrap_or(0)
@@ -1374,8 +1406,9 @@ impl Membership {
     pub const MAX_V2_UPGRADES: i64 = 100;
 
     /// The next page of memberships of this organization whose account recovery key the admin still has to re-wrap
-    /// with the member's V2 user key: enrolled, carrying an upgrade token, of a user with a key id (the re-wrapped key
-    /// is checked against it), and Owners only for an Owner. Ordered by id, after `after`, at most `MAX_V2_UPGRADES`.
+    /// with the member's V2 user key: accepted, enrolled, carrying an upgrade token, of a user with a key id (the
+    /// re-wrapped key is checked against it), and Owners only for an Owner. Ordered by id, after `after`, at most
+    /// `MAX_V2_UPGRADES`.
     pub async fn find_pending_v2_upgrades(
         org_uuid: &OrganizationId,
         include_owners: bool,
@@ -1386,6 +1419,7 @@ impl Membership {
             let mut query = users_organizations::table
                 .inner_join(users::table)
                 .filter(users_organizations::org_uuid.eq(org_uuid))
+                .filter(users_organizations::status.eq_any(ACCEPTED_INVITATION_STATUSES))
                 .filter(users_organizations::v2_upgrade_token.is_not_null())
                 .filter(users_organizations::reset_password_key.is_not_null())
                 .filter(users::key_id.is_not_null())
@@ -1623,7 +1657,7 @@ impl Membership {
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::user_uuid.eq(user_uuid))
-                .filter(users_organizations::status.ne(MembershipStatus::Revoked as i32))
+                .filter(users_organizations::status.ge(MembershipStatus::Invited as i32))
                 .order(users_organizations::atype.asc())
                 .first::<Self>(conn)
                 .ok()

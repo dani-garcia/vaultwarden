@@ -72,8 +72,36 @@ pub struct SendOptionsPolicyData {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResetPasswordDataModel {
-    #[serde(rename = "autoEnrollEnabled", alias = "AutoEnrollEnabled")]
+    #[serde(default, rename = "autoEnrollEnabled", alias = "AutoEnrollEnabled")]
     pub auto_enroll_enabled: bool,
+}
+
+// https://github.com/bitwarden/server/blob/341acc9d3d8988cec8fe05debfa6d557cf5ab749/src/Core/AdminConsole/Models/Data/Organizations/Policies/MasterPasswordPolicyData.cs#L5-L29
+// Only to check the data when it is saved: logins merge the policies with `api::MasterPasswordPolicy`.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(dead_code, reason = "The flags are only parsed, to refuse a wrong type")]
+pub struct MasterPasswordPolicyData {
+    min_complexity: Option<i32>,
+    min_length: Option<i32>,
+    require_lower: Option<bool>,
+    require_upper: Option<bool>,
+    require_numbers: Option<bool>,
+    require_special: Option<bool>,
+    enforce_on_login: Option<bool>,
+}
+
+impl MasterPasswordPolicyData {
+    pub fn range_errors(&self) -> Vec<&'static str> {
+        let mut errors = Vec::new();
+        if self.min_complexity.is_some_and(|complexity| !(0..=4).contains(&complexity)) {
+            errors.push("The field MinComplexity must be between 0 and 4.");
+        }
+        if self.min_length.is_some_and(|length| !(12..=128).contains(&length)) {
+            errors.push("The field MinLength must be between 12 and 128.");
+        }
+        errors
+    }
 }
 
 // https://github.com/bitwarden/server/blob/13bc813de8e715a71d3410f1e584e87ccdf76025/src/Core/AdminConsole/Models/Data/Organizations/Policies/FillAssistPolicyData.cs
@@ -298,7 +326,17 @@ impl OrgPolicy {
     }
 
     pub async fn check_user_allowed(m: &Membership, action: &str, conn: &DbConn) -> EmptyResult {
-        if m.atype < MembershipType::Admin && m.status > (MembershipStatus::Invited as i32) {
+        // Skip revoked users and invited users who haven't accepted yet
+        if m.status <= (MembershipStatus::Invited as i32) {
+            return Ok(());
+        }
+
+        // Check if the user is part of another Organization with SingleOrg activated
+        if Self::is_applicable_to_user(&m.user_uuid, OrgPolicyType::SingleOrg, Some(&m.org_uuid), conn).await {
+            err!(format!("Cannot {} because another organization policy forbids it (membership {})", action, m.uuid));
+        }
+
+        if m.atype < MembershipType::Admin {
             // Enforce TwoFactor/TwoStep login
             if let Some(p) = Self::find_by_org_and_type(&m.org_uuid, OrgPolicyType::TwoFactorAuthentication, conn).await
                 && p.enabled
@@ -309,14 +347,6 @@ impl OrgPolicy {
                 } else {
                     err!(format!("Cannot {} because 2FA is required (membership {})", action, m.uuid));
                 }
-            }
-
-            // Check if the user is part of another Organization with SingleOrg activated
-            if Self::is_applicable_to_user(&m.user_uuid, OrgPolicyType::SingleOrg, Some(&m.org_uuid), conn).await {
-                err!(format!(
-                    "Cannot {} because another organization policy forbids it (membership {})",
-                    action, m.uuid
-                ));
             }
 
             if let Some(p) = Self::find_by_org_and_type(&m.org_uuid, OrgPolicyType::SingleOrg, conn).await

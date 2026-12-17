@@ -124,7 +124,7 @@ async fn generate_yubikey(data: Json<PasswordOrOtpData>, headers: Headers, conn:
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
 
-    data.validate(&mut user, false, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     let user_id = &user.uuid;
 

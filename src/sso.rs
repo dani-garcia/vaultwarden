@@ -14,6 +14,7 @@ use crate::{
         DbConn,
         models::{Device, OIDCAuthenticatedUser, SsoAuth, SsoUser, User},
     },
+    error::Error,
     sso_client::Client,
 };
 
@@ -24,8 +25,10 @@ static SSO_JWT_ISSUER: LazyLock<String> = LazyLock::new(|| format!("{}|sso", CON
 pub static SSO_AUTH_EXPIRATION: LazyLock<chrono::Duration> =
     LazyLock::new(|| chrono::TimeDelta::try_minutes(10).unwrap());
 
-static REFRESH_CACHE: LazyLock<moka::future::Cache<String, Result<RefreshTokenResponse, String>>> =
+static REFRESH_CACHE: LazyLock<moka::future::Cache<String, RefreshResult>> =
     LazyLock::new(|| moka::future::Cache::builder().max_capacity(1000).time_to_live(Duration::from_secs(30)).build());
+
+type RefreshResult = Result<RefreshTokenResponse, (u16, String)>;
 
 #[derive(Clone)]
 struct RefreshTokenResponse {
@@ -307,7 +310,7 @@ pub async fn exchange_code(
     let (token_response, id_claims) = client.exchange_code(code, client_verifier, &sso_auth).await?;
 
     let user_info =
-        client.user_info(token_response.access_token().to_owned(), Some(id_claims.subject().clone())).await?;
+        client.login_user_info(token_response.access_token().to_owned(), id_claims.subject().clone()).await?;
 
     let email = match id_claims.email().or_else(|| user_info.email()) {
         None => err!("Neither id token nor userinfo contained an email"),
@@ -483,7 +486,7 @@ fn create_auth_tokens_impl(
     })
 }
 
-async fn exchange_provider_refresh_token(client: &Client, refresh_token: &str) -> Result<RefreshTokenResponse, String> {
+async fn exchange_provider_refresh_token(client: &Client, refresh_token: &str) -> RefreshResult {
     let response = client.exchange_refresh_token(refresh_token).await?;
     let new_token = response.refresh_token().map(openidconnect::RefreshToken::secret);
     let replacement = if let Some(token) = new_token.filter(|token| token.as_str() != refresh_token) {
@@ -521,7 +524,8 @@ pub async fn exchange_refresh_token(
             let client = Client::cached().await?;
             let response = REFRESH_CACHE
                 .get_with(refresh_token.clone(), exchange_provider_refresh_token(&client, &refresh_token))
-                .await?;
+                .await
+                .map_err(|(code, msg)| Error::new_msg(msg).with_code(code))?;
             let refresh_token = response.replacement.unwrap_or(SsoRefreshToken {
                 token: refresh_token,
                 lifetime: RefreshTokenLifetime::Preserved {

@@ -120,7 +120,7 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
             let tokens = auth::SendTokens::generate_tokens(
                 data.send_id.as_ref().unwrap(),
                 data.password_hash_b64,
-                data.email.map(|e| e.to_lowercase()),
+                data.email.map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty()),
                 data.otp,
                 &client_header.ip,
                 &conn,
@@ -154,6 +154,15 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
     login_result
 }
 
+// Clients log out on 400 invalid_grant, so a provider outage keeps its 5xx code.
+// The provider details only go to the log, the client gets a generic message.
+fn refresh_failed(err: &crate::error::Error) -> JsonResult {
+    if err.is_server_error() {
+        err_code!("Unable to refresh login credentials, try again later", err.message(), err.get_code())
+    }
+    err_json!(json!({"error": "invalid_grant"}), format!("Unable to refresh login credentials: {}", err.message()))
+}
+
 async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonResult {
     // When a refresh token is invalid or missing we need to respond with an HTTP BadRequest (400)
     // It also needs to return a json which holds at least a key `error` with the value `invalid_grant`
@@ -171,12 +180,7 @@ async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonR
     // ---
     // let members = Membership::find_confirmed_by_user(&user.uuid, conn).await;
     match auth::refresh_tokens(ip, &refresh_token, data.client_id, conn).await {
-        Err(err) => {
-            err_json!(
-                json!({"error": "invalid_grant"}),
-                format!("Unable to refresh login credentials: {}", err.message())
-            )
-        }
+        Err(err) => refresh_failed(&err),
         Ok((mut device, auth_tokens)) => {
             // Save to update `device.updated_at` to track usage and toggle new status
             device.save(true, conn).await?;
@@ -394,7 +398,7 @@ async fn sso_login(
     // We passed 2FA get auth tokens
     let auth_tokens = sso::redeem(&device, &user, data.client_id, sso_user, sso_auth, user_infos, conn).await?;
 
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip).await
+    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip, true).await
 }
 
 async fn password_login(
@@ -512,7 +516,7 @@ async fn password_login(
 
     let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Password, data.client_id);
 
-    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip).await
+    authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip, false).await
 }
 
 /// Ref: <https://github.com/bitwarden/server/blob/341acc9d3d8988cec8fe05debfa6d557cf5ab749/src/Identity/IdentityServer/RequestValidators/TwoFactorAuthenticationValidator.cs#L50-L53>
@@ -574,7 +578,7 @@ async fn passkey_login(
     }
 
     let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Webauthn, data.client_id);
-    let mut result = authenticated_response(&user, &mut device, auth_tokens, None, conn, ip).await?;
+    let mut result = authenticated_response(&user, &mut device, auth_tokens, None, conn, ip, false).await?;
     if let Some(prf_option) = credential.to_login_prf_option() {
         result.0["UserDecryptionOptions"]["WebAuthnPrfOption"] = prf_option;
     }
@@ -706,6 +710,7 @@ async fn authenticated_response(
     twofactor_token: Option<String>,
     conn: &DbConn,
     ip: &ClientIp,
+    sso_login: bool,
 ) -> JsonResult {
     if CONFIG.mail_enabled() && device.is_new() {
         let now = Utc::now().naive_utc();
@@ -727,24 +732,8 @@ async fn authenticated_response(
 
     let master_password_policy = identity_master_password_policy(user, conn).await;
 
-    let has_master_password = !user.password_hash.is_empty();
-    let master_password_unlock = if has_master_password {
-        json!({
-            "Kdf": {
-                "KdfType": user.client_kdf_type,
-                "Iterations": user.client_kdf_iter,
-                "Memory": user.client_kdf_memory,
-                "Parallelism": user.client_kdf_parallelism
-            },
-            // This field is named inconsistently and will be removed and replaced by the "wrapped" variant in the apps.
-            // https://github.com/bitwarden/android/blob/release/2025.12-rc41/network/src/main/kotlin/com/bitwarden/network/model/MasterPasswordUnlockDataJson.kt#L22-L26
-            "MasterKeyEncryptedUserKey": user.akey,
-            "MasterKeyWrappedUserKey": user.akey,
-            "Salt": user.master_password_salt()
-        })
-    } else {
-        Value::Null
-    };
+    let user_decryption_options =
+        super::user_decryption::build_token_user_decryption_options(user, device, sso_login, conn).await;
 
     let account_keys = user.account_keys_json(conn).await;
 
@@ -762,11 +751,7 @@ async fn authenticated_response(
         "MasterPasswordPolicy": master_password_policy,
         "scope": auth_tokens.scope(),
         "AccountKeys": account_keys,
-        "UserDecryptionOptions": {
-            "HasMasterPassword": has_master_password,
-            "MasterPasswordUnlock": master_password_unlock,
-            "Object": "userDecryptionOptions"
-        },
+        "UserDecryptionOptions": user_decryption_options,
     });
 
     if !user.akey.is_empty() {
@@ -871,24 +856,8 @@ async fn user_api_key_login(
 
     info!("User {} logged in successfully via API key. IP: {}", user.email, ip.ip);
 
-    let has_master_password = !user.password_hash.is_empty();
-    let master_password_unlock = if has_master_password {
-        json!({
-            "Kdf": {
-                "KdfType": user.client_kdf_type,
-                "Iterations": user.client_kdf_iter,
-                "Memory": user.client_kdf_memory,
-                "Parallelism": user.client_kdf_parallelism
-            },
-            // This field is named inconsistently and will be removed and replaced by the "wrapped" variant in the apps.
-            // https://github.com/bitwarden/android/blob/release/2025.12-rc41/network/src/main/kotlin/com/bitwarden/network/model/MasterPasswordUnlockDataJson.kt#L22-L26
-            "MasterKeyEncryptedUserKey": user.akey,
-            "MasterKeyWrappedUserKey": user.akey,
-            "Salt": user.master_password_salt()
-        })
-    } else {
-        Value::Null
-    };
+    let user_decryption_options =
+        super::user_decryption::build_token_user_decryption_options(&user, &device, false, conn).await;
 
     let account_keys = user.account_keys_json(conn).await;
 
@@ -908,11 +877,7 @@ async fn user_api_key_login(
         "ForcePasswordReset": false,
         "scope": AuthMethod::UserApiKey.scope(),
         "AccountKeys": account_keys,
-        "UserDecryptionOptions": {
-            "HasMasterPassword": has_master_password,
-            "MasterPasswordUnlock": master_password_unlock,
-            "Object": "userDecryptionOptions"
-        },
+        "UserDecryptionOptions": user_decryption_options,
     });
 
     Ok(Json(result))
@@ -1563,5 +1528,17 @@ mod tests {
         );
         assert_eq!(client_version_error(true, Some(&version("2026.10.2")), DeviceType::Uwp as i32), None);
         assert_eq!(client_version_error(true, Some(&version("2026.11.0")), desktop), None);
+    }
+
+    #[test]
+    fn test_refresh_failed() {
+        let outage = refresh_failed(&crate::error::Error::new_msg("provider detail").with_code(503)).err().unwrap();
+        assert_eq!(outage.get_code(), 503);
+        assert!(outage.to_string().contains("try again later"));
+        assert!(!outage.to_string().contains("provider detail"));
+
+        let rejected = refresh_failed(&crate::error::Error::new_msg("provider detail")).err().unwrap();
+        assert_eq!(rejected.get_code(), 400);
+        assert!(rejected.to_string().contains("invalid_grant"));
     }
 }

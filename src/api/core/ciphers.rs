@@ -24,7 +24,7 @@ use crate::{
             Archive, Attachment, AttachmentId, Cipher, CipherAccessScope, CipherId, Collection, CollectionCipher,
             CollectionGroup, CollectionId, CollectionUser, CustomPermission, EventType, Favorite, Folder, FolderCipher,
             FolderId, Group, KeyId, Membership, MembershipType, OrgPolicy, OrgPolicyType, OrganizationId, RepromptType,
-            Send, User, UserId, is_data_blob_encrypted,
+            Send, User, UserId, access_rank, is_data_blob_encrypted,
         },
     },
     util::{NumberOrString, deser_opt_nonempty_str, save_temp_file},
@@ -177,39 +177,7 @@ async fn sync(data: SyncData, headers: Headers, client_version: Option<ClientVer
         api::core::get_eq_domains(&headers, true).into_inner()
     };
 
-    // This is very similar to the userDecryptionOptions sent in connect/token,
-    // but as of 2025-12-19 they're both using different casing conventions.
-    let has_master_password = !headers.user.password_hash.is_empty();
-    let master_password_unlock = if has_master_password {
-        json!({
-            "kdf": {
-                "kdfType": headers.user.client_kdf_type,
-                "iterations": headers.user.client_kdf_iter,
-                "memory": headers.user.client_kdf_memory,
-                "parallelism": headers.user.client_kdf_parallelism
-            },
-            // This field is named inconsistently and will be removed and replaced by the "wrapped" variant in the apps.
-            // https://github.com/bitwarden/android/blob/release/2025.12-rc41/network/src/main/kotlin/com/bitwarden/network/model/MasterPasswordUnlockDataJson.kt#L22-L26
-            "masterKeyEncryptedUserKey": headers.user.akey,
-            "masterKeyWrappedUserKey": headers.user.akey,
-            "salt": headers.user.master_password_salt(),
-            "containedKeyId": headers.user.key_id,
-        })
-    } else {
-        Value::Null
-    };
-
-    // Upstream omits these when unset rather than sending null
-    let mut user_decryption = json!({ "masterPasswordUnlock": master_password_unlock });
-    if let Some(key_id) = &headers.user.key_id {
-        user_decryption["userKeyId"] = json!(key_id);
-    }
-    if let Some(v2_upgrade_token) = headers.user.v2_upgrade_token_json() {
-        user_decryption["v2UpgradeToken"] = v2_upgrade_token;
-    }
-    if let Some(prf_options) = super::webauthn_login::sync_prf_options(&headers.user.uuid, &conn).await {
-        user_decryption["webAuthnPrfOptions"] = prf_options;
-    }
+    let user_decryption = api::user_decryption::build_sync_user_decryption(&headers.user, &headers.device, &conn).await;
 
     Ok(Json(json!({
         "profile": user_json,
@@ -319,6 +287,7 @@ async fn add_my_items_collection_ids(response: &mut Value, cipher: &Cipher, head
 #[serde(rename_all = "camelCase")]
 pub struct CipherData {
     // Id is optional as it is included only in bulk share
+    #[serde(alias = "Id")]
     pub id: Option<CipherId>,
     // Folder id is not included in import
     #[serde(default, deserialize_with = "deser_opt_nonempty_str")]
@@ -1183,10 +1152,11 @@ async fn post_collections2_update(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
-    let cipher_details = post_collections_update(cipher_id, data, headers, conn, nt).await?;
+    let cipher_details =
+        update_collections_by_scope(cipher_id, data.into_inner(), headers, CipherAccessScope::User, conn, nt).await?;
     Ok(Json(json!({ // AttachmentUploadDataResponseModel
         "object": "optionalCipherDetails",
-        "unavailable": false,
+        "unavailable": cipher_details.is_null(),
         "cipher": *cipher_details
     })))
 }
@@ -1210,7 +1180,13 @@ async fn post_collections_update(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
-    update_collections_by_scope(cipher_id, data.into_inner(), headers, CipherAccessScope::User, conn, nt).await
+    let cipher_details =
+        update_collections_by_scope(cipher_id, data.into_inner(), headers, CipherAccessScope::User, conn, nt).await?;
+    // Only the v2 routes can tell that the change made the cipher unavailable, upstream fails here as well
+    if cipher_details.is_null() {
+        err!("The cipher is no longer accessible after changing its collections")
+    }
+    Ok(cipher_details)
 }
 
 #[put("/ciphers/<cipher_id>/collections-admin", data = "<data>")]
@@ -1339,9 +1315,6 @@ async fn update_collections_by_scope(
                 if scope == CipherAccessScope::OrganizationAdmin && collection.is_default_user_collection() {
                     continue;
                 }
-                if !admin_edit_any && !collection.is_writable_by_user(&headers.user.uuid, &conn).await {
-                    err!("No rights to modify the collection")
-                }
                 let add = posted.contains(id);
                 if add && collection.is_default_user_collection() {
                     let my_items = match cipher_my_items.take() {
@@ -1349,8 +1322,16 @@ async fn update_collections_by_scope(
                         None => CollectionCipher::find_my_items_of_cipher(&cipher.uuid, &conn).await,
                     };
                     collection.check_cipher_assignment(&visible, cipher_my_items.insert(my_items))?;
-                    adds_my_items = true;
                 }
+                if !admin_edit_any && !collection.is_writable_by_user(&headers.user.uuid, &conn).await {
+                    // Like upstream's CollectionCipher_UpdateCollections, the personal route leaves the collections the
+                    // user may not change as they are, after the My Items rule above
+                    if scope == CipherAccessScope::User {
+                        continue;
+                    }
+                    err!("No rights to modify the collection")
+                }
+                adds_my_items |= add && collection.is_default_user_collection();
                 changes.push((collection.uuid, add));
             }
             // Moved into a My Items collection, an unassigned cipher is taken away from the members with
@@ -1390,6 +1371,14 @@ async fn update_collections_by_scope(
         &conn,
     )
     .await;
+    // Like upstream, the cipher isn't sent back once the change took the member's last access to it away: the v2 routes
+    // answer that it is unavailable, the others fail
+    if !cipher.is_accessible_to_user(&headers.user.uuid, scope, &conn).await {
+        if scope == CipherAccessScope::User {
+            return Ok(Json(Value::Null));
+        }
+        err!("The cipher is no longer accessible after changing its collections")
+    }
     let response = match scope {
         CipherAccessScope::User => {
             cipher.to_json(&headers.host, &headers.user.uuid, None, CipherSyncType::User, &conn).await?
@@ -1454,7 +1443,9 @@ async fn put_cipher_share(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ShareSelectedCipherData {
+    #[serde(alias = "Ciphers")]
     ciphers: Vec<CipherData>,
+    #[serde(alias = "CollectionIds")]
     collection_ids: Vec<CollectionId>,
 }
 
@@ -1827,7 +1818,6 @@ async fn post_attachment_v2(
 ) -> JsonResult {
     let data: AttachmentRequestData = data.into_inner();
 
-    // `adminRequest` picks the check, the administrative one still needs a member who may edit any collection
     let scope = CipherAccessScope::requested(data.admin_request);
 
     let Some(cipher) = Cipher::find_by_uuid(&cipher_id, &conn).await else {
@@ -2456,7 +2446,7 @@ async fn purge_org_vault(
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
 
-    data.validate(&mut user, true, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     match Membership::find_confirmed_by_user_and_org(&user.uuid, &organization.org_id, &conn).await {
         Some(member) if member.atype == MembershipType::Owner => {
@@ -2490,7 +2480,7 @@ async fn purge_personal_vault(
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
 
-    data.validate(&mut user, true, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     for cipher in Cipher::find_owned_by_user(&user.uuid, &conn).await {
         cipher.delete(&conn).await?;
@@ -2556,7 +2546,7 @@ async fn delete_cipher_by_uuid(
         err!("Cipher doesn't exist")
     };
 
-    if !cipher.is_write_accessible_to_user(&headers.user.uuid, scope, conn).await {
+    if !cipher.is_deletable_by_user(&headers.user.uuid, scope, conn).await {
         err!("Cipher can't be deleted by user")
     }
 
@@ -2640,7 +2630,7 @@ async fn restore_cipher_by_uuid(
         err!("Cipher doesn't exist")
     };
 
-    if !cipher.is_write_accessible_to_user(&headers.user.uuid, scope, conn).await {
+    if !cipher.is_deletable_by_user(&headers.user.uuid, scope, conn).await {
         err!("Cipher can't be restored by user")
     }
 
@@ -2722,7 +2712,7 @@ async fn delete_cipher_attachment_by_id(
         err!("Cipher doesn't exist")
     };
 
-    if !cipher.is_write_accessible_to_user(&headers.user.uuid, scope, conn).await {
+    if !cipher.is_deletable_by_user(&headers.user.uuid, scope, conn).await {
         err!("Cipher cannot be deleted by user")
     }
 
@@ -2951,16 +2941,19 @@ impl CipherSyncData {
 
         // Generate a HashMap with the collections_uuid as key and the CollectionGroup record
         let user_collections_groups: HashMap<CollectionId, CollectionGroup> = if CONFIG.org_groups_enabled() {
-            CollectionGroup::find_by_user(user_id, conn).await.into_iter().fold(
+            CollectionGroup::find_by_user(user_id, None, conn).await.into_iter().fold(
                 HashMap::new(),
                 |mut combined_permissions, cg| {
                     combined_permissions
                         .entry(cg.collections_uuid.clone())
                         .and_modify(|existing| {
-                            // Combine permissions: take the most permissive settings.
-                            existing.read_only &= cg.read_only; // false if ANY group allows write
-                            existing.hide_passwords &= cg.hide_passwords; // false if ANY group allows password view
-                            existing.manage |= cg.manage; // true if ANY group allows manage
+                            // Like upstream, the highest ranked assignment of the groups, not the flags of several
+                            let access = (cg.read_only, cg.hide_passwords, cg.manage);
+                            if access_rank(access)
+                                > access_rank((existing.read_only, existing.hide_passwords, existing.manage))
+                            {
+                                (existing.read_only, existing.hide_passwords, existing.manage) = access;
+                            }
                         })
                         .or_insert(cg);
                     combined_permissions

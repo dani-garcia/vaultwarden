@@ -283,7 +283,6 @@ async fn accept_org_invite(
     member.status = MembershipStatus::Accepted as i32;
     member.reset_password_key = reset_password_key;
 
-    // This check is also done at accept_invite, _confirm_invite, _activate_member, edit_member, admin::update_membership_type
     OrgPolicy::check_user_allowed(&member, "join", conn).await?;
 
     member.save(conn).await?;

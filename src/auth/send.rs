@@ -127,13 +127,13 @@ impl SendTokens {
                                 return Self::expected_error("Email OTP required", "email_and_otp_required");
                             }
                         } else {
-                            return Self::invalid_error(&format!("Send {send_id}, disabled"), "send_id_invalid", true);
+                            return Self::expected_error("Email OTP required", "email_and_otp_required");
                         }
                     } else {
                         if let Some(db_otp) = o_otp
-                            && now + TimeDelta::try_minutes(1).unwrap() < db_otp.expiration_date
+                            && now - db_otp.revision_date < TimeDelta::try_seconds(30).unwrap()
                         {
-                            // Code is still valid for a minute do nothing
+                            // The last code went out moments ago
                         } else {
                             // SEND OTP CODE
                             let code = crypto::generate_email_token(CONFIG.email_token_size());

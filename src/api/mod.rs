@@ -6,6 +6,7 @@ mod notifications;
 mod push;
 #[cfg(feature = "unsafe_test_mode")]
 mod test_seeder;
+mod user_decryption;
 mod web;
 
 #[cfg(feature = "unsafe_test_mode")]
@@ -60,10 +61,7 @@ struct PasswordOrOtpData {
 }
 
 impl PasswordOrOtpData {
-    /// Tokens used via this struct can be used multiple times during the process
-    /// First for the validation to continue, after that to enable or validate the following actions
-    /// This is different per caller, so it can be adjusted to delete the token or not
-    pub async fn validate(&self, user: &mut User, delete_if_valid: bool, conn: &DbConn) -> EmptyResult {
+    pub async fn validate(&self, user: &mut User, conn: &DbConn) -> EmptyResult {
         use crate::api::core::two_factor::protected_actions::validate_protected_action_otp;
 
         match (self.master_password_hash.as_deref(), self.otp.as_deref()) {
@@ -75,7 +73,7 @@ impl PasswordOrOtpData {
                 user.check_persist_kdf_upgrade(pw_hash, conn).await?;
             }
             (None, Some(otp)) => {
-                validate_protected_action_otp(otp, &user.uuid, delete_if_valid, conn).await?;
+                validate_protected_action_otp(otp, &user.uuid, conn).await?;
             }
             _ => err!("No validation provided"),
         }
@@ -84,16 +82,26 @@ impl PasswordOrOtpData {
 }
 
 #[expect(clippy::struct_excessive_bools, reason = "Bitwarden clients expect the data in this specific format")]
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MasterPasswordPolicy {
     min_complexity: Option<u8>,
     min_length: Option<u32>,
+    #[serde(default, deserialize_with = "false_if_null")]
     require_lower: bool,
+    #[serde(default, deserialize_with = "false_if_null")]
     require_upper: bool,
+    #[serde(default, deserialize_with = "false_if_null")]
     require_numbers: bool,
+    #[serde(default, deserialize_with = "false_if_null")]
     require_special: bool,
+    #[serde(default, deserialize_with = "false_if_null")]
     enforce_on_login: bool,
+}
+
+/// The flags are nullable, and a null that fails to parse would leave the whole policy out of the merge.
+fn false_if_null<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(<Option<bool> as serde::Deserialize>::deserialize(deserializer)?.unwrap_or(false))
 }
 
 // Fetch all valid Master Password Policies and merge them into one with all trues and largest numbers as one policy
@@ -107,6 +115,8 @@ async fn master_password_policy(user: &User, conn: &DbConn) -> Value {
         .await
         .into_iter()
         .filter_map(|p| serde_json::from_str(&p.data).ok())
+        // A policy with no options set must not replace the SSO fallback below
+        .filter(|p| *p != MasterPasswordPolicy::default())
         .collect();
 
     let mut mpp_json = if !master_password_policies.is_empty() {

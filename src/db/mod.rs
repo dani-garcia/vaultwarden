@@ -1,6 +1,7 @@
 mod query_logger;
 
 use std::{
+    collections::HashSet,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -25,6 +26,7 @@ use tokio::{
 
 use crate::{
     CONFIG,
+    db::models::{User, UserId},
     error::{Error, MapResult},
 };
 
@@ -71,7 +73,7 @@ impl DbConnManager {
         match DbConnType::from_url(&self.database_url) {
             #[cfg(mysql)]
             Ok(DbConnType::Mysql) => {
-                let conn = diesel::mysql::MysqlConnection::establish(&self.database_url)?;
+                let conn = diesel::mysql::MysqlConnection::establish(&mysql_url(&self.database_url))?;
                 Ok(DbConnInner::Mysql(conn))
             }
             #[cfg(postgresql)]
@@ -127,6 +129,8 @@ pub struct DbConn {
     conn: Arc<Mutex<Option<PooledConnection<DbConnManager>>>>,
     permit: Option<OwnedSemaphorePermit>,
     transaction_open: AtomicBool,
+    /// Inside `transaction`, the users whose revision it bumps once it commits.
+    deferred_revisions: std::sync::Mutex<Option<HashSet<UserId>>>,
 }
 
 #[derive(Debug)]
@@ -260,14 +264,21 @@ impl DbPool {
             conn: Arc::new(Mutex::new(Some(c))),
             permit: Some(permit),
             transaction_open: AtomicBool::new(false),
+            deferred_revisions: std::sync::Mutex::default(),
         })
     }
+}
+
+/// Diesel's MySQL connection only takes `mysql://` URLs
+#[cfg(mysql)]
+fn mysql_url(url: &str) -> String {
+    url.strip_prefix("mariadb:").map_or_else(|| url.to_owned(), |rest| format!("mysql:{rest}"))
 }
 
 impl DbConnType {
     pub fn from_url(url: &str) -> Result<Self, Error> {
         // Mysql
-        if url.starts_with("mysql:") {
+        if url.starts_with("mysql:") || url.starts_with("mariadb:") {
             #[cfg(mysql)]
             return Ok(Self::Mysql);
 
@@ -299,7 +310,7 @@ impl DbConnType {
                 return Ok(Self::Sqlite);
             }
             err!(format!(
-                "`DATABASE_URL` does not match any known database scheme (mysql://, postgresql://, sqlite://) \
+                "`DATABASE_URL` does not match any known database scheme (mysql://, mariadb://, postgresql://, sqlite://) \
                     and no existing SQLite database was found at '{url}'. \
                     If you intend to use SQLite, use an explicit `sqlite://` scheme in your `DATABASE_URL`. \
                     Otherwise, check your DATABASE_URL for typos or quoting issues."
@@ -307,7 +318,7 @@ impl DbConnType {
         }
 
         #[cfg(not(sqlite))]
-        err!("`DATABASE_URL` does not match any known database scheme (mysql://, postgresql://, sqlite://)")
+        err!("`DATABASE_URL` does not match any known database scheme (mysql://, mariadb://, postgresql://, sqlite://)")
     }
 
     pub fn get_init_stmts(&self) -> String {
@@ -334,6 +345,8 @@ impl DbConnType {
 impl DbConn {
     /// Run asynchronous model calls on this request's pooled connection in one transaction.
     /// Send external notifications only after this returns successfully.
+    ///
+    /// User revision bumps made inside are written once per user after the commit, and dropped if it rolls back.
     pub async fn transaction<F, Fut, T>(&self, operation: F) -> Result<T, Error>
     where
         F: FnOnce() -> Fut,
@@ -341,7 +354,9 @@ impl DbConn {
     {
         self.run(|conn| conn.batch_execute("BEGIN")).await.map_res("Error starting database transaction")?;
         self.transaction_open.store(true, Ordering::Release);
+        self.deferred_revisions().get_or_insert_default();
         let result = operation().await;
+        let revisions = self.deferred_revisions().take();
         if result.is_ok() {
             let committed = self.run(|conn| conn.batch_execute("COMMIT")).await;
             let closed = committed.is_ok() || self.run(|conn| conn.batch_execute("ROLLBACK")).await.is_ok();
@@ -349,10 +364,39 @@ impl DbConn {
                 self.transaction_open.store(false, Ordering::Release);
             }
             committed.map_res("Error committing database transaction")?;
+            if let Some(users) = revisions {
+                User::try_update_uuid_revisions(users.into_iter().collect(), self).await?;
+            }
         } else if self.run(|conn| conn.batch_execute("ROLLBACK")).await.is_ok() {
             self.transaction_open.store(false, Ordering::Release);
         }
         result
+    }
+
+    /// Inside `transaction`, records the users whose revision to bump once it commits, so that clients only sync
+    /// again when the change is stored, and returns true. Outside, returns false.
+    pub(crate) fn defer_revisions(&self, users: &[UserId]) -> bool {
+        match self.deferred_revisions().as_mut() {
+            Some(deferred) => {
+                deferred.extend(users.iter().cloned());
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn deferred_revisions(&self) -> std::sync::MutexGuard<'_, Option<HashSet<UserId>>> {
+        self.deferred_revisions.lock().expect("deferred revisions lock poisoned")
+    }
+
+    /// How often a statement may be tried: only once in `transaction()`. A failed statement may have ended the
+    /// transaction then, MySQL rolls it back on a deadlock: its error must be returned, not tried again on its own.
+    pub fn max_tries(&self, tries: u32) -> u32 {
+        if self.transaction_open.load(Ordering::Acquire) {
+            1
+        } else {
+            tries
+        }
     }
 
     pub async fn run<F, R>(&self, f: F) -> R
@@ -540,7 +584,7 @@ mod mysql_migrations {
 
     pub fn run_migrations(db_url: &str) -> Result<(), super::Error> {
         // Make sure the database is up to date (create if it doesn't exist, or run the migrations)
-        let mut connection = diesel::mysql::MysqlConnection::establish(db_url)?;
+        let mut connection = diesel::mysql::MysqlConnection::establish(&super::mysql_url(db_url))?;
 
         // Disable Foreign Key Checks during migration
         // Scoped to a connection/session.
@@ -600,6 +644,7 @@ pub mod test_db {
                 conn: Arc::new(Mutex::new(Some(self.pool.get().unwrap()))),
                 permit: None,
                 transaction_open: AtomicBool::new(false),
+                deferred_revisions: std::sync::Mutex::default(),
             }
         }
     }
@@ -767,11 +812,40 @@ pub mod test_db {
     }
 
     #[test]
+    fn transactions_bump_revisions_once_committed() {
+        run(async |db| {
+            let conn = db.conn();
+            let org = organization(&conn).await;
+            let (user, _) = member(&conn, &org.uuid, MembershipType::User, &[]).await;
+            let revision = async || User::find_by_uuid(&user.uuid, &conn).await.unwrap().updated_at;
+            let before = revision().await;
+
+            let rolled_back: Result<(), super::Error> = conn
+                .transaction(async || {
+                    User::try_update_uuid_revision(&user.uuid, &conn).await?;
+                    err!("Refused")
+                })
+                .await;
+            assert!(rolled_back.is_err());
+            assert_eq!(revision().await, before);
+
+            conn.transaction(async || {
+                User::try_update_uuid_revision(&user.uuid, &conn).await?;
+                assert_eq!(revision().await, before);
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert!(revision().await > before);
+        });
+    }
+
+    #[test]
     fn collection_and_cipher_access_requires_active_membership_and_enabled_groups() {
         use super::models::{Cipher, CipherAccessScope, CollectionCipher, CollectionUser, test_flag};
         use crate::{
             api::core::{CipherSyncData, CipherSyncType},
-            auth::{CollectionAction, custom_member_may},
+            auth::{CollectionAction, member_may},
         };
         run(async |db| {
             let conn = db.conn();
@@ -811,7 +885,7 @@ pub mod test_db {
                 member.status = status;
                 member.save(&conn).await.unwrap();
                 let allowed = status == 2 && crate::CONFIG.org_groups_enabled();
-                assert_eq!(custom_member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await, allowed);
+                assert_eq!(member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await, allowed);
                 let sync = CipherSyncData::new(&user.uuid, CipherSyncType::User, &conn).await;
                 for cached in [None, Some(&sync)] {
                     assert_eq!(
@@ -826,7 +900,7 @@ pub mod test_db {
             member.status = 2;
             member.save(&conn).await.unwrap();
             CollectionUser::save(&user.uuid, &collection.uuid, false, false, true, &conn).await.unwrap();
-            assert!(custom_member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
+            assert!(member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
         });
     }
 }

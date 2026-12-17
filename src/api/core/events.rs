@@ -57,8 +57,9 @@ async fn get_org_events(
     // This prevents client errors
     let events_json: Vec<Value> = if CONFIG.org_events_enabled() {
         let (start_date, end_date) = data.date_range()?;
+        let before = data.continuation_token.as_deref().and_then(parse_date);
 
-        Event::find_by_organization_uuid(&org_id, &start_date, &end_date, &conn)
+        Event::find_by_organization_uuid(&org_id, &start_date, &end_date, before, &conn)
             .await
             .iter()
             .map(Event::to_json)
@@ -87,8 +88,9 @@ async fn get_cipher_events(cipher_id: CipherId, data: EventRange, headers: Heade
         && (member.atype >= MembershipType::Admin || member.has_custom_permission(CustomPermission::AccessEventLogs))
     {
         let (start_date, end_date) = data.date_range()?;
+        let before = data.continuation_token.as_deref().and_then(parse_date);
 
-        Event::find_by_cipher_uuid(&cipher_id, &org_id, &start_date, &end_date, &conn)
+        Event::find_by_cipher_uuid(&cipher_id, &org_id, &start_date, &end_date, before, &conn)
             .await
             .iter()
             .map(Event::to_json)
@@ -120,8 +122,9 @@ async fn get_send_events(
     // This prevents client errors
     let events_json: Vec<Value> = if CONFIG.org_events_enabled() {
         let (start_date, end_date) = data.date_range()?;
+        let before = data.continuation_token.as_deref().and_then(parse_date);
 
-        Event::find_by_org_and_send(&org_id, &send_id, &start_date, &end_date, &conn)
+        Event::find_by_org_and_send(&org_id, &send_id, &start_date, &end_date, before, &conn)
             .await
             .iter()
             .map(Event::to_json)
@@ -152,8 +155,9 @@ async fn get_user_events(
     // This prevents client errors
     let events_json: Vec<Value> = if CONFIG.org_events_enabled() {
         let (start_date, end_date) = data.date_range()?;
+        let before = data.continuation_token.as_deref().and_then(parse_date);
 
-        Event::find_by_org_and_member(&org_id, &member_id, &start_date, &end_date, &conn)
+        Event::find_by_org_and_member(&org_id, &member_id, &start_date, &end_date, before, &conn)
             .await
             .iter()
             .map(Event::to_json)

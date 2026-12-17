@@ -34,6 +34,9 @@ static ANON_PUSH_DEVICE: LazyLock<Device> = LazyLock::new(|| {
         push_token: None,
         refresh_token: String::new(),
         twofactor_remember: None,
+        encrypted_private_key: None,
+        encrypted_public_key: None,
+        encrypted_user_key: None,
     }
 });
 
@@ -80,9 +83,15 @@ fn send_event_type(send: &Send, text: EventType, file: EventType) -> EventType {
     }
 }
 
-/// Upstream logs which protection a new Send has. Sends with email verification are not supported.
+/// Upstream logs which protection a new Send has.
 fn send_created_event_type(send: &Send) -> EventType {
-    if send.password_hash.is_some() {
+    if send.auth_type == SendAuthType::Email as i32 {
+        send_event_type(
+            send,
+            EventType::SendCreatedTextWithEmailVerification,
+            EventType::SendCreatedFileWithEmailVerification,
+        )
+    } else if send.password_hash.is_some() {
         send_event_type(
             send,
             EventType::SendCreatedTextWithPasswordProtection,
@@ -213,7 +222,7 @@ async fn get_send(send_id: SendId, headers: Headers, conn: DbConn) -> JsonResult
     if let Some(send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await {
         Ok(Json(send.to_json()))
     } else {
-        err!("Send not found", "Invalid send uuid or does not belong to user")
+        err_code!("Resource not found.", "Invalid send uuid or does not belong to user", 404)
     }
 }
 
@@ -331,7 +340,7 @@ async fn post_send_file_v2_data(
     let data = data.into_inner();
 
     let Some(send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await else {
-        err!("Send not found. Unable to save the file.", "Invalid send uuid or does not belong to user.")
+        err_code!("Resource not found.", "Invalid send uuid or does not belong to user.", 404)
     };
 
     if send.atype != SendType::File as i32 {
@@ -524,7 +533,7 @@ async fn put_send(send_id: SendId, data: Json<SendData>, headers: Headers, conn:
     }
 
     let Some(mut send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await else {
-        err!("Send not found", "Send send_id is invalid or does not belong to user")
+        err_code!("Resource not found.", "Send send_id is invalid or does not belong to user", 404)
     };
 
     update_send_from_data(&mut send, data, &headers, &conn, &nt, UpdateType::SyncSendUpdate).await?;
@@ -610,7 +619,7 @@ async fn update_send_from_data(
 #[delete("/sends/<send_id>")]
 async fn delete_send(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
     let Some(send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await else {
-        err!("Send not found", "Invalid send uuid, or does not belong to user")
+        err_code!("Resource not found.", "Invalid send uuid, or does not belong to user", 404)
     };
 
     send.delete(&conn).await?;
@@ -631,7 +640,7 @@ async fn delete_send(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify
 #[put("/sends/<send_id>/remove-password")]
 async fn put_remove_password(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
     let Some(mut send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await else {
-        err!("Send not found", "Invalid send uuid, or does not belong to user")
+        err_code!("Resource not found.", "Invalid send uuid, or does not belong to user", 404)
     };
 
     send.set_password(None);

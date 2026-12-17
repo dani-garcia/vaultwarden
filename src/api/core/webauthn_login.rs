@@ -259,7 +259,7 @@ async fn post_attestation_options(data: Json<PasswordOrOtpData>, headers: Header
     check_passkey_creation_allowed()?;
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
-    data.validate(&mut user, true, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     let exclude = WebauthnCredential::find_by_user(&user.uuid, &conn)
         .await
@@ -300,7 +300,7 @@ async fn post_assertion_options(data: Json<PasswordOrOtpData>, headers: Headers,
     check_webauthn_supported()?;
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
-    data.validate(&mut user, true, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     assertion_options(TokenScope::UpdateKeySet, Some(&user.uuid))
 }
@@ -403,7 +403,7 @@ async fn delete_credential(
 ) -> EmptyResult {
     let data: PasswordOrOtpData = data.into_inner();
     let mut user = headers.user;
-    data.validate(&mut user, true, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     if !WebauthnCredential::delete_by_uuid_and_user(&id, &user.uuid, &conn).await? {
         err_code!("Credential not found.", Status::NotFound.code)
