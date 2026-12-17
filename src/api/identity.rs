@@ -68,7 +68,22 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
             check_is_some(data.refresh_token.as_ref(), "refresh_token cannot be blank")?;
             refresh_login(data, &conn, &client_header.ip).await
         }
-        "password" | "webauthn" if CONFIG.sso_enabled() && CONFIG.sso_only() => err!("SSO sign-in is required"),
+        // With SSO_ONLY, password/webauthn grants are refused, except for a two-step
+        // recovery attempt: losing the 2FA device must not lock the user out of the
+        // recovery-code flow. password_login() re-checks this and never issues a
+        // session for such an attempt, so it cannot become a password login.
+        "password" | "webauthn"
+            if CONFIG.sso_enabled()
+                && CONFIG.sso_only()
+                && !is_two_factor_recovery_attempt(
+                    &data.grant_type,
+                    data.two_factor_provider,
+                    data.two_factor_token.as_deref(),
+                    data.auth_request.is_some(),
+                ) =>
+        {
+            err!("SSO sign-in is required")
+        }
         "password" => {
             check_is_some(data.client_id.as_ref(), "client_id cannot be blank")?;
             check_is_some(data.password.as_ref(), "password cannot be blank")?;
@@ -401,6 +416,21 @@ async fn sso_login(
     authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip, true).await
 }
 
+/// Whether a token request is a two-step recovery attempt: password grant, the
+/// recovery-code provider, a non-blank recovery code, and no auth request (whose
+/// access code would otherwise stand in for the master password check).
+fn is_two_factor_recovery_attempt(
+    grant_type: &str,
+    two_factor_provider: Option<i32>,
+    two_factor_token: Option<&str>,
+    has_auth_request: bool,
+) -> bool {
+    grant_type == "password"
+        && two_factor_provider == Some(TwoFactorType::RecoveryCode as i32)
+        && two_factor_token.is_some_and(|t| !t.trim().is_empty())
+        && !has_auth_request
+}
+
 async fn password_login(
     data: ConnectData,
     user_id: &mut Option<UserId>,
@@ -497,6 +527,24 @@ async fn password_login(
         )
     }
 
+    // Under SSO_ONLY this function is only reachable for a two-step recovery
+    // attempt (see the guard in login()). Re-check here so the exception cannot
+    // be widened by accident, and refuse accounts without any two-step login
+    // configured: twofactor_auth() succeeds trivially for them, which would
+    // otherwise turn the recovery exception into a plain password login.
+    let sso_only_recovery = CONFIG.sso_enabled() && CONFIG.sso_only();
+    if sso_only_recovery {
+        if !is_two_factor_recovery_attempt(
+            &data.grant_type,
+            data.two_factor_provider,
+            data.two_factor_token.as_deref(),
+            data.auth_request.is_some(),
+        ) || TwoFactor::find_by_user(&user.uuid, conn).await.is_empty()
+        {
+            err!("SSO sign-in is required")
+        }
+    }
+
     let mut device = get_device(&data, conn, &user).await?;
 
     let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
@@ -512,6 +560,12 @@ async fn password_login(
                 event: EventType::UserFailedLogIn,
             }
         )
+    }
+
+    if sso_only_recovery {
+        // The recovery code was accepted and two-step login has been removed.
+        // Do not issue a session: signing in still has to go through SSO.
+        err!("Two-step login has been removed. Please sign in with SSO.")
     }
 
     let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Password, data.client_id);
@@ -1540,5 +1594,26 @@ mod tests {
         let rejected = refresh_failed(&crate::error::Error::new_msg("provider detail")).err().unwrap();
         assert_eq!(rejected.get_code(), 400);
         assert!(rejected.to_string().contains("invalid_grant"));
+    }
+
+    #[test]
+    fn test_two_factor_recovery_attempt() {
+        let recovery = TwoFactorType::RecoveryCode as i32;
+        // A genuine recovery attempt
+        assert!(is_two_factor_recovery_attempt("password", Some(recovery), Some("code"), false));
+        // Plain password login, other providers, missing/blank code
+        assert!(!is_two_factor_recovery_attempt("password", None, None, false));
+        assert!(!is_two_factor_recovery_attempt(
+            "password",
+            Some(TwoFactorType::Authenticator as i32),
+            Some("123456"),
+            false
+        ));
+        assert!(!is_two_factor_recovery_attempt("password", Some(recovery), None, false));
+        assert!(!is_two_factor_recovery_attempt("password", Some(recovery), Some("  "), false));
+        // An auth request would replace the master password check
+        assert!(!is_two_factor_recovery_attempt("password", Some(recovery), Some("code"), true));
+        // Other grants never count, even with recovery fields set
+        assert!(!is_two_factor_recovery_attempt("webauthn", Some(recovery), Some("code"), false));
     }
 }
