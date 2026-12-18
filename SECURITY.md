@@ -8,14 +8,14 @@ Security issues in the current release of Vaultwarden and in the `main` branch (
 
 - Let us know as soon as possible upon discovery of a potential security issue, and we'll make every effort to quickly resolve the issue.
 - Provide us a reasonable amount of time to resolve the issue before any disclosure to the public or a third party. We may publicly disclose the issue before resolving it, if appropriate.
-- Credit goes on the advisory and needs a GitHub account or email address. Reports of an issue whose fix is already public, from the moment its pull request is opened, are normally not credited.
+- Credit goes on the advisory and needs a GitHub account or email address. Only the first report of an issue is credited. Reports of an issue whose fix is already public, from the moment its pull request is opened, are normally not credited.
 - Vaultwarden is an open source project and does not offer rewards.
 
 Vaultwarden has no hosted service. Test only on instances you run yourself, and make a good-faith effort to avoid privacy violations, destruction of data, and interruption or degradation of other people's servers. Only interact with accounts you own or with the explicit permission of the account holder.
 
 While researching, we'd like to ask you to refrain from:
 
-- Denial of service against servers you do not run. You can still report availability issues you reproduce on your own instance.
+- Denial of service against servers you do not run. You can still report availability issues you reproduce on your own instance, if the threat model rates them.
 - Spamming.
 - Social engineering (including phishing) of Vaultwarden developers, contributors or users.
 
