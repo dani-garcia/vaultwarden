@@ -347,11 +347,16 @@ impl DbConn {
     /// Send external notifications only after this returns successfully.
     ///
     /// User revision bumps made inside are written once per user after the commit, and dropped if it rolls back.
+    ///
+    /// A call inside an open transaction joins it: the outermost call commits or rolls back.
     pub async fn transaction<F, Fut, T>(&self, operation: F) -> Result<T, Error>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, Error>>,
     {
+        if self.transaction_open.load(Ordering::Acquire) {
+            return operation().await;
+        }
         self.run(|conn| conn.batch_execute("BEGIN")).await.map_res("Error starting database transaction")?;
         self.transaction_open.store(true, Ordering::Release);
         self.deferred_revisions().get_or_insert_default();
@@ -901,6 +906,65 @@ pub mod test_db {
             member.save(&conn).await.unwrap();
             CollectionUser::save(&user.uuid, &collection.uuid, false, false, true, &conn).await.unwrap();
             assert!(member_may(CollectionAction::Edit, &member, &collection.uuid, &conn).await);
+        });
+    }
+
+    #[test]
+    fn cipher_and_attachment_keys_roll_back_together() {
+        use super::models::{Attachment, AttachmentId, Cipher};
+        run(async |db| {
+            let conn = db.conn();
+            let mut user = User::new("rotation@example.com", None);
+            user.save(&conn).await.unwrap();
+            let mut cipher = Cipher::new(2);
+            cipher.name = "Cipher".into();
+            cipher.user_uuid = Some(user.uuid.clone());
+            cipher.key = Some("old-cipher-key".into());
+            cipher.save(&conn).await.unwrap();
+            let mut attachments = ["first", "second"].map(|id| {
+                Attachment::new(AttachmentId(id.into()), cipher.uuid.clone(), id.into(), 1, Some(format!("old-{id}")))
+            });
+            for attachment in &attachments {
+                attachment.save(&conn).await.unwrap();
+            }
+            conn.run(|c| {
+                c.batch_execute(
+                    "CREATE TRIGGER refuse_second BEFORE UPDATE ON attachments WHEN OLD.id = 'second' \
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                )
+            })
+            .await
+            .unwrap();
+
+            cipher.key = Some("new-cipher-key".into());
+            for attachment in &mut attachments {
+                attachment.akey = Some(format!("new-{}", attachment.id));
+            }
+            let stored = async |cipher: &Cipher| {
+                let mut keys = vec![Cipher::find_by_uuid(&cipher.uuid, &conn).await.unwrap().key];
+                for attachment in &attachments {
+                    keys.push(Attachment::find_by_id(&attachment.id, &conn).await.unwrap().akey);
+                }
+                keys
+            };
+            assert!(cipher.save_with_attachments(&attachments, &conn).await.is_err());
+            let old: Vec<_> = ["old-cipher-key", "old-first", "old-second"].map(|k| Some(k.to_owned())).into();
+            assert_eq!(stored(&cipher).await, old);
+
+            // A call inside an open transaction joins it, so the outer rollback also undoes it
+            conn.run(|c| c.batch_execute("DROP TRIGGER refuse_second")).await.unwrap();
+            let refused: Result<(), super::Error> = conn
+                .transaction(async || {
+                    cipher.save_with_attachments(&attachments, &conn).await?;
+                    err!("Refused")
+                })
+                .await;
+            assert!(refused.is_err());
+            assert_eq!(stored(&cipher).await, old);
+
+            cipher.save_with_attachments(&attachments, &conn).await.unwrap();
+            let new: Vec<_> = ["new-cipher-key", "new-first", "new-second"].map(|k| Some(k.to_owned())).into();
+            assert_eq!(stored(&cipher).await, new);
         });
     }
 }
