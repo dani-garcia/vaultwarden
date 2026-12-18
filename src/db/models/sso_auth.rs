@@ -29,6 +29,7 @@ impl_FromToSqlText!(OIDCCodeResponseError);
 #[diesel(sql_type = Text)]
 pub struct OIDCAuthenticatedUser {
     pub refresh_token: Option<String>,
+    pub refresh_token_expires_at: Option<i64>,
     pub access_token: String,
     pub expires_in: Option<Duration>,
     pub identifier: OIDCIdentifier,

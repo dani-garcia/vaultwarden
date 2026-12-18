@@ -6053,6 +6053,7 @@ dependencies = [
  "serde_json",
  "serde_repr",
  "serde_valid",
+ "serde_with",
  "subtle",
  "svg-hush",
  "syslog",
