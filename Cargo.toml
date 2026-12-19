@@ -228,7 +228,7 @@ pico-args = "0.5.0"
 # Macro ident concatenation
 pastey = "0.2.3"
 # Remove quanta: fail to build on 32bits (until it updates to 0.13.0).
-governor = { version = "0.10.4", default-features = false, features = ["std", "dashmap", "jitter"] }
+governor = { version = "0.10.4", default-features = false, features = ["std", "dashmap"] }
 
 # CIDR parsing for the trusted proxies of the client IP header
 ipnet = "2.12.3"
