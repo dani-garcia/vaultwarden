@@ -71,9 +71,16 @@ macro_rules! make_config {
     ( @type $ty:ty, option) => { Option<$ty> };
     ( @type $ty:ty, $id:ident) => { $ty };
 
+    // Options that only builds with the `unsafe_test_mode` feature read
+    ( @test_only test_def ) => { true };
+    ( @test_only $none_action:ident ) => { false };
+
     // Generate the values depending on none_action
     ( @build $value:expr, $config:expr, option, ) => { $value };
     ( @build $value:expr, $config:expr, def, $default:expr ) => { $value.unwrap_or($default) };
+    ( @build $value:expr, $config:expr, test_def, $default:expr ) => {
+        if cfg!(feature = "unsafe_test_mode") { $value.unwrap_or($default) } else { $default }
+    };
     ( @build $value:expr, $config:expr, auto, $default_fn:expr ) => {{
         match $value {
             Some(v) => v,
@@ -129,7 +136,7 @@ macro_rules! make_config {
                 )+)+
                 ];
 
-                #[allow(non_camel_case_types)]
+                #[expect(non_camel_case_types, reason="ConfigBuilder uses different case types")]
                 enum Field {
                 $($(
                     $name,
@@ -286,6 +293,22 @@ macro_rules! make_config {
                 )+)+
             }
 
+            /// Warns about each set `test_def` option in a build without the `unsafe_test_mode` feature, which ignores them.
+            fn warn_test_only_options(&self) {
+                if cfg!(feature = "unsafe_test_mode") {
+                    return;
+                }
+                $($(
+                    if make_config! { @test_only $none_action } && self.$name.is_some() {
+                        // We can't use warn! here because logging isn't setup yet.
+                        println!(
+                            "[WARNING] {} is only read by builds with the `unsafe_test_mode` feature, ignoring it.",
+                            pastey::paste!(stringify!([<$name:upper>]))
+                        );
+                    }
+                )+)+
+            }
+
             /// Merges the values of both builders into a new builder.
             /// If both have the same element, `other` wins.
             fn merge(&self, other: &Self, show_overrides: bool, overrides: &mut Vec<&str>) -> Self {
@@ -352,6 +375,8 @@ macro_rules! make_config {
             r#type: &'static str,
             doc: ElementDoc,
             overridden: bool,
+            #[serde(skip)]
+            test_only: bool,
         }
 
         #[derive(Serialize)]
@@ -362,7 +387,6 @@ macro_rules! make_config {
             elements: Vec<ElementData>,
         }
 
-        #[allow(unused)]
         impl Config {
             $($(
                 $(#[doc = $doc])+
@@ -412,10 +436,20 @@ macro_rules! make_config {
                                 r#type: get_form_type(stringify!($ty)),
                                 doc: get_doc(concat!($($doc),+)),
                                 overridden: overridden.contains(&pastey::paste!(stringify!([<$name:upper>]))),
+                                test_only: make_config! { @test_only $none_action },
                             },
                         )+], // End of elements repetition
                     },
                 )+]; // End of groups repetition
+
+                // Options only test builds read aren't shown in the others
+                let data: Vec<GroupData> = data
+                    .into_iter()
+                    .map(|mut group| {
+                        group.elements.retain(|e| !e.test_only || cfg!(feature = "unsafe_test_mode"));
+                        group
+                    })
+                    .collect();
                 serde_json::to_value(data).unwrap()
             }
 
@@ -479,13 +513,11 @@ macro_rules! make_config {
                     let mut json = serde_json::Map::new();
                     $($(
                         json.insert(String::from(stringify!($name)), make_config! { @supportstr $name, cfg.$name, $ty, $none_action });
-                    )+)+;
+                    )+)+
                     // Loop through all privacy sensitive keys and mask them
                     for mask_key in PRIVACY_CONFIG {
-                        if let Some(value) = json.get_mut(*mask_key) {
-                            if let Some(s) = value.as_str() {
-                                *value = privacy_mask(s).into();
-                            }
+                        if let Some(value) = json.get_mut(*mask_key) && let Some(s) = value.as_str() {
+                            *value = privacy_mask(s).into();
                         }
                     }
                     json
@@ -516,6 +548,8 @@ macro_rules! make_config {
 //
 // Where action applied when the value wasn't provided and can be:
 //  def:       Use a default value
+//  test_def:  Use a default value, which only builds with the `unsafe_test_mode` feature let you change. Other builds
+//             warn at startup when it's set, ignore it, and don't show it in the admin panel
 //  auto:      Value is auto generated based on other values
 //  option:    Value is optional
 //  generated: Value is always autogenerated and it's original value ignored
@@ -587,6 +621,9 @@ make_config! {
         /// Purge incomplete SSO auth. |> Cron schedule of the job that cleans leftover auth in db due to incomplete SSO login.
         /// Defaults to daily. Set blank to disable this job.
         purge_incomplete_sso_auth: String, false,  def,   "0 20 0 * * *".to_owned();
+        /// Purge expired sends OTP |> Cron schedule of the job that cleans the sends email verification OTP.
+        /// Defaults to daily. Set blank to disable this job.
+        purge_sends_otp: String, false,  def,   "0 22 0 * * *".to_owned();
     },
 
     /// General settings
@@ -685,6 +722,8 @@ make_config! {
     client {
         /// Control whether clients onboarding interstitials are suppressed |> post-login welcome dialogs, extension install prompts, setup extension redirects, and premium upsell modals
         client_suppress_onboarding:         bool, true,   def,    false;
+        /// In most cases this value is set by the client |> Will block clients from setting too low of a value in `accounts::post_kdf`
+        client_kdf_iter:                    i32,  false,  test_def, 600_000;
     },
 
     /// Advanced settings
@@ -693,13 +732,14 @@ make_config! {
         /// Set to the string "none" (without quotes), to disable any headers and just use the remote IP
         ip_header:              String, true,   def,    "X-Real-IP".to_owned();
         /// Internal IP header property, used to avoid recomputing each time
-        _ip_header_enabled:     bool,   false,  generated,    |c| &c.ip_header.trim().to_lowercase() != "none";
+        _ip_header_enabled:     bool,   false,  generated,    |c| !c.ip_header.trim().eq_ignore_ascii_case("none");
         /// Trusted proxies |> Which addresses the client IP header is accepted from. Requests from any
         /// other address use the remote IP instead, so a client can't spoof the header.
         /// Either the string "local" (the default, any non-global address, which covers a reverse proxy
         /// running on the same host or container network), the string "all" to accept it from anywhere,
         /// or a comma separated list of IPs and CIDR ranges. For a list header like X-Forwarded-For, the
         /// client IP is the rightmost address that isn't a trusted proxy, so list every proxy in the chain.
+        /// "local" also trusts 6to4, Teredo and local-use NAT64 addresses, which can carry clients from anywhere.
         ip_header_trusted_proxies: String, true, def,    "local".to_owned();
         /// Icon service |> The predefined icon services are: internal, bitwarden, duckduckgo, google.
         /// To specify a custom icon service, set a URL template with exactly one instance of `{}`,
@@ -715,9 +755,9 @@ make_config! {
         /// Icon redirect code |> The HTTP status code to use for redirects to an external icon service.
         /// The supported codes are 301 (legacy permanent), 302 (legacy temporary), 307 (temporary), and 308 (permanent).
         /// Temporary redirects are useful while testing different icon services, but once a service
-        /// has been decided on, consider using permanent redirects for cacheability. The legacy codes
-        /// are currently better supported by the Bitwarden clients.
-        icon_redirect_code:     u16,    true,   def,    302;
+        /// has been decided on, consider using permanent redirects for cacheability. The Android app
+        /// doesn't follow a 302 for icons.
+        icon_redirect_code:     u16,    true,   def,    307;
         /// Positive icon cache expiry |> Number of seconds to consider that an already cached icon is fresh. After this period, the icon will be refreshed
         icon_cache_ttl:         u32,    true,   def,    2_592_000;
         /// Negative icon cache expiry |> Number of seconds before trying to download an icon that failed again.
@@ -734,7 +774,8 @@ make_config! {
         /// Useful to hide other servers in the local network. Check the WIKI for more details
         http_request_block_regex:   String, true,   option;
         /// Block non global IPs |> Enabling this will cause the internal HTTP client to refuse to connect to any non global IP address.
-        /// Useful to secure your internal environment: See https://en.wikipedia.org/wiki/Reserved_IP_addresses for a list of IPs which it will block
+        /// Useful to secure your internal environment: See https://en.wikipedia.org/wiki/Reserved_IP_addresses for a list of IPs which it will block.
+        /// Requests through an outbound proxy (HTTP_PROXY, HTTPS_PROXY or ALL_PROXY) aren't checked, because the proxy resolves the names.
         http_request_block_non_global_ips:  bool,   true,   auto, |c| c.icon_blacklist_non_global_ips;
 
         /// Disable Two-Factor remember |> Enabling this would force the users to use a second factor to login every time.
@@ -743,9 +784,17 @@ make_config! {
         /// Two-Factor remember duration |> Number of days before a remembered Two-Factor login expires (min: 1, max: 90).
         two_factor_remember_days: i64,  true,   def,    30;
 
+        /// Enable WebAuthn 2FA prefer user verification |> Sets user verification to preferred instead of discouraged, improving compatibility with some security keys.
+        webauthn_2fa_prefer_user_verification: bool, true, def, false;
+
         /// Disable authenticator time drifted codes to be valid |> Enabling this only allows the current TOTP code to be valid
         /// TOTP codes of the previous and next 30 seconds will be invalid.
         authenticator_disable_time_drift: bool, true, def, false;
+
+        /// Passkey login extra origins |> Origins that may log in with a passkey besides the vault and the official Chromium
+        /// extensions (Chrome Web Store, Edge and Opera add-ons), separated by commas. For Bitwarden clients with an origin
+        /// of their own, such as a self-built extension (`chrome-extension://<id>`) or an app (`android:apk-key-hash:<hash>`).
+        passkey_login_extra_origins:  String, true,   def,    String::new();
 
         /// Customize the enabled feature flags on the clients |> This is a comma separated list of feature flags to enable.
         experimental_client_feature_flags: String, false, def, String::new();
@@ -834,7 +883,7 @@ make_config! {
         /// Enforce Single Org with Reset Password Policy |> Enforce that the Single Org policy is enabled before setting the Reset Password policy
         /// Bitwarden enforces this by default. In Vaultwarden we encouraged to use multiple organizations because groups were not available.
         /// Setting this to true will enforce the Single Org Policy to be enabled before you can enable the Reset Password policy.
-        enforce_single_org_with_reset_pw_policy: bool, false, def, false;
+        enforce_single_org_with_reset_pw_policy: bool, false, def, true;
 
         /// Prefer IPv6 (AAAA) resolving |> This settings configures the DNS resolver to resolve IPv6 first, and if not available try IPv4
         /// This could be useful in IPv6 only environments.
@@ -875,6 +924,8 @@ make_config! {
         sso_master_password_policy:     String, true,  option;
         /// Use SSO only for auth not the session lifecycle |> Use default Vaultwarden session lifecycle (Idle refresh token valid for 30days)
         sso_auth_only_not_session:      bool,   true,   def,    false;
+        /// Trusted Device Encryption (TDE) for SSO |> When enabled, SSO token responses include `TrustedDeviceOption` per Bitwarden Identity (`UserDecryptionOptions`). Requires clients that support TDE. See: https://bitwarden.com/help/sso-decryption-options/
+        sso_trusted_device_encryption:  bool,   true,   def,    false;
         /// Client cache for discovery endpoint. |> Duration in seconds (0 to disable). More details: https://github.com/dani-garcia/vaultwarden/wiki/Enabling-SSO-support-using-OpenId-Connect#client-cache
         sso_client_cache_expiration:    u32,    true,   def,    0;
         /// Log all tokens |> `LOG_LEVEL=debug` or `LOG_LEVEL=info,vaultwarden::sso=debug` is required
@@ -966,6 +1017,17 @@ make_config! {
     },
 }
 
+fn check_iterations(iterations: i32, key: &str) -> Result<(), Error> {
+    if iterations < 100_000 {
+        #[cfg(feature = "unsafe_test_mode")]
+        println!("[WARNING] {key} should be at least 100000 or higher. The default is 600000!");
+        #[cfg(not(feature = "unsafe_test_mode"))]
+        err!(format!("{key} should be at least 100000 or higher. The default is 600000!"));
+    }
+
+    Ok(())
+}
+
 fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
     // Validate connection URL is valid and DB feature is enabled
     #[cfg(sqlite)]
@@ -1000,16 +1062,15 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
         }
     }
 
-    if cfg.password_iterations < 100_000 {
-        err!("PASSWORD_ITERATIONS should be at least 100000 or higher. The default is 600000!");
-    }
+    check_iterations(cfg.password_iterations, "PASSWORD_ITERATIONS")?;
+    check_iterations(cfg.client_kdf_iter, "CLIENT_KDF_ITER")?;
 
     let limit = 256;
-    if cfg.database_max_conns < 1 || cfg.database_max_conns > limit {
+    if !(1..=limit).contains(&cfg.database_max_conns) {
         err!(format!("`DATABASE_MAX_CONNS` contains an invalid value. Ensure it is between 1 and {limit}.",));
     }
 
-    if cfg.database_min_conns < 1 || cfg.database_min_conns > limit {
+    if !(1..=limit).contains(&cfg.database_min_conns) {
         err!(format!("`DATABASE_MIN_CONNS` contains an invalid value. Ensure it is between 1 and {limit}.",));
     }
 
@@ -1065,6 +1126,18 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
     let whitelist = &cfg.signups_domains_whitelist;
     if !whitelist.is_empty() && whitelist.split(',').any(|d| d.trim().is_empty()) {
         err!("`SIGNUPS_DOMAINS_WHITELIST` contains empty tokens");
+    }
+
+    for origin in cfg.passkey_login_extra_origins.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+        // A scheme and host (and port), or an opaque one for apps, without a path, query or fragment
+        let valid = Url::parse(origin.trim_end_matches('/')).is_ok_and(|url| {
+            url.query().is_none()
+                && url.fragment().is_none()
+                && (url.cannot_be_a_base() || url.path() == "/" || url.path().is_empty())
+        });
+        if !valid {
+            err!(format!("`PASSKEY_LOGIN_EXTRA_ORIGINS` contains an invalid origin: {origin}"));
+        }
     }
 
     let org_creation_users = cfg.org_creation_users.trim().to_lowercase();
@@ -1215,7 +1288,7 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
                     }
 
                     #[cfg(unix)]
-                    if nix::unistd::access(&path, nix::unistd::AccessFlags::X_OK).is_err() {
+                    if !which::sys::Sys::is_valid_executable(&which::sys::RealSys, &path).unwrap_or(false) {
                         err!(format!("sendmail command at `{path:?}` isn't executable"));
                     }
                 }
@@ -1332,6 +1405,10 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
         err!("`PURGE_INCOMPLETE_SSO_AUTH` is not a valid cron expression")
     }
 
+    if !cfg.purge_sends_otp.is_empty() && cfg.purge_sends_otp.parse::<Schedule>().is_err() {
+        err!("`PURGE_SENDS_OTP` is not a valid cron expression")
+    }
+
     if cfg.login_ratelimit_seconds < 1 {
         err!("`LOGIN_RATELIMIT_SECONDS` must be at least 1 second");
     }
@@ -1424,13 +1501,7 @@ fn extract_url_origin(url: &str) -> String {
 /// Extracts the path from a URL.
 /// All trailing '/' chars are trimmed, even if the path is a lone '/'.
 fn extract_url_path(url: &str) -> String {
-    match Url::parse(url) {
-        Ok(u) => u.path().trim_end_matches('/').to_owned(),
-        Err(_) => {
-            // We already print it in the method above, no need to do it again
-            String::new()
-        }
-    }
+    Url::parse(url).map_or_default(|u| u.path().trim_end_matches('/').to_owned())
 }
 
 fn generate_smtp_img_src(embed_images: bool, domain: &str) -> String {
@@ -1465,10 +1536,7 @@ fn generate_icon_service_url(icon_service: &str) -> String {
 fn generate_icon_service_csp(icon_service: &str, icon_service_url: &str) -> String {
     // We split on the first '{', since that is the variable delimiter for an icon service URL.
     // Everything up until the first '{' should be fixed and can be used as an CSP string.
-    let csp_string = match icon_service_url.split_once('{') {
-        Some((c, _)) => c.to_owned(),
-        None => String::new(),
-    };
+    let csp_string = icon_service_url.split_once('{').map_or_default(|(c, _)| c.to_owned());
 
     // Because Google does a second redirect to there gstatic.com domain, we need to add an extra csp string.
     match icon_service {
@@ -1482,9 +1550,9 @@ fn smtp_convert_deprecated_ssl_options(smtp_ssl: Option<bool>, smtp_explicit_tls
     if smtp_explicit_tls.is_some() || smtp_ssl.is_some() {
         println!("[DEPRECATED]: `SMTP_SSL` or `SMTP_EXPLICIT_TLS` is set. Please use `SMTP_SECURITY` instead.");
     }
-    if smtp_explicit_tls.is_some() && smtp_explicit_tls.unwrap() {
+    if smtp_explicit_tls.is_some_and(|b| b) {
         return "force_tls".to_owned();
-    } else if smtp_ssl.is_some() && !smtp_ssl.unwrap() {
+    } else if smtp_ssl.is_some_and(|b| !b) {
         return "off".to_owned();
     }
     // Return the default `starttls` in all other cases
@@ -1513,17 +1581,29 @@ pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
     "enable-basic-auth-response",
     "fill-assist-targeting-rules",
     "ssh-agent-v2",
+    "ssh-ecdsa",
+    "post-quantum-ssh-keys",
     "windows-desktop-autotype",
     "windows-desktop-autotype-ga",
     // Key Management Team
+    "innovation-sprint-shared-unlock-part-2",
     "biometrics-sdk-ipc",
     "windows-native-credential-sync",
+    "macos-native-credential-sync",
+    "enable-account-encryption-v2-jit-password-registration",
+    "pm-27278-v2-password-registration",
+    "p384-passkeys",
     // Mobile Team
     "pm-34171-card-scanner",
     // Platform Team
     "pm-30529-webauthn-related-origins",
+    "content-script-ipc-channel-framework",
+    // Tools Team: read by the clients up to 2026.10 and by the Android and iOS apps
+    "pm-31885-send-controls",
     // Vault Team
     "pm-32009-new-item-types",
+    "pm-20558-migrate-myvault-to-myitems",
+    "pm-35928-premium-user-health-reports",
 ];
 
 #[derive(Clone, Copy, Serialize)]
@@ -1559,13 +1639,22 @@ impl Config {
         let mut overrides = Vec::new();
         let builder = env.merge(&usr, true, &mut overrides);
 
+        if builder.icon_blacklist_regex.is_some() || builder.icon_blacklist_non_global_ips.is_some() {
+            // We can't use warn! here because logging isn't setup yet.
+            println!(
+                "[DEPRECATED]: `ICON_BLACKLIST_REGEX` or `ICON_BLACKLIST_NON_GLOBAL_IPS` is set. Please use \
+                 `HTTP_REQUEST_BLOCK_REGEX` and `HTTP_REQUEST_BLOCK_NON_GLOBAL_IPS` instead."
+            );
+        }
+
         // Fill any missing with defaults
         let config = builder.build();
         if !SKIP_CONFIG_VALIDATION.load(Ordering::Relaxed) {
+            builder.warn_test_only_options();
             validate_config(&config, false)?;
         }
 
-        Ok(Config {
+        Ok(Self {
             inner: RwLock::new(Inner {
                 rocket_shutdown_handle: None,
                 templates: load_templates(&config.templates_folder),
@@ -1624,15 +1713,17 @@ impl Config {
     /// is in signups_domains_whitelist, or if no whitelist is set (so there
     /// are no domain restrictions in effect).
     pub fn is_email_domain_allowed(&self, email: &str) -> bool {
-        let e: Vec<&str> = email.rsplitn(2, '@').collect();
-        if e.len() != 2 || e[0].is_empty() || e[1].is_empty() {
+        let Some((_, domain)) = email.rsplit_once('@').filter(|(name, domain)| !name.is_empty() && !domain.is_empty())
+        else {
             warn!("Failed to parse email address '{}'", email.escape_debug());
             return false;
-        }
-        let email_domain = e[0].to_lowercase();
-        let whitelist = self.signups_domains_whitelist();
+        };
 
-        whitelist.is_empty() || whitelist.split(',').any(|d| d.trim() == email_domain)
+        let domain = &domain.to_lowercase();
+        let whitelist = self.signups_domains_whitelist();
+        let whitelist = whitelist.trim();
+
+        whitelist.is_empty() || whitelist.split(',').any(|d| d.trim() == domain)
     }
 
     /// Tests whether signup is allowed for an email address, taking into
@@ -1723,8 +1814,7 @@ impl Config {
     /// Tests whether the admin token is set to a non-empty value.
     pub fn is_admin_token_set(&self) -> bool {
         let token = self.admin_token();
-
-        token.is_some() && !token.unwrap().trim().is_empty()
+        token.is_some_and(|t| !t.trim().is_empty())
     }
 
     pub fn opendal_operator_for_path_type(&self, path_type: &PathType) -> Result<opendal::Operator, Error> {
@@ -1853,6 +1943,7 @@ where
     reg!("email/send_emergency_access_invite", ".html");
     reg!("email/send_org_invite", ".html");
     reg!("email/send_single_org_removed_from_org", ".html");
+    reg!("email/sends_otp", ".html");
     reg!("email/smtp_test", ".html");
     reg!("email/sso_change_email", ".html");
     reg!("email/twofactor_email", ".html");

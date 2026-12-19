@@ -159,6 +159,14 @@ impl Error {
         self
     }
 
+    pub const fn get_code(&self) -> u16 {
+        self.code
+    }
+
+    pub const fn is_server_error(&self) -> bool {
+        matches!(self.code, 500..=599)
+    }
+
     #[must_use]
     pub fn with_event(mut self, event: ErrorEvent) -> Self {
         self.event = Some(event);
@@ -238,8 +246,7 @@ impl Serialize for ApiErrorResponse<'_> {
 
         state.serialize_field("message", self.0.message)?;
 
-        let mut validation_errors = std::collections::HashMap::with_capacity(1);
-        validation_errors.insert("", vec![self.0.message]);
+        let validation_errors = std::collections::HashMap::from([("", vec![self.0.message])]);
         state.serialize_field("validationErrors", &validation_errors)?;
 
         let error_model = ErrorModel {

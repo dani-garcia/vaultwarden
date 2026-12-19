@@ -32,8 +32,8 @@ enum DuoStatus {
 impl DuoStatus {
     fn data(self) -> Option<DuoData> {
         match self {
-            DuoStatus::Global(data) | DuoStatus::User(data) => Some(data),
-            DuoStatus::Disabled(_) => None,
+            Self::Global(data) | Self::User(data) => Some(data),
+            Self::Disabled(_) => None,
         }
     }
 }
@@ -43,9 +43,9 @@ const DISABLED_MESSAGE_DEFAULT: &str = "<To use the global Duo keys, please leav
 #[post("/two-factor/get-duo", data = "<data>")]
 async fn get_duo(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbConn) -> JsonResult {
     let data: PasswordOrOtpData = data.into_inner();
-    let user = headers.user;
+    let mut user = headers.user;
 
-    data.validate(&user, false, &conn).await?;
+    data.validate(&mut user, &conn).await?;
 
     let (enabled, duo) = match get_user_duo_data(&user.uuid, &conn).await {
         DuoStatus::Global(_) => (true, Some(DuoData::secret())),
@@ -116,8 +116,10 @@ async fn activate_duo(data: Json<EnableDuoData>, headers: Headers, conn: DbConn)
         let data_str = serde_json::to_string(&data_req)?;
         duo_api_request("GET", "/auth/v2/check", "", &data_req).await.map_res("Failed to validate Duo credentials")?;
         (data_req.obscure(), data_str)
-    } else {
+    } else if DuoData::global().is_some() {
         (DuoData::secret(), String::new())
+    } else {
+        err!("Duo is not configured on this server, enter the keys of your own Duo application")
     };
 
     let type_ = TwoFactorType::Duo;
