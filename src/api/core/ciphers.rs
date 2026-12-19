@@ -2924,12 +2924,13 @@ impl CipherSyncData {
             cipher_attachments.entry(attachment.cipher_uuid.clone()).or_default().push(attachment);
         }
 
-        // Generate a HashMap with the Cipher UUID as key and one or more Collection UUID's
-        let user_cipher_collections = Cipher::get_collections_with_cipher_by_user(user_id.clone(), None, conn).await;
-        let mut cipher_collections: HashMap<CipherId, Vec<CollectionId>> =
-            HashMap::with_capacity(user_cipher_collections.len());
-        for (cipher, collection) in user_cipher_collections {
-            cipher_collections.entry(cipher).or_default().push(collection);
+        // Generate a HashMap with the Cipher UUID as key and one or more Collection UUID's. The organization vault
+        // lists every collection of its ciphers instead, so it fills this map itself.
+        let mut cipher_collections: HashMap<CipherId, Vec<CollectionId>> = HashMap::new();
+        if sync_type == CipherSyncType::User {
+            for (cipher, collection) in Cipher::get_collections_with_cipher_by_user(user_id.clone(), None, conn).await {
+                cipher_collections.entry(cipher).or_default().push(collection);
+            }
         }
 
         // Generate a HashMap with the User_Collections UUID as key and the CollectionUser record

@@ -1019,7 +1019,6 @@ async fn get_org_details_impl(
     let mut cipher_sync_data = CipherSyncData::new(user_id, CipherSyncType::Organization, conn).await;
     // Every cipher of the organization is listed, so list every collection of them too. The My Items ones are
     // sorted out below.
-    cipher_sync_data.cipher_collections = HashMap::new();
     for (cipher_id, collection_id) in Cipher::get_collections_with_cipher_by_organization(org_id, conn).await {
         cipher_sync_data.cipher_collections.entry(cipher_id).or_default().push(collection_id);
     }
