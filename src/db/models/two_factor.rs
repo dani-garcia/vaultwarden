@@ -206,7 +206,7 @@ impl TwoFactor {
                         counter: reg.counter,
                         user_verified: false,
                         cred: key,
-                        cred_id: reg.reg.key_handle.clone().into(),
+                        cred_id: reg.reg.key_handle.clone(),
                         registration_policy: UserVerificationPolicy::Discouraged_DO_NOT_USE,
 
                         transports: None,
