@@ -1015,10 +1015,10 @@ async fn get_org_details_impl(
         ciphers.retain(|c| !my_items_only.contains(&c.uuid));
     }
     let my_items = CollectionCipher::find_my_items_by_org(org_id, conn).await;
-    let mut cipher_sync_data = CipherSyncData::new(user_id, CipherSyncType::Organization, conn).await;
+    // No ciphers, as their collections are all looked up below
+    let mut cipher_sync_data = CipherSyncData::new(user_id, &[], CipherSyncType::Organization, conn).await;
     // Every cipher of the organization is listed, so list every collection of them too. The My Items ones are
     // sorted out below.
-    cipher_sync_data.cipher_collections = HashMap::new();
     for (cipher_id, collection_id) in Cipher::get_collections_with_cipher_by_organization(org_id, conn).await {
         cipher_sync_data.cipher_collections.entry(cipher_id).or_default().push(collection_id);
     }
@@ -1054,7 +1054,7 @@ async fn get_assigned_org_details(data: OrgIdData, headers: Headers, conn: DbCon
     let (assigned, unassigned) = Cipher::find_assigned_to_member(&member, &conn).await;
     let mut ciphers_json = Vec::with_capacity(assigned.len() + unassigned.len());
     // The ciphers of the member's own vault, as they are there
-    let cipher_sync_data = CipherSyncData::new(&headers.user.uuid, CipherSyncType::User, &conn).await;
+    let cipher_sync_data = CipherSyncData::new(&headers.user.uuid, &assigned, CipherSyncType::User, &conn).await;
     for cipher in assigned {
         ciphers_json.push(
             cipher

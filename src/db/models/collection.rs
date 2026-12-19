@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 
 use derive_more::{AsRef, Deref, Display, From};
 use diesel::{
-    dsl::{count, count_star},
     prelude::*,
     result::{DatabaseErrorKind, Error as DieselError},
 };
@@ -1233,23 +1232,41 @@ impl CollectionCipher {
         }
     }
 
-    /// The organizations' ciphers that are in My Items collections only.
+    /// The organizations' ciphers that are in My Items collections only. A link to a collection that no longer
+    /// exists doesn't count.
+    ///
+    /// Only a cipher in a My Items collection can be one, so those are looked up first: grouping every link of the
+    /// organizations would read all of them, millions in a large organization, on each sync of its owners.
     pub async fn find_my_items_only_by_orgs(org_uuids: Vec<OrganizationId>, conn: &DbConn) -> HashSet<CipherId> {
         if org_uuids.is_empty() {
             return HashSet::new();
         }
         conn.run(move |conn| {
-            ciphers_collections::table
+            let candidates = ciphers_collections::table
                 .inner_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
-                .filter(collections::org_uuid.eq_any(org_uuids))
-                .group_by(ciphers_collections::cipher_uuid)
-                .select((ciphers_collections::cipher_uuid, count(collections::default_user_uuid), count_star()))
-                .load::<(CipherId, i64, i64)>(conn)
-                .expect("Error loading My Items ciphers")
-                .into_iter()
-                .filter(|(_, in_my_items, in_total)| in_my_items == in_total)
-                .map(|(cipher_uuid, _, _)| cipher_uuid)
-                .collect()
+                .filter(collections::org_uuid.eq_any(&org_uuids))
+                .filter(collections::default_user_uuid.is_not_null())
+                .select(ciphers_collections::cipher_uuid)
+                .distinct()
+                .load::<CipherId>(conn)
+                .expect("Error loading My Items ciphers");
+
+            let mut my_items_only = HashSet::new();
+            // In chunks, to stay well below every database's limit of bound parameters
+            for chunk in candidates.chunks(1000) {
+                let shared: HashSet<CipherId> = ciphers_collections::table
+                    .inner_join(collections::table.on(collections::uuid.eq(ciphers_collections::collection_uuid)))
+                    .filter(collections::org_uuid.eq_any(&org_uuids))
+                    .filter(collections::default_user_uuid.is_null())
+                    .filter(ciphers_collections::cipher_uuid.eq_any(chunk))
+                    .select(ciphers_collections::cipher_uuid)
+                    .load::<CipherId>(conn)
+                    .expect("Error loading the shared collections of My Items ciphers")
+                    .into_iter()
+                    .collect();
+                my_items_only.extend(chunk.iter().filter(|cipher_uuid| !shared.contains(*cipher_uuid)).cloned());
+            }
+            my_items_only
         })
         .await
     }
