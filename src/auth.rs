@@ -29,7 +29,7 @@ use crate::{
     CONFIG,
     api::ApiResult,
     config::PathType,
-    crypto::{rsa_from_pem, rsa_priv_der, rsa_priv_pem, rsa_private_key, rsa_pub_der},
+    crypto::{rsa_from_pem, rsa_priv_der, rsa_priv_pem, rsa_private_key, rsa_pub_pkcs1_der},
     db::{
         DbConn,
         models::{
@@ -99,7 +99,7 @@ pub async fn initialize_keys() -> Result<(), Error> {
     };
 
     let enc = EncodingKey::from_rsa_der(rsa_priv_der(&priv_key)?.as_bytes());
-    let dec = DecodingKey::from_rsa_der(rsa_pub_der(&priv_key)?.as_bytes());
+    let dec = DecodingKey::from_rsa_der(rsa_pub_pkcs1_der(&priv_key)?.as_bytes());
     if PRIVATE_RSA_KEY.set(enc).is_err() {
         err!("PRIVATE_RSA_KEY must only be initialized once")
     }

@@ -227,7 +227,7 @@ impl V1Keys {
 
         let rsa_key = crypto::rsa_private_key()?;
         let private_key = enc_string(crypto::rsa_pkcs8_der(&rsa_key)?.as_bytes(), &user_key[..32], &user_key[32..])?;
-        let public_key = BASE64.encode(crypto::rsa_pub_der(&rsa_key)?.as_bytes());
+        let public_key = BASE64.encode(crypto::rsa_pub_pkcs1_der(&rsa_key)?.as_bytes());
 
         Ok(Self {
             master_password_hash,
@@ -518,6 +518,6 @@ mod tests {
 
         let pkcs8 = dec_string(&keys.private_key, &user_key[..32], &user_key[32..]);
         let private_key = PrivateKey::from_pkcs8_der(&pkcs8).unwrap();
-        assert_eq!(BASE64.encode(crypto::rsa_pub_der(&private_key).unwrap().as_bytes()), keys.public_key);
+        assert_eq!(BASE64.encode(crypto::rsa_pub_pkcs1_der(&private_key).unwrap().as_bytes()), keys.public_key);
     }
 }

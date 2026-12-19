@@ -6178,6 +6178,7 @@ dependencies = [
  "serde_repr",
  "serde_valid",
  "serde_with",
+ "spki",
  "subtle",
  "svg-hush",
  "syslog",

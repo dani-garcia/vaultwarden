@@ -17,7 +17,7 @@ use crate::{
         ManageUsersHeaders, ManagerHeaders, ManagerHeadersLoose, OrgMemberHeaders, OwnerHeaders, decode_invite,
         member_may,
     },
-    crypto::{rsa_private_key, rsa_pub_der},
+    crypto::{rsa_private_key, rsa_spki_der},
     db::{
         DbConn,
         models::{
@@ -3670,7 +3670,7 @@ async fn get_organization_public_key(org_id: OrganizationId, headers: Headers, c
 async fn fake_sso_org_public_key() -> ApiResult<String> {
     static PUBLIC_KEY: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
         let rsa_key = rsa_private_key().ok()?;
-        Some(data_encoding::BASE64.encode(rsa_pub_der(&rsa_key).ok()?.as_bytes()))
+        Some(data_encoding::BASE64.encode(rsa_spki_der(&rsa_key).ok()?.as_bytes()))
     });
 
     let Ok(Some(public_key)) = tokio::task::spawn_blocking(|| PUBLIC_KEY.clone()).await else {

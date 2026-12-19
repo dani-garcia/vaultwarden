@@ -129,6 +129,7 @@ aws-lc-rs = "1.19.0"
 rand = "0.10.5"
 rustls = { version = "0.23.48", features = ["aws-lc-rs", "std"], default-features = false }
 rsa = { version = "0.10.0", features = ["encoding"], default-features = false }
+spki = { version = "0.8.1", default-features = false }
 subtle = "2.6.1"
 
 # UUID generation
