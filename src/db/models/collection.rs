@@ -141,51 +141,25 @@ impl Collection {
         cipher_sync_data: Option<&crate::api::core::CipherSyncData>,
         conn: &DbConn,
     ) -> Value {
+        // Like Bitwarden, every member gets the access they are assigned, directly or else through a group: the role
+        // doesn't count, an Owner or Admin reaches the other collections in the Admin Console. A collection they aren't
+        // assigned to has neither restrictions nor the manage option, as Bitwarden's Admin Console reports it.
         let (read_only, hide_passwords, manage) = if let Some(cipher_sync_data) = cipher_sync_data {
-            match cipher_sync_data.members.get(&self.org_uuid) {
-                // Only for Manager types Bitwarden returns true for the manage option
-                // Owners and Admins always have true. Users are not able to have full access
-                Some(m) if m.has_full_access() => (false, false, m.atype >= MembershipType::Manager),
-                Some(m) => {
-                    // Like upstream, every member manages a collection with the manage option.
-                    // A manager also manages collections they have full read/write access to.
-                    // The owner of a My Items collection, its only member, manages it whatever their type, like upstream.
-                    let is_manager = m.atype == MembershipType::Manager || self.is_default_user_collection();
-                    if let Some(cu) = cipher_sync_data.user_collections.get(&self.uuid) {
-                        (
-                            cu.read_only,
-                            cu.hide_passwords,
-                            cu.manage || (is_manager && !cu.read_only && !cu.hide_passwords),
-                        )
-                    } else if let Some(cg) = cipher_sync_data.user_collections_groups.get(&self.uuid) {
-                        (
-                            cg.read_only,
-                            cg.hide_passwords,
-                            cg.manage || (is_manager && !cg.read_only && !cg.hide_passwords),
-                        )
-                    } else {
-                        (false, false, false)
-                    }
+            if cipher_sync_data.members.contains_key(&self.org_uuid) {
+                if let Some(cu) = cipher_sync_data.user_collections.get(&self.uuid) {
+                    (cu.read_only, cu.hide_passwords, cu.manage)
+                } else if let Some(cg) = cipher_sync_data.user_collections_groups.get(&self.uuid) {
+                    (cg.read_only, cg.hide_passwords, cg.manage)
+                } else {
+                    (false, false, false)
                 }
-                _ => (true, true, false),
+            } else {
+                (true, true, false)
             }
         } else {
             match Membership::find_confirmed_by_user_and_org(user_uuid, &self.org_uuid, conn).await {
-                Some(m) if m.has_full_access() => (false, false, m.atype >= MembershipType::Manager),
-                Some(m) if m.atype == MembershipType::Manager && self.is_manageable_by_user(user_uuid, conn).await => {
-                    (false, false, true)
-                }
-                // Like upstream's Collection_ReadByIdWithPermissions, the highest ranked of the member's own or else
-                // their groups' assignments, as in the sync above. A collection they aren't assigned to has neither
-                // restrictions nor the manage option.
-                Some(m) => match self.assigned_access(user_uuid, conn).await {
-                    Some((read_only, hide_passwords, manage)) => {
-                        let is_manager = m.atype == MembershipType::Manager || self.is_default_user_collection();
-                        (read_only, hide_passwords, manage || (is_manager && !read_only && !hide_passwords))
-                    }
-                    None => (false, false, false),
-                },
-                _ => (true, true, false),
+                Some(_) => self.assigned_access(user_uuid, conn).await.unwrap_or((false, false, false)),
+                None => (true, true, false),
             }
         };
 
@@ -197,13 +171,13 @@ impl Collection {
         json_object
     }
 
-    pub async fn can_access_collection(member: &Membership, col_id: &CollectionId, conn: &DbConn) -> bool {
+    /// Whether `member` is assigned to the collection, directly or through a group, which is what Bitwarden's Admin
+    /// Console calls assigned. The role doesn't count.
+    pub async fn is_assigned(member: &Membership, col_id: &CollectionId, conn: &DbConn) -> bool {
         member.has_status(MembershipStatus::Confirmed)
-            && (member.has_full_access()
-                || CollectionUser::has_access_to_collection_by_user(col_id, &member.user_uuid, conn).await
+            && (CollectionUser::has_access_to_collection_by_user(col_id, &member.user_uuid, conn).await
                 || (CONFIG.org_groups_enabled()
-                    && (GroupUser::has_full_access_by_member(&member.org_uuid, &member.uuid, conn).await
-                        || GroupUser::has_access_to_collection_by_member(col_id, &member.uuid, conn).await)))
+                    && GroupUser::has_access_to_collection_by_member(col_id, &member.uuid, conn).await))
     }
 }
 
@@ -315,15 +289,7 @@ impl Collection {
                     .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                     .filter(
                         users_collections::user_uuid
-                            .eq(user_uuid)
-                            // access_all never reaches another member's My Items collection
-                            .or(
-                                // Directly accessed collection
-                                users_organizations::access_all.eq(true).and(collections::default_user_uuid.is_null()), // access_all in Organization
-                            )
-                            .or(
-                                groups::access_all.eq(true).and(collections::default_user_uuid.is_null()), // access_all in groups
-                            )
+                            .eq(user_uuid) // Directly accessed collection
                             .or(
                                 // access via groups
                                 groups_users::users_organizations_uuid
@@ -351,11 +317,7 @@ impl Collection {
                             .and(users_organizations::user_uuid.eq(user_uuid.clone()))),
                     )
                     .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                    .filter(users_collections::user_uuid.eq(user_uuid).or(
-                        // Directly accessed collection
-                        // access_all in Organization, which never reaches another member's My Items collection
-                        users_organizations::access_all.eq(true).and(collections::default_user_uuid.is_null()),
-                    ))
+                    .filter(users_collections::user_uuid.eq(user_uuid)) // Directly accessed collection
                     .select(collections::all_columns)
                     .distinct()
                     .load::<Self>(conn)
@@ -539,11 +501,7 @@ impl Collection {
                 .filter(users_organizations::user_uuid.eq_any(user_uuids.clone()))
                 .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
                 // Every type below Admin, like `member.atype < MembershipType::Admin` above: Custom is stored as such
-                .filter(users_organizations::atype.eq_any([
-                    MembershipType::User as i32,
-                    MembershipType::Custom as i32,
-                    MembershipType::Manager as i32,
-                ]))
+                .filter(users_organizations::atype.eq_any([MembershipType::User as i32, MembershipType::Custom as i32]))
                 .select(users_organizations::user_uuid);
             let result = db_run! { conn:
                 mysql, postgresql {
@@ -634,16 +592,7 @@ impl Collection {
                     .filter(
                         users_collections::collection_uuid
                             .eq(uuid)
-                            .or(
-                                // Directly accessed collection
-                                users_organizations::access_all.eq(true).or(
-                                    // access_all in Organization
-                                    users_organizations::atype.eq_any(ORG_ADMIN_ATYPES), // Org admin or owner
-                                ),
-                            )
-                            .or(
-                                groups::access_all.eq(true), // access_all in groups
-                            )
+                            .or(users_organizations::atype.eq_any(ORG_ADMIN_ATYPES)) // Org admin or owner
                             .or(
                                 // access via groups
                                 groups_users::users_organizations_uuid
@@ -671,13 +620,11 @@ impl Collection {
                     )
                     .filter(collections::uuid.eq(uuid))
                     .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                    .filter(users_collections::collection_uuid.eq(uuid).or(
-                        // Directly accessed collection
-                        users_organizations::access_all.eq(true).or(
-                            // access_all in Organization
-                            users_organizations::atype.eq_any(ORG_ADMIN_ATYPES), // Org admin or owner
-                        ),
-                    ))
+                    .filter(
+                        users_collections::collection_uuid
+                            .eq(uuid) // Directly accessed collection
+                            .or(users_organizations::atype.eq_any(ORG_ADMIN_ATYPES)), // Org admin or owner
+                    )
                     .select(collections::all_columns)
                     .first::<Self>(conn)
                     .ok()
@@ -686,9 +633,11 @@ impl Collection {
         }
     }
 
+    /// Whether the user may put ciphers into this collection or take them out of it in their own vault. Like Bitwarden's
+    /// CollectionCipher_UpdateCollections, only the access they are assigned counts, never the role.
     pub async fn is_writable_by_user(&self, user_uuid: &UserId, conn: &DbConn) -> bool {
-        // Only its owner can put items into a My Items collection, admin rights and access_all don't reach into it.
-        // Like any collection access upstream, only while the owner is a confirmed member of the organization.
+        // Only its owner can put items into a My Items collection, admin rights don't reach into it. Like any collection
+        // access upstream, only while the owner is a confirmed member of the organization.
         if let Some(owner) = &self.default_user_uuid {
             return owner == user_uuid
                 && Membership::find_confirmed_by_user_and_org(user_uuid, &self.org_uuid, conn).await.is_some();
@@ -723,13 +672,9 @@ impl Collection {
                             .and(collections_groups::collections_uuid.eq(collections::uuid))),
                     )
                     .filter(
-                        users_organizations::atype
-                            .eq_any(ORG_ADMIN_ATYPES) // Org admin or owner
-                            .or(users_organizations::access_all.eq(true)) // access_all via membership
-                            .or(users_collections::collection_uuid
-                                .eq(&self.uuid) // write access given to collection
-                                .and(users_collections::read_only.eq(false)))
-                            .or(groups::access_all.eq(true)) // access_all via group
+                        users_collections::collection_uuid
+                            .eq(&self.uuid) // write access given to collection
+                            .and(users_collections::read_only.eq(false))
                             .or(collections_groups::collections_uuid
                                 .is_not_null() // write access given via group
                                 .and(collections_groups::read_only.eq(false))
@@ -759,12 +704,9 @@ impl Collection {
                             .and(users_collections::user_uuid.eq(user_uuid))),
                     )
                     .filter(
-                        users_organizations::atype
-                            .eq_any(ORG_ADMIN_ATYPES) // Org admin or owner
-                            .or(users_organizations::access_all.eq(true)) // access_all via membership
-                            .or(users_collections::collection_uuid
-                                .eq(&self.uuid) // write access given to collection
-                                .and(users_collections::read_only.eq(false))),
+                        users_collections::collection_uuid
+                            .eq(&self.uuid) // write access given to collection
+                            .and(users_collections::read_only.eq(false)),
                     )
                     .count()
                     .first::<i64>(conn)
@@ -793,72 +735,7 @@ impl Collection {
             .max_by_key(|&access| access_rank(access))
     }
 
-    pub async fn is_coll_manageable_by_user(uuid: &CollectionId, user_uuid: &UserId, conn: &DbConn) -> bool {
-        let uuid = uuid.to_string();
-        let user_uuid = user_uuid.to_string();
-        let groups_enabled = CONFIG.org_groups_enabled();
-        conn.run(move |conn| {
-            collections::table
-                .left_join(
-                    users_collections::table.on(users_collections::collection_uuid
-                        .eq(collections::uuid)
-                        .and(users_collections::user_uuid.eq(user_uuid.clone()))),
-                )
-                .left_join(
-                    users_organizations::table.on(collections::org_uuid
-                        .eq(users_organizations::org_uuid)
-                        .and(users_organizations::user_uuid.eq(user_uuid))),
-                )
-                .left_join(groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)))
-                .left_join(
-                    groups::table.on(groups::uuid
-                        .eq(groups_users::groups_uuid)
-                        .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
-                )
-                .left_join(
-                    collections_groups::table.on(collections_groups::groups_uuid
-                        .eq(groups_users::groups_uuid)
-                        .and(collections_groups::collections_uuid.eq(collections::uuid))),
-                )
-                .filter(collections::uuid.eq(&uuid))
-                .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                .filter(
-                    users_collections::collection_uuid
-                        .eq(&uuid)
-                        .and(users_collections::manage.eq(true))
-                        .or(
-                            // Directly accessed collection
-                            users_organizations::access_all.eq(true).or(
-                                // access_all in Organization
-                                users_organizations::atype.eq_any(ORG_ADMIN_ATYPES), // Org admin or owner
-                            ),
-                        )
-                        .or(groups_enabled.into_sql::<diesel::sql_types::Bool>().and(
-                            groups::access_all.eq(true).or(
-                                // access via groups
-                                groups_users::users_organizations_uuid.eq(users_organizations::uuid).and(
-                                    collections_groups::collections_uuid
-                                        .is_not_null()
-                                        .and(collections_groups::manage.eq(true)),
-                                ),
-                            ),
-                        )),
-                )
-                .count()
-                .first::<i64>(conn)
-                .ok()
-                .unwrap_or(0)
-                != 0
-        })
-        .await
-    }
-
-    pub async fn is_manageable_by_user(&self, user_uuid: &UserId, conn: &DbConn) -> bool {
-        Self::is_coll_manageable_by_user(&self.uuid, user_uuid, conn).await
-    }
-
-    // Whether the user has manage access to at least one collection in the org, directly or via a
-    // group. Org-scoped counterpart of is_coll_manageable_by_user.
+    // Whether the user has manage access to at least one collection in the org, directly or via a group.
     pub async fn has_manageable_collection_by_user(
         org_uuid: &OrganizationId,
         user_uuid: &UserId,
@@ -867,8 +744,8 @@ impl Collection {
         !Self::find_explicitly_manageable_by_user(org_uuid, user_uuid, conn).await.is_empty()
     }
 
-    // The collections of the org the user has manage access to by the manage option, directly or via a group.
-    // Unlike is_coll_manageable_by_user, neither the role nor any access_all counts.
+    // The collections of the org the user has manage access to by the manage option, directly or else via a group. The
+    // role doesn't count: an Owner or Admin manages every collection by it.
     pub async fn find_explicitly_manageable_by_user(
         org_uuid: &OrganizationId,
         user_uuid: &UserId,
@@ -902,7 +779,6 @@ impl Collection {
                 .filter(
                     users_collections::manage.eq(true).or(users_collections::user_uuid
                         .is_null()
-                        .or(users_organizations::atype.eq(MembershipType::Manager as i32))
                         .and(collections_groups::manage.eq(true))
                         .and::<_, diesel::sql_types::Bool>(groups_enabled)),
                 )
@@ -1342,12 +1218,12 @@ pub struct CollectionMembership {
 }
 
 impl CollectionMembership {
-    pub fn to_json_details_for_member(&self, membership_type: i32) -> Value {
+    pub fn to_json_details_for_member(&self) -> Value {
         json!({
             "id": self.membership_uuid,
             "readOnly": self.read_only,
             "hidePasswords": self.hide_passwords,
-            "manage": membership_type >= MembershipType::Admin || self.manage,
+            "manage": self.manage,
         })
     }
 }
