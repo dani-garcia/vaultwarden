@@ -23,8 +23,9 @@ set -euo pipefail
 VW_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-${VW_DIR}/target}"
 OUT_DIR="${TARGET_DIR}/sdk-live-tests"
-PORT=8099
-URL="http://127.0.0.1:${PORT}"
+# Match the emulator's storage URL
+PORT=4003
+URL="http://localhost:${PORT}"
 SEEDER_URL="${URL}/test/seeder"
 SEEDER_USERNAME="sdk-live-tests"
 SEEDER_PASSWORD="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
@@ -60,7 +61,23 @@ fi
 (cd "${TESTS_DIR}" && npm ci)
 
 server=""
-trap 'if [[ -n "${server}" ]]; then kill "${server}" 2>/dev/null || true; fi' EXIT
+patched=0
+cleanup() {
+  if [[ -n "${server}" ]]; then kill "${server}" 2>/dev/null || true; fi
+  if [[ ${patched} -eq 1 ]]; then git -C "${SDK_DIR}" apply -R "${PATCH}"; fi
+}
+trap cleanup EXIT
+
+# Upstream's live rotation test records the vault without its attachment files, then checks every attachment against
+# that recording after rotating. The patch adds the files to the recording, and is reverted on exit.
+PATCH="${VW_DIR}/tools/sdk-live-tests/live-attachments.patch"
+if git -C "${SDK_DIR}" apply --check "${PATCH}" 2>/dev/null; then
+  git -C "${SDK_DIR}" apply "${PATCH}"
+  patched=1
+else
+  echo "Warning: ${PATCH} doesn't apply to this SDK, the tests run without it." \
+    "Remove it if upstream records attachment files in live runs now, or update it." >&2
+fi
 
 # Starts a server on an empty database in $OUT_DIR/$1
 start_server() {

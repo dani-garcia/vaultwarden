@@ -1,6 +1,6 @@
 ---
-vault_version: "v2026.11.2"
-vault_image_digest: "sha256:bf02077dabcc0a4259b1cd0ff8279950c47c58615b7ab503c45dac866c7ff830"
+vault_version: "v2026.11.5"
+vault_image_digest: "sha256:a13b0237bd87c1bc141f4e6e13d9edd9cd228dc055fb3ffc6fd2bfaad15ebbd7"
 # Cross Compile Docker Helper Scripts v1.10.0
 # We use the linux/amd64 platform shell scripts since there is no difference between the different platform scripts
 # https://github.com/tonistiigi/xx | https://hub.docker.com/r/tonistiigi/xx/tags

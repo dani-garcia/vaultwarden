@@ -19,15 +19,15 @@
 # - From https://hub.docker.com/r/vaultwarden/web-vault/tags,
 #   click the tag name to view the digest of the image it currently points to.
 # - From the command line:
-#     $ docker pull docker.io/vaultwarden/web-vault:v2026.11.2
-#     $ docker image inspect --format "{{.RepoDigests}}" docker.io/vaultwarden/web-vault:v2026.11.2
-#     [docker.io/vaultwarden/web-vault@sha256:bf02077dabcc0a4259b1cd0ff8279950c47c58615b7ab503c45dac866c7ff830]
+#     $ docker pull docker.io/vaultwarden/web-vault:v2026.11.5
+#     $ docker image inspect --format "{{.RepoDigests}}" docker.io/vaultwarden/web-vault:v2026.11.5
+#     [docker.io/vaultwarden/web-vault@sha256:a13b0237bd87c1bc141f4e6e13d9edd9cd228dc055fb3ffc6fd2bfaad15ebbd7]
 #
 # - Conversely, to get the tag name from the digest:
-#     $ docker image inspect --format "{{.RepoTags}}" docker.io/vaultwarden/web-vault@sha256:bf02077dabcc0a4259b1cd0ff8279950c47c58615b7ab503c45dac866c7ff830
-#     [docker.io/vaultwarden/web-vault:v2026.11.2]
+#     $ docker image inspect --format "{{.RepoTags}}" docker.io/vaultwarden/web-vault@sha256:a13b0237bd87c1bc141f4e6e13d9edd9cd228dc055fb3ffc6fd2bfaad15ebbd7
+#     [docker.io/vaultwarden/web-vault:v2026.11.5]
 #
-FROM --platform=linux/amd64 docker.io/vaultwarden/web-vault@sha256:bf02077dabcc0a4259b1cd0ff8279950c47c58615b7ab503c45dac866c7ff830 AS vault
+FROM --platform=linux/amd64 docker.io/vaultwarden/web-vault@sha256:a13b0237bd87c1bc141f4e6e13d9edd9cd228dc055fb3ffc6fd2bfaad15ebbd7 AS vault
 
 ########################## Cross Compile Docker Helper Scripts ##########################
 ## We use the linux/amd64 no matter which Build Platform, since these are all bash scripts
