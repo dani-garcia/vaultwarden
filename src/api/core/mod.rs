@@ -211,6 +211,7 @@ fn config() -> Json<Value> {
         &CONFIG.experimental_client_feature_flags(),
         &FeatureFlagFilter::ValidOnly,
     );
+    // Clients(2025.10.0-2026.4.1), Mobile(2026.1.1-2026.4.2)
     feature_states.insert("pm-19148-innovation-archive".to_owned(), true);
 
     Json(json!({

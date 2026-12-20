@@ -1566,42 +1566,46 @@ pub enum PathType {
 }
 
 // Official available feature flags can be found here:
-// Server (v2026.2.1): https://github.com/bitwarden/server/blob/0e42725d0837bd1c0dabd864ff621a579959744b/src/Core/Constants.cs#L135
-// Client (v2026.2.1): https://github.com/bitwarden/clients/blob/f96380c3138291a028bdd2c7a5fee540d5c98ba5/libs/common/src/enums/feature-flag.enum.ts#L12
-// Android (v2026.2.1): https://github.com/bitwarden/android/blob/6902c19c0093fa476bbf74ccaa70c9f14afbb82f/core/src/main/kotlin/com/bitwarden/core/data/manager/model/FlagKey.kt#L31
-// iOS (v2026.2.1): https://github.com/bitwarden/ios/blob/cdd9ba1770ca2ffc098d02d12cc3208e3a830454/BitwardenShared/Core/Platform/Models/Enum/FeatureFlag.swift#L7
+// Server (v2026.11.4): https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Core/Constants.cs#L132
+// Client (web-v2026.11.5): https://github.com/bitwarden/clients/blob/d1b0353cbc60759b0638baaf8b37241b436d3a7f/libs/common/src/enums/feature-flag.enum.ts#L12
+// Android (v2026.12.0): https://github.com/bitwarden/android/blob/ea356b94ff090bde8329fd0a73589deeff7b8d0e/core/src/main/kotlin/com/bitwarden/core/data/manager/model/FlagKey.kt#L31
+// iOS (v2026.12.0): https://github.com/bitwarden/ios/blob/081eafd8886c4a8b252cf8d306ce7784e5ebd940/BitwardenShared/Core/Platform/Models/Enum/FeatureFlag.swift#L7
+//
+// Flags include the clients they affect and the version range from when they were added to when they were removed, for
+// easier maintenance.
 pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
     // Auth Team
-    "pm-5594-safari-account-switching",
-    "pm-32413-multi-client-password-management",
+    "pm-5594-safari-account-switching",          // Browser(2026.2.0-)
+    "pm-32413-multi-client-password-management", // Clients(2026.4.0-2026.11.0)
     // Autofill Team
-    "undetermined-cipher-scenario-logic",
-    "enable-basic-auth-response",
-    "fill-assist-targeting-rules",
-    "ssh-agent-v2",
-    "ssh-ecdsa",
-    "post-quantum-ssh-keys",
-    "windows-desktop-autotype",
-    "windows-desktop-autotype-ga",
+    "undetermined-cipher-scenario-logic", // Browser(2026.2.0-2026.10.2)
+    "enable-basic-auth-response",         // Clients(2026.9.0-)
+    "fill-assist-targeting-rules",        // Clients(2026.4.0-2026.11.1), Mobile(2026.7.0-)
+    "ssh-agent-v2",                       // Desktop(2026.4.0-2026.9.0)
+    "ssh-ecdsa",                          // Clients(2026.6.0-)
+    "post-quantum-ssh-keys",              // Clients(unreleased)
+    "windows-desktop-autotype",           // Clients(2025.8.0-)
+    "windows-desktop-autotype-ga",        // Clients(2026.7.0-), Mobile(unreleased)
     // Key Management Team
-    "innovation-sprint-shared-unlock-part-2",
-    "biometrics-sdk-ipc",
-    "windows-native-credential-sync",
-    "macos-native-credential-sync",
-    "enable-account-encryption-v2-jit-password-registration",
-    "pm-27278-v2-password-registration",
-    "p384-passkeys",
+    "innovation-sprint-shared-unlock-part-2", // Clients(2026.6.0-)
+    "biometrics-sdk-ipc",                     // Clients(2026.6.0-2026.11.1)
+    "windows-native-credential-sync",         // Desktop(2026.8.0-)
+    "macos-native-credential-sync",           // Desktop(2025.1.0-)
+    "enable-account-encryption-v2-jit-password-registration", // Clients(2026.1.0-2026.11.1), Mobile(2026.5.0-)
+    "pm-27278-v2-password-registration",      // Clients(2026.6.4-2026.11.1), Mobile(2026.5.0-)
+    "p384-passkeys",                          // Clients(2026.11.1-), Mobile(2026.12.0-)
     // Mobile Team
-    "pm-34171-card-scanner",
+    "pm-34171-card-scanner", // Mobile(2026.4.1-)
     // Platform Team
-    "pm-30529-webauthn-related-origins",
-    "content-script-ipc-channel-framework",
-    // Tools Team: read by the clients up to 2026.10 and by the Android and iOS apps
-    "pm-31885-send-controls",
+    "pm-30529-webauthn-related-origins",    // Clients(2026.2.0-2026.9.3)
+    "content-script-ipc-channel-framework", // Browser(2026.2.0-)
+    // Tools Team
+    "pm-31885-send-controls", // Clients(2026.4.0-2026.10.4), Mobile(2026.7.1-)
     // Vault Team
-    "pm-32009-new-item-types",
-    "pm-20558-migrate-myvault-to-myitems",
-    "pm-35928-premium-user-health-reports",
+    "pm-31948-org-user-notification-banner", // Clients(2026.6.2-2026.8.1), iOS(2026.6.1-)
+    "pm-32009-new-item-types",               // Clients(2026.4.0-), Mobile(2026.5.0-)
+    "pm-20558-migrate-myvault-to-myitems",   // Clients(2025.12.1-2026.5.1), Mobile(2026.1.0-2026.11.0)
+    "pm-35928-premium-user-health-reports",  // Browser(2026.10.0-)
 ];
 
 #[derive(Clone, Copy, Serialize)]
