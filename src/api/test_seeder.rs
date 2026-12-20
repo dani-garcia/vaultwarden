@@ -12,7 +12,8 @@
 //!   PBKDF2 at upstream's default of 5000 iterations.
 //! - `TestVectorUserScene`: one of the SDK's user test vectors (`test-vectors/users/*.json`), stored as it is: the
 //!   account and its vault are already encrypted. Unlike upstream, the address isn't mangled, since our master
-//!   password salt is the email, so a vector can be seeded once at a time. Text Sends are stored too.
+//!   password salt is the email, so a vector can be seeded once at a time. Text Sends and attachment files are stored
+//!   too.
 //!
 //! Ref: <https://github.com/bitwarden/server/blob/15c94ac58bf361a162381749c146d254a21b2098/util/SeederApi/Controllers/SeedController.cs#L11-L107>
 //! Ref: <https://github.com/bitwarden/server/blob/15c94ac58bf361a162381749c146d254a21b2098/util/Seeder/Scenes/SingleUserScene.cs#L38-L154>
@@ -315,6 +316,21 @@ struct VectorVault {
 struct VectorItem {
     id: String,
     encrypted: Value,
+    #[serde(default)]
+    keys: Value,
+}
+
+fn attachment_files(keys: &Value) -> ApiResult<HashMap<String, Vec<u8>>> {
+    let mut files = HashMap::new();
+    for (id, attachment) in keys["attachments"].as_object().into_iter().flatten() {
+        if let Some(encrypted) = attachment["contents"]["encrypted"].as_str() {
+            let Ok(file) = BASE64.decode(encrypted.as_bytes()) else {
+                err!(format!("The file of attachment {} isn't valid base64", id.escape_debug()))
+            };
+            files.insert(id.clone(), file);
+        }
+    }
+    Ok(files)
 }
 
 /// Upstream's scene, not merged there yet:
@@ -384,7 +400,8 @@ async fn test_vector_user_scene(vector: TestVector, play: &str, conn: &DbConn) -
     }
     let mut cipher_ids = serde_json::Map::new();
     for cipher in vector.vault.ciphers {
-        let cipher_id = seed_cipher(cipher.encrypted, &user.uuid, &folder_ids, conn).await?;
+        let files = attachment_files(&cipher.keys)?;
+        let cipher_id = seed_cipher(cipher.encrypted, &user.uuid, &folder_ids, files, conn).await?;
         cipher_ids.insert(cipher.id, json!(cipher_id));
     }
     for send in vector.vault.sends {
