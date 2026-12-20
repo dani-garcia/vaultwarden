@@ -407,7 +407,7 @@ async fn get_page_with_referer(url: &str, referer: &str) -> Result<Response, Err
 ///
 /// # Arguments
 /// * `href`  - A string which holds the href value or relative path.
-/// * `sizes` - The size of the icon if available as a <width>x<height> value like 32x32.
+/// * `sizes` - The space-separated sizes of the icon, e.g. "16x16 32x32".
 ///
 /// # Example
 /// ```
@@ -418,34 +418,25 @@ fn get_icon_priority(href: &str, sizes: &str) -> u8 {
     static PRIORITY_MAP: LazyLock<HashMap<&'static str, u8>> =
         LazyLock::new(|| HashMap::from([("png", 10), ("jpg", 20), ("jpeg", 20)]));
 
-    // Check if there is a dimension set
-    let (width, height) = parse_sizes(sizes);
+    if let Some(priority) = sizes.split_ascii_whitespace().filter_map(icon_size_priority).min() {
+        return priority;
+    }
 
-    // Check if there is a size given
-    if width != 0 && height != 0 {
-        // Only allow square dimensions
-        if width == height {
-            // Change priority by given size
-            if width == 32 {
-                1
-            } else if width == 64 {
-                2
-            } else if (24..=192).contains(&width) {
-                3
-            } else if width == 16 {
-                4
-            } else {
-                5
-            }
-        // There are dimensions available, but the image is not a square
-        } else {
-            200
-        }
-    } else {
-        match href.rsplit_once('.') {
-            Some((_, extension)) => PRIORITY_MAP.get(&*extension.to_ascii_lowercase()).copied().unwrap_or(30),
-            None => 30,
-        }
+    match href.rsplit_once('.') {
+        Some((_, extension)) => PRIORITY_MAP.get(&*extension.to_ascii_lowercase()).copied().unwrap_or(30),
+        None => 30,
+    }
+}
+
+fn icon_size_priority(size: &str) -> Option<u8> {
+    match parse_sizes(size) {
+        (0, _) | (_, 0) => None,
+        (width, height) if width != height => Some(200),
+        (32, _) => Some(1),
+        (64, _) => Some(2),
+        (24..=192, _) => Some(3),
+        (16, _) => Some(4),
+        _ => Some(5),
     }
 }
 
@@ -832,4 +823,18 @@ impl Emitter for FaviconEmitter {
     fn set_doctype_system_identifier(&mut self, _: &[u8]) {}
     fn set_force_quirks(&mut self) {}
     fn set_self_closing(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_icon_priority;
+
+    #[test]
+    fn favicon_priority_uses_best_size_regardless_of_order() {
+        let best = get_icon_priority("favicon.ico", "32x32");
+        assert_eq!(get_icon_priority("favicon.ico", "16x16 32x32"), best);
+        assert_eq!(get_icon_priority("favicon.ico", "32x32 16x16"), best);
+        assert_eq!(get_icon_priority("favicon.ico", "48x24\t64x64"), get_icon_priority("favicon.ico", "64x64"));
+        assert_eq!(get_icon_priority("favicon.png", "any"), get_icon_priority("favicon.png", ""));
+    }
 }
