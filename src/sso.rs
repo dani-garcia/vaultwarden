@@ -297,11 +297,11 @@ pub async fn exchange_code(
     if configured_claim == "name" {
         user_name = id_claims
             .name()
-            .and_then(|n| n.get(id_claims.locale().as_ref()).or_else(|| n.get(None)))
+            .and_then(|n| n.get(id_claims.locale()).or_else(|| n.get(None)))
             .or_else(|| {
                 user_info
                     .name()
-                    .and_then(|n| n.get(user_info.locale().as_ref()).or_else(|| n.get(None)))
+                    .and_then(|n| n.get(user_info.locale()).or_else(|| n.get(None)))
             })
             .map(|n| n.to_string())
             .filter(|s| !s.trim().is_empty());
