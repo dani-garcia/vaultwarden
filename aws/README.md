@@ -10,6 +10,7 @@ CloudFront CDN
 └─ Web-vault static assets S3 Bucket
 ```
 
+For the 1.38.0 deployment, start with the [release review and migration plan](UPGRADE-1.38.0.md).
 For upgrades of an existing deployment, follow the
 [serverless release runbook](RELEASE_RUNBOOK.md). It records the required
 branch order, build and changeset workflow, web-vault compatibility rule,
@@ -31,19 +32,19 @@ Given the confidential nature of data stored in Vaultwarden, it is *highly* reco
     * Parameters either have reasonable default values or can be left blank
 1. Note the "Output" values from the deploy command
     * These can also be retrieved later by running `sam list stack-outputs`
-1. Download the latest [web-vault build](https://github.com/dani-garcia/bw_web_builds/releases) and extract it
+1. Download the [web-vault build](https://github.com/dani-garcia/bw_web_builds/releases) pinned by `vault_version` in [DockerSettings.yaml](../docker/DockerSettings.yaml), verify the archive as described in the [runbook](RELEASE_RUNBOOK.md), and extract it
 1. Sync the web-vault build contents into the WebVaultAssetsBucket:
     * Inside the web-vault build folder run `aws s3 sync . s3://<WebVaultAssetsBucket>`, where `WebVaultAssetsBucket` is a stack output value
 1. You can now navigate to your instance at the location of your `CDNDomain` stack output value
 
 ## Building The Lambda Package Locally
-The GitHub Actions Lambda workflow builds inside Amazon Linux for arm64 and packages the contents of `target/lambda/vaultwarden`. To do the same locally, run the VS Code `Build Lambda package` task or run:
+The GitHub Actions Lambda workflow builds inside Amazon Linux 2023 for arm64 and packages the contents of `target/lambda/vaultwarden`. To do the same locally, run the VS Code `Build Lambda package` task or run:
 
 ```sh
 ./aws/build-lambda.sh
 ```
 
-This uses Docker with `public.ecr.aws/codebuild/amazonlinux2-aarch64-standard:3.0`, installs the same build dependencies as `.github/workflows/lambda.yml`, runs `cargo lambda build --verbose`, copies the required shared libraries, creates the placeholder web vault file, and writes `aws/vaultwarden-lambda.zip`.
+This uses Docker with `public.ecr.aws/amazonlinux/amazonlinux:2023`, installs the same build dependencies as `.github/workflows/lambda.yml`, runs `cargo lambda build --verbose --locked --features aws`, copies the required shared libraries, creates the placeholder web vault file, and writes `aws/vaultwarden-lambda.zip`.
 
 ## Custom Domain
 1. Create an AWS Certificate Manager (ACM) Certificate for your domain **in the us-east-1 region**

@@ -8,6 +8,10 @@ Loading this runbook does not authorize a deployment, history rewrite, or
 other external mutation. Confirm that the user's request includes each action
 before doing it.
 
+For [1.38.0](UPGRADE-1.38.0.md), run the release-specific restore drill,
+writer shutdown, single migration and verification before executing the
+backend changeset. A Lambda-only rollback is unsafe after migration.
+
 ## Deployment shape
 
 The branch and runtime layers are ordered as follows:
@@ -21,7 +25,8 @@ upstream release tag
 Production uses:
 
 - AWS profile `vaultwarden`.
-- The stack name and region in `aws/samconfig.toml`.
+- The stack name in `aws/samconfig.toml` and the confirmed deployment
+  region from the profile or SAM configuration.
 - An ARM64 Lambda package built by `aws/build-lambda.sh`.
 - A static web vault in the `WebVaultAssetsBucket` stack output.
 - The web-vault version pinned by `docker/DockerSettings.yaml` at the release
@@ -44,13 +49,14 @@ git log --graph --decorate --oneline --all -30
 The expected remotes are `upstream` for `dani-garcia/vaultwarden` and `origin`
 for this fork. Stop if either URL is unexpected.
 
-Preserve all existing changes before switching branches. Prefer a named stash
-that includes untracked files, then record its object ID. Do not discard,
-overwrite, or accidentally commit operator files such as
-`aws/samconfig.toml` or database dumps.
+Preserve all existing changes before switching branches. Keep database dumps
+out of Git, including stashes. Leave unrelated untracked files in place
+when switching branches is safe. For tracked changes, use a named stash
+and record its object ID. Avoid overwriting or committing operator files
+such as `aws/samconfig.toml` or database dumps.
 
 ```sh
-git stash push --include-untracked --message "operator state before release"
+git stash push --message "operator state before release"
 git stash list --format='%gd %H %s' -1
 ```
 
@@ -63,7 +69,7 @@ Set the requested release, fetch only from the upstream repository, and read
 the immutable GitHub release notes:
 
 ```sh
-release_version=1.37.2
+release_version=1.38.0
 git fetch upstream "refs/tags/${release_version}:refs/tags/${release_version}" \
   refs/heads/main:refs/remotes/upstream/main
 gh release view "${release_version}" --repo dani-garcia/vaultwarden
@@ -141,10 +147,10 @@ git diff --check "${release_version}..main"
 git status --short --branch
 ```
 
-The release-to-`aws-ses` range should contain the upstreamable OpenDAL HTTP
-transport, the separate AWS connector fix, and the SES layer unless the
-release already includes any of them. The `aws-ses`-to-`main` range should
-contain the DSQL, Lambda deployment, and release documentation commits.
+The release-to-`aws-ses` range should contain the SES layer and shared
+configuration. Upstream 1.38.0 already includes the OpenDAL transport and
+AWS connector. The `aws-ses`-to-`main` range should contain the DSQL,
+Lambda deployment, and release documentation commits.
 
 ## 4. Validate and publish source
 
@@ -239,8 +245,9 @@ curl -fsS https://vault.chasedouglas.net/api/config
 curl -fsS https://vault.chasedouglas.net/vw-version.json
 ```
 
-Resolve the actual stack name and region from `aws/samconfig.toml` if they are
-not `vaultwarden` and `us-east-2`. Do not commit that file merely to perform a
+Verify the stack name in `aws/samconfig.toml` and confirm the profile
+region with `aws configure get region --profile vaultwarden` when SAM
+does not specify one. Do not commit that file merely to perform a
 release.
 
 Build the SAM staging directory and create, but do not yet execute, a
