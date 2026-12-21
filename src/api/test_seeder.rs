@@ -12,7 +12,8 @@
 //!   PBKDF2 at upstream's default of 5000 iterations.
 //! - `TestVectorUserScene`: one of the SDK's user test vectors (`test-vectors/users/*.json`), stored as it is: the
 //!   account and its vault are already encrypted. Unlike upstream, the address isn't mangled, since our master
-//!   password salt is the email, so a vector can be seeded once at a time. Text Sends are stored too.
+//!   password salt is the email, so a vector can be seeded once at a time. Text Sends and attachment files are stored
+//!   too.
 //!
 //! Ref: <https://github.com/bitwarden/server/blob/15c94ac58bf361a162381749c146d254a21b2098/util/SeederApi/Controllers/SeedController.cs#L11-L107>
 //! Ref: <https://github.com/bitwarden/server/blob/15c94ac58bf361a162381749c146d254a21b2098/util/Seeder/Scenes/SingleUserScene.cs#L38-L154>
@@ -23,14 +24,12 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
+use aws_lc_rs::{
+    cipher::{AES_256, DecryptionContext, PaddedBlockEncryptingKey, UnboundCipherKey},
+    hkdf, hmac, pbkdf2,
+};
 use chrono::Utc;
 use data_encoding::{BASE64, HEXLOWER};
-use openssl::{
-    pkey::PKey,
-    rsa::Rsa,
-    symm::{Cipher, encrypt},
-};
-use ring::{hkdf, hmac, pbkdf2};
 use rocket::{
     Request, Route,
     http::Status,
@@ -227,9 +226,9 @@ impl V1Keys {
         let user_key = crypto::get_random_bytes::<64>();
         let wrapped_user_key = enc_string(&user_key, &stretched_enc, &stretched_mac)?;
 
-        let key_pair = PKey::from_rsa(Rsa::generate(2048)?)?;
-        let private_key = enc_string(&key_pair.private_key_to_pkcs8()?, &user_key[..32], &user_key[32..])?;
-        let public_key = BASE64.encode(&key_pair.public_key_to_der()?);
+        let rsa_key = crypto::rsa_private_key()?;
+        let private_key = enc_string(crypto::rsa_pkcs8_der(&rsa_key)?.as_bytes(), &user_key[..32], &user_key[32..])?;
+        let public_key = BASE64.encode(crypto::rsa_pub_pkcs1_der(&rsa_key)?.as_bytes());
 
         Ok(Self {
             master_password_hash,
@@ -259,10 +258,16 @@ fn hkdf_expand(key: &[u8; 32], info: &[u8]) -> [u8; 32] {
 
 /// An `AesCbc256_HmacSha256_B64` (type 2) EncString.
 fn enc_string(plaintext: &[u8], enc_key: &[u8], mac_key: &[u8]) -> ApiResult<String> {
-    let iv = crypto::get_random_bytes::<16>();
-    let ciphertext = encrypt(Cipher::aes_256_cbc(), enc_key, Some(&iv), plaintext)?;
-    let mac = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, mac_key), &[iv.as_slice(), &ciphertext].concat());
-    Ok(format!("2.{}|{}|{}", BASE64.encode(&iv), BASE64.encode(&ciphertext), BASE64.encode(mac.as_ref())))
+    let mut in_out_buffer = Vec::from(plaintext);
+    let key = UnboundCipherKey::new(&AES_256, enc_key)?;
+    let encrypting_key = PaddedBlockEncryptingKey::cbc_pkcs7(key)?;
+    let DecryptionContext::Iv128(iv) = encrypting_key.encrypt(&mut in_out_buffer)? else {
+        err!("CBC encoding should always return an IV")
+    };
+
+    let mac =
+        hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, mac_key), &[iv.as_ref(), in_out_buffer.as_slice()].concat());
+    Ok(format!("2.{}|{}|{}", BASE64.encode(iv.as_ref()), BASE64.encode(&in_out_buffer), BASE64.encode(mac.as_ref())))
 }
 
 /// A user test vector; only what a server holds is read from it.
@@ -311,6 +316,21 @@ struct VectorVault {
 struct VectorItem {
     id: String,
     encrypted: Value,
+    #[serde(default)]
+    keys: Value,
+}
+
+fn attachment_files(keys: &Value) -> ApiResult<HashMap<String, Vec<u8>>> {
+    let mut files = HashMap::new();
+    for (id, attachment) in keys["attachments"].as_object().into_iter().flatten() {
+        if let Some(encrypted) = attachment["contents"]["encrypted"].as_str() {
+            let Ok(file) = BASE64.decode(encrypted.as_bytes()) else {
+                err!(format!("The file of attachment {} isn't valid base64", id.escape_debug()))
+            };
+            files.insert(id.clone(), file);
+        }
+    }
+    Ok(files)
 }
 
 /// Upstream's scene, not merged there yet:
@@ -380,7 +400,8 @@ async fn test_vector_user_scene(vector: TestVector, play: &str, conn: &DbConn) -
     }
     let mut cipher_ids = serde_json::Map::new();
     for cipher in vector.vault.ciphers {
-        let cipher_id = seed_cipher(cipher.encrypted, &user.uuid, &folder_ids, conn).await?;
+        let files = attachment_files(&cipher.keys)?;
+        let cipher_id = seed_cipher(cipher.encrypted, &user.uuid, &folder_ids, files, conn).await?;
         cipher_ids.insert(cipher.id, json!(cipher_id));
     }
     for send in vector.vault.sends {
@@ -456,7 +477,10 @@ fn json_str(value: &Value, field: &str) -> ApiResult<String> {
 
 #[cfg(test)]
 mod tests {
-    use openssl::symm::decrypt;
+    use aws_lc_rs::cipher::PaddedBlockDecryptingKey;
+    use aws_lc_rs::iv::{FixedLength, IV_LEN_128_BIT};
+    use rsa::PrivateKey;
+    use rsa::pkcs8::DecodePrivateKey;
 
     use super::*;
 
@@ -481,7 +505,12 @@ mod tests {
         };
         let key = hmac::Key::new(hmac::HMAC_SHA256, mac_key);
         hmac::verify(&key, &[iv.as_slice(), ciphertext].concat(), mac).unwrap();
-        decrypt(Cipher::aes_256_cbc(), enc_key, Some(iv), ciphertext).unwrap()
+
+        let mut buffer = ciphertext.to_owned();
+        let key = UnboundCipherKey::new(&AES_256, enc_key).unwrap();
+        let decrypting_key = PaddedBlockDecryptingKey::cbc_pkcs7(key).unwrap();
+        let context = DecryptionContext::Iv128(FixedLength::<IV_LEN_128_BIT>::try_from(iv.as_slice()).unwrap());
+        decrypting_key.decrypt(&mut buffer, context).unwrap().to_vec()
     }
 
     #[test]
@@ -505,7 +534,7 @@ mod tests {
         assert_eq!(user_key.len(), 64);
 
         let pkcs8 = dec_string(&keys.private_key, &user_key[..32], &user_key[32..]);
-        let private_key = PKey::private_key_from_pkcs8(&pkcs8).unwrap();
-        assert_eq!(BASE64.encode(&private_key.public_key_to_der().unwrap()), keys.public_key);
+        let private_key = PrivateKey::from_pkcs8_der(&pkcs8).unwrap();
+        assert_eq!(BASE64.encode(crypto::rsa_pub_pkcs1_der(&private_key).unwrap().as_bytes()), keys.public_key);
     }
 }

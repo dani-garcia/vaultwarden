@@ -2,11 +2,17 @@ use std::{collections::HashSet, str::FromStr, sync::LazyLock, time::Duration};
 
 use rocket::{Route, serde::json::Json};
 use serde_json::Value;
+use serde_with::{
+    IfIsHumanReadable,
+    base64::{Base64, UrlSafe},
+    formats::Unpadded,
+    serde_as,
+};
 use url::Url;
 use uuid::Uuid;
 use webauthn_rs::{
     Webauthn, WebauthnBuilder,
-    prelude::{Base64UrlSafeData, Credential, Passkey, PasskeyAuthentication, PasskeyRegistration},
+    prelude::{Credential, Passkey, PasskeyAuthentication, PasskeyRegistration},
 };
 use webauthn_rs_proto::{
     AuthenticationExtensionsClientOutputs, AuthenticatorAssertionResponseRaw, AuthenticatorAttestationResponseRaw,
@@ -201,23 +207,28 @@ struct EnableWebauthnData {
     user_verification_token: String,
 }
 
+#[serde_as]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RegisterPublicKeyCredentialCopy {
     pub id: String,
-    pub raw_id: Base64UrlSafeData,
+    #[serde_as(as = "IfIsHumanReadable<Base64<UrlSafe, Unpadded>>")]
+    pub raw_id: Vec<u8>,
     pub response: AuthenticatorAttestationResponseRawCopy,
     pub r#type: String,
 }
 
 // This is copied from AuthenticatorAttestationResponseRaw to change clientDataJSON to clientDataJson
+#[serde_as]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthenticatorAttestationResponseRawCopy {
     #[serde(rename = "AttestationObject", alias = "attestationObject")]
-    pub attestation_object: Base64UrlSafeData,
+    #[serde_as(as = "IfIsHumanReadable<Base64<UrlSafe, Unpadded>>")]
+    pub attestation_object: Vec<u8>,
     #[serde(rename = "clientDataJson", alias = "clientDataJSON")]
-    pub client_data_json: Base64UrlSafeData,
+    #[serde_as(as = "IfIsHumanReadable<Base64<UrlSafe, Unpadded>>")]
+    pub client_data_json: Vec<u8>,
 }
 
 impl From<RegisterPublicKeyCredentialCopy> for RegisterPublicKeyCredential {
@@ -236,11 +247,13 @@ impl From<RegisterPublicKeyCredentialCopy> for RegisterPublicKeyCredential {
     }
 }
 
+#[serde_as]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicKeyCredentialCopy {
     pub id: String,
-    pub raw_id: Base64UrlSafeData,
+    #[serde_as(as = "IfIsHumanReadable<Base64<UrlSafe, Unpadded>>")]
+    pub raw_id: Vec<u8>,
     pub response: AuthenticatorAssertionResponseRawCopy,
     #[serde(default)]
     pub extensions: AuthenticationExtensionsClientOutputs,
@@ -248,14 +261,19 @@ pub struct PublicKeyCredentialCopy {
 }
 
 // This is copied from AuthenticatorAssertionResponseRaw to change clientDataJSON to clientDataJson
+#[serde_as]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthenticatorAssertionResponseRawCopy {
-    pub authenticator_data: Base64UrlSafeData,
+    #[serde_as(as = "IfIsHumanReadable<Base64<UrlSafe, Unpadded>>")]
+    pub authenticator_data: Vec<u8>,
     #[serde(rename = "clientDataJson", alias = "clientDataJSON")]
-    pub client_data_json: Base64UrlSafeData,
-    pub signature: Base64UrlSafeData,
-    pub user_handle: Option<Base64UrlSafeData>,
+    #[serde_as(as = "IfIsHumanReadable<Base64<UrlSafe, Unpadded>>")]
+    pub client_data_json: Vec<u8>,
+    #[serde_as(as = "IfIsHumanReadable<Base64<UrlSafe, Unpadded>>")]
+    pub signature: Vec<u8>,
+    #[serde_as(as = "Option<IfIsHumanReadable<Base64<UrlSafe, Unpadded>>>")]
+    pub user_handle: Option<Vec<u8>>,
 }
 
 impl From<PublicKeyCredentialCopy> for PublicKeyCredential {
@@ -366,7 +384,7 @@ async fn inner_delete_webauthns(
     let mut migrated = false;
 
     keys.extract_if(.., |key| !retain(key)).for_each(|key| {
-        removed.insert(key.credential.cred_id().to_vec());
+        removed.insert(key.credential.cred_id().clone());
         migrated |= key.migrated;
     });
 
@@ -511,6 +529,10 @@ pub async fn validate_webauthn_login(user_id: &UserId, response: &str, conn: &Db
     )
 }
 
+#[serde_as]
+#[derive(Debug, Deserialize)]
+struct Base64UrlSafeData(#[serde_as(as = "IfIsHumanReadable<Base64<UrlSafe, Unpadded>>")] Vec<u8>);
+
 fn check_and_update_backup_eligible(
     rsp: &PublicKeyCredential,
     registrations: &mut Vec<WebauthnRegistration>,
@@ -545,7 +567,7 @@ fn check_and_update_backup_eligible(
                                 if cred.get("cred_id").is_some_and(|v| {
                                     // Deserialize to a [u8] so it can be compared using `ct_eq` with the `rsp_id`
                                     let cred_id_slice: Base64UrlSafeData = serde_json::from_value(v.clone()).unwrap();
-                                    ct_eq(cred_id_slice, rsp_id)
+                                    ct_eq(cred_id_slice.0, rsp_id)
                                 }) {
                                     cred["backup_eligible"] = Value::Bool(backup_eligible);
                                     cred["backup_state"] = Value::Bool(backup_state);

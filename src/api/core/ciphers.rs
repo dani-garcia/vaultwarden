@@ -835,12 +835,14 @@ fn set_cipher_content(cipher: &mut Cipher, data: &mut CipherData) -> EmptyResult
 }
 
 /// Stores a personal cipher that is already encrypted, as [`save_cipher_data`] stores it but without its checks, events
-/// and pushes, for the test seeder (`unsafe_test_mode`). `folder_ids` maps the cipher's folder to a seeded one.
+/// and pushes, for the test seeder (`unsafe_test_mode`). `folder_ids` maps the cipher's folder to a seeded one, and
+/// `attachment_files` holds the encrypted files of its attachments by attachment id.
 #[cfg(feature = "unsafe_test_mode")]
 pub async fn seed_cipher(
     encrypted: Value,
     user_id: &UserId,
     folder_ids: &HashMap<FolderId, FolderId>,
+    mut attachment_files: HashMap<String, Vec<u8>>,
     conn: &DbConn,
 ) -> api::ApiResult<CipherId> {
     // Not in the request model, but a trashed cipher has to stay trashed
@@ -863,7 +865,6 @@ pub async fn seed_cipher(
         cipher.set_archived_at(parse_seed_date(&archived_date)?, user_id, conn).await?;
     }
 
-    // Only the metadata: the files of a seeded cipher's attachments don't exist
     for attachment in data.attachments.as_ref().and_then(Value::as_array).into_iter().flatten() {
         let (Some(id), Some(file_name)) = (attachment["id"].as_str(), attachment["fileName"].as_str()) else {
             err!("A seeded attachment needs an id and a file name")
@@ -883,7 +884,12 @@ pub async fn seed_cipher(
             err!(format!("An attachment with id {id} already exists"))
         }
         let key = attachment["key"].as_str().map(str::to_owned);
-        Attachment::new(id, cipher.uuid.clone(), file_name.to_owned(), size.unwrap_or(0), key).save(conn).await?;
+        let attachment = Attachment::new(id, cipher.uuid.clone(), file_name.to_owned(), size.unwrap_or(0), key);
+        attachment.save(conn).await?;
+        if let Some(file) = attachment_files.remove(&attachment.id.0) {
+            let operator = CONFIG.opendal_operator_for_path_type(&PathType::Attachments)?;
+            operator.write(&attachment.get_file_path(), file).await?;
+        }
     }
     Ok(cipher.uuid)
 }
@@ -2924,12 +2930,13 @@ impl CipherSyncData {
             cipher_attachments.entry(attachment.cipher_uuid.clone()).or_default().push(attachment);
         }
 
-        // Generate a HashMap with the Cipher UUID as key and one or more Collection UUID's
-        let user_cipher_collections = Cipher::get_collections_with_cipher_by_user(user_id.clone(), None, conn).await;
-        let mut cipher_collections: HashMap<CipherId, Vec<CollectionId>> =
-            HashMap::with_capacity(user_cipher_collections.len());
-        for (cipher, collection) in user_cipher_collections {
-            cipher_collections.entry(cipher).or_default().push(collection);
+        // Generate a HashMap with the Cipher UUID as key and one or more Collection UUID's. The organization vault
+        // lists every collection of its ciphers instead, so it fills this map itself.
+        let mut cipher_collections: HashMap<CipherId, Vec<CollectionId>> = HashMap::new();
+        if sync_type == CipherSyncType::User {
+            for (cipher, collection) in Cipher::get_collections_with_cipher_by_user(user_id.clone(), None, conn).await {
+                cipher_collections.entry(cipher).or_default().push(collection);
+            }
         }
 
         // Generate a HashMap with the User_Collections UUID as key and the CollectionUser record

@@ -438,6 +438,7 @@ mod tests {
     use openidconnect::{AuthUrl, IssuerUrl, JsonWebKeySet, TokenUrl, UserInfoUrl};
 
     use super::*;
+    use crate::crypto;
     use crate::db::test_db;
 
     // Answers every request with `response`, after reading the whole request.
@@ -483,8 +484,8 @@ mod tests {
     }
 
     fn test_client(base: &str) -> Client {
-        // main() installs this at startup. Err means another test already installed it.
-        rustls::crypto::ring::default_provider().install_default().ok();
+        // main() installs this at startup
+        crypto::install_rustls_crypto_provider();
         let core_client = CoreClient::new(
             ClientId::new("vaultwarden".to_owned()),
             IssuerUrl::new(base.to_owned()).unwrap(),
@@ -637,7 +638,7 @@ mod tests {
         .set_token_endpoint(Some(TokenUrl::new(format!("{base}/token")).unwrap()))
         .set_userinfo_endpoint(Some(UserInfoUrl::new(format!("{base}/userinfo")).unwrap()));
         let status = |metadata: CoreProviderMetadata| {
-            rustls::crypto::ring::default_provider().install_default().ok();
+            crypto::install_rustls_crypto_provider();
             let http_client = OidcHttpClient {
                 client: reqwest::Client::new(),
             };

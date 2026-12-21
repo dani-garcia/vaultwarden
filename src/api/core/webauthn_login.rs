@@ -13,7 +13,7 @@ use url::Url;
 use uuid::Uuid;
 use webauthn_rs::{
     Webauthn, WebauthnBuilder,
-    prelude::{CredentialID, DiscoverableAuthentication, DiscoverableKey, PasskeyRegistration},
+    prelude::{DiscoverableAuthentication, PasskeyRegistration},
 };
 use webauthn_rs_proto::{
     AuthenticatorSelectionCriteria, PublicKeyCredential, ResidentKeyRequirement, UserVerificationPolicy,
@@ -214,8 +214,7 @@ async fn assert_credential(
     };
 
     let mut passkey = credential.passkey()?;
-    let Ok(result) = webauthn.finish_discoverable_authentication(response, state, &[DiscoverableKey::from(&passkey)])
-    else {
+    let Ok(result) = webauthn.finish_discoverable_authentication_v2(response, state, &passkey) else {
         err!("Invalid credential", format!("IP: {ip}."))
     };
     passkey.update_credential(&result);
@@ -265,7 +264,6 @@ async fn post_attestation_options(data: Json<PasswordOrOtpData>, headers: Header
         .await
         .iter()
         .filter_map(|c| data_encoding::BASE64URL_NOPAD.decode(c.credential_id.as_bytes()).ok())
-        .map(CredentialID::from)
         .collect();
 
     let (mut challenge, state) = webauthn_login()?.start_passkey_registration(

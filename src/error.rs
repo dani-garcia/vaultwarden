@@ -50,7 +50,6 @@ use lettre::address::AddressError as AddrErr;
 use lettre::error::Error as LettreErr;
 use lettre::transport::smtp::Error as SmtpErr;
 use opendal::Error as OpenDALErr;
-use openssl::error::ErrorStack as SSLErr;
 use regex::Error as RegexErr;
 use reqwest::Error as ReqErr;
 use rocket::error::Error as RocketErr;
@@ -98,8 +97,13 @@ make_error! {
     Lettre(LettreErr): has_source, api_error,
     Address(AddrErr):  has_source, api_error,
     Smtp(SmtpErr):     has_source, api_error,
-    OpenSSL(SSLErr):   has_source, api_error,
     Rocket(RocketErr): has_source, api_error,
+
+    AwsLcUnspecified(aws_lc_rs::error::Unspecified):    has_source, api_error,
+    RsaError(rsa::Error):                               has_source, api_error,
+    RsaPkcs1Error(rsa::pkcs1::Error):                   has_source, api_error,
+    RsaPkcs8Error(rsa::pkcs8::Error):                   has_source, api_error,
+    SpkiError(spki::Error):                             has_source, api_error,
 
     DieselCon(DieselConErr): has_source, api_error,
     Webauthn(WebauthnErr):   has_source, api_error,

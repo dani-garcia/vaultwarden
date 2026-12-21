@@ -17,6 +17,7 @@ use crate::{
         ManageUsersHeaders, ManagerHeaders, ManagerHeadersLoose, OrgMemberHeaders, OwnerHeaders, decode_invite,
         member_may,
     },
+    crypto::{rsa_private_key, rsa_spki_der},
     db::{
         DbConn,
         models::{
@@ -1018,7 +1019,6 @@ async fn get_org_details_impl(
     let mut cipher_sync_data = CipherSyncData::new(user_id, CipherSyncType::Organization, conn).await;
     // Every cipher of the organization is listed, so list every collection of them too. The My Items ones are
     // sorted out below.
-    cipher_sync_data.cipher_collections = HashMap::new();
     for (cipher_id, collection_id) in Cipher::get_collections_with_cipher_by_organization(org_id, conn).await {
         cipher_sync_data.cipher_collections.entry(cipher_id).or_default().push(collection_id);
     }
@@ -1368,7 +1368,22 @@ async fn send_invite(
             new_member.set_custom_permissions(permissions);
         }
         new_member.status = member_status;
-        new_member.save(&conn).await?;
+        // The membership and the access it was invited with are saved together, before the invitation mail, like
+        // upstream: a failure must not leave the member with part of their collections and groups
+        conn.transaction(async || {
+            new_member.save(&conn).await?;
+            if !access_all {
+                for col in &posted_collections {
+                    CollectionUser::save(&user.uuid, &col.id, col.read_only, col.hide_passwords, col.manage, &conn)
+                        .await?;
+                }
+            }
+            for group_id in &data.groups {
+                GroupUser::new(group_id.clone(), new_member.uuid.clone()).save(&conn).await?;
+            }
+            Ok(())
+        })
+        .await?;
 
         if CONFIG.mail_enabled() {
             let org_name = if let Some(org) = Organization::find_by_uuid(&org_id, &conn).await {
@@ -1407,18 +1422,6 @@ async fn send_invite(
             &conn,
         )
         .await;
-
-        // If no accessAll, add the collections received
-        if !access_all {
-            for col in &posted_collections {
-                CollectionUser::save(&user.uuid, &col.id, col.read_only, col.hide_passwords, col.manage, &conn).await?;
-            }
-        }
-
-        for group_id in &data.groups {
-            let group_entry = GroupUser::new(group_id.clone(), new_member.uuid.clone());
-            group_entry.save(&conn).await?;
-        }
     }
 
     Ok(())
@@ -3133,7 +3136,7 @@ async fn restore_member_impl(
         err!("Organization not found", "Organization id's do not match");
     }
     match Membership::find_by_uuid_and_org(member_id, org_id, conn).await {
-        Some(mut member) if member.status < MembershipStatus::Accepted as i32 => {
+        Some(mut member) if member.status < MembershipStatus::Invited as i32 => {
             if member.user_uuid == headers.user.uuid {
                 err!("You cannot restore yourself")
             }
@@ -3668,8 +3671,8 @@ async fn get_organization_public_key(org_id: OrganizationId, headers: Headers, c
 /// so it is made once and its private half dropped.
 async fn fake_sso_org_public_key() -> ApiResult<String> {
     static PUBLIC_KEY: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
-        let der = openssl::rsa::Rsa::generate(2048).and_then(|rsa| rsa.public_key_to_der()).ok()?;
-        Some(data_encoding::BASE64.encode(&der))
+        let rsa_key = rsa_private_key().ok()?;
+        Some(data_encoding::BASE64.encode(rsa_spki_der(&rsa_key).ok()?.as_bytes()))
     });
 
     let Ok(Some(public_key)) = tokio::task::spawn_blocking(|| PUBLIC_KEY.clone()).await else {
@@ -3709,6 +3712,9 @@ async fn recover_account(
 ) -> EmptyResult {
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
+    }
+    if !req.reset_master_password && !req.reset_two_factor {
+        err!("At least one recovery action must be requested.")
     }
     let Some(org) = Organization::find_by_uuid(&org_id, &conn).await else {
         err!("Required organization not found")
