@@ -22,6 +22,9 @@ fn main() {
     #[cfg(feature = "aws")]
     println!("cargo:rustc-cfg=aws");
 
+    #[cfg(feature = "dsql")]
+    println!("cargo:rerun-if-changed=migrations/dsql");
+
     // Rerun when these paths are changed.
     // Someone could have checked-out a tag or specific commit, but no other files changed.
     println!("cargo:rerun-if-changed=.git");

@@ -340,7 +340,9 @@ impl DbConnType {
         }
 
         #[cfg(not(sqlite))]
-        err!("`DATABASE_URL` does not match any known database scheme (mysql://, mariadb://, postgresql://, dsql://, sqlite://)")
+        err!(
+            "`DATABASE_URL` does not match any known database scheme (mysql://, mariadb://, postgresql://, dsql://, sqlite://)"
+        )
     }
 
     pub fn get_init_stmts(self) -> String {
@@ -637,20 +639,7 @@ mod postgresql_migrations {
 }
 
 #[cfg(dsql)]
-mod dsql_migrations {
-    use diesel::Connection;
-    use diesel_migrations::{EmbeddedMigrations, MigrationHarness};
-
-    pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations/dsql");
-
-    pub fn run_migrations(db_url: &str) -> Result<(), super::Error> {
-        let db_url = super::dsql::psql_url(db_url)?;
-        let mut connection = diesel::pg::PgConnection::establish(&db_url)?;
-
-        connection.run_pending_migrations(MIGRATIONS).expect("Error running DSQL migrations");
-        Ok(())
-    }
-}
+pub(crate) mod dsql_migrations;
 
 /// A throwaway SQLite database with the real schema, for tests that need to run queries.
 #[cfg(all(test, sqlite))]
