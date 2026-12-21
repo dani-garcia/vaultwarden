@@ -2560,19 +2560,15 @@ async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: H
         err!(format!("Error: device {device_id} should be present before a token can be assigned"))
     };
 
-    // Check if the new token is the same as the registered token
-    // Although upstream seems to always register a device on login, we do not.
-    // Unless this causes issues, lets keep it this way, else we might need to also register on every login.
-    if device.push_token.as_ref() == Some(&token) {
-        debug!("Device {device_id} for user {} is already registered and token is identical", headers.user.uuid);
-        return Ok(());
+    if device.push_token.as_ref() != Some(&token) {
+        device.push_token = Some(token);
+
+        if let Err(e) = device.save(true, &conn).await {
+            err!(format!("An error occurred while trying to save the device push token: {e}"));
+        }
     }
 
-    device.push_token = Some(token);
-    if let Err(e) = device.save(true, &conn).await {
-        err!(format!("An error occurred while trying to save the device push token: {e}"));
-    }
-
+    // The relay registration can be missing even when the token is unchanged.
     register_push_device(&mut device, &conn).await?;
 
     Ok(())
