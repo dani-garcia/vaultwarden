@@ -46,7 +46,7 @@ restore_ownership() {
 }
 trap restore_ownership EXIT
 
-yum install -y gcc gcc-c++ make pkgconf-pkg-config openssl-devel libpq-devel \
+yum install -y gcc gcc-c++ cmake make pkgconf-pkg-config openssl-devel libpq-devel \
     krb5-devel openldap-devel libxcrypt unzip xz zip git tar gzip
 
 if ! command -v rustup >/dev/null 2>&1; then
