@@ -14,7 +14,7 @@ use crate::{
     CONFIG,
     api::{
         AnonymousNotify, ApiResult, EmptyResult, JsonResult, LogOutReason, Notify, PasswordOrOtpData, UpdateType,
-        core::{accept_org_invite, log_user_event, two_factor::email},
+        core::{accept_org_invite, log_user_event, notify_pending_auto_confirm, two_factor::email},
         master_password_policy, push_logout_to_relay, register_push_device, unregister_push_device,
     },
     auth::{ClientHeaders, ClientIp, Headers, decode_delete, decode_invite, decode_verify_email},
@@ -747,13 +747,13 @@ fn validate_set_password_shape(body: &Value) -> EmptyResult {
 }
 
 #[post("/accounts/set-password", data = "<data>")]
-async fn post_set_password(data: Json<Value>, headers: Headers, conn: DbConn) -> JsonResult {
+async fn post_set_password(data: Json<Value>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
     let data = data.into_inner();
     validate_set_password_shape(&data)?;
     let Ok(data) = serde_json::from_value::<SetPasswordData>(data) else {
         err_code!("Unexpected SetPasswordData format", Status::UnprocessableEntity.code)
     };
-    set_initial_password(data, true, headers, &conn).await?;
+    set_initial_password(data, true, headers, &conn, &nt).await?;
 
     Ok(Json(json!({
       "object": "set-password",
@@ -766,6 +766,7 @@ async fn post_sso_jit_provision_finish_password(
     data: Json<SsoJitProvisionFinishPasswordData>,
     headers: Headers,
     conn: DbConn,
+    nt: Notify<'_>,
 ) -> EmptyResult {
     let data = data.into_inner();
     if data.account_keys.is_some() == data.keys.is_some() {
@@ -778,7 +779,7 @@ async fn post_sso_jit_provision_finish_password(
         master_password_hint: data.master_password_hint,
         org_identifier: Some(data.org_identifier),
     };
-    set_initial_password(set_password, data.accept_organization_invite, headers, &conn).await
+    set_initial_password(set_password, data.accept_organization_invite, headers, &conn, &nt).await
 }
 
 async fn set_initial_password(
@@ -786,6 +787,7 @@ async fn set_initial_password(
     accept_invitation: bool,
     headers: Headers,
     conn: &DbConn,
+    nt: &Notify<'_>,
 ) -> EmptyResult {
     if data.master_password_hint.as_ref().is_some_and(|h| h.encode_utf16().nth(50).is_some()) {
         err!("The field MasterPasswordHint must be a string with a maximum length of 50.")
@@ -828,7 +830,7 @@ async fn set_initial_password(
     }
 
     // Accepts without the invitation token, so only the ids `SSO_ONLY` invitation links carry (`mail::send_invite`)
-    if accept_invitation
+    let accepted_member = if accept_invitation
         && let Some(identifier) = data.org_identifier
         && CONFIG.sso_enabled()
         && CONFIG.sso_only()
@@ -843,8 +845,14 @@ async fn set_initial_password(
             err!("Failed to retrieve the invitation")
         };
 
-        accept_org_invite(&user, membership, None, conn).await?;
-    }
+        let member_id = membership.uuid.clone();
+        // The identity provider has to vouch for the address, as nothing else does here
+        let address_proven = !CONFIG.sso_allow_unknown_email_verification();
+        accept_org_invite(&user, membership, None, address_proven, conn).await?;
+        Some(member_id)
+    } else {
+        None
+    };
 
     if CONFIG.mail_enabled() {
         mail::send_welcome(&user.email.to_lowercase()).await?;
@@ -858,7 +866,13 @@ async fn set_initial_password(
     if let Some(account_keys) = account_keys {
         account_keys.save_signature_key_pair(&user.uuid, conn).await?;
     }
-    user.save(conn).await
+    user.save(conn).await?;
+
+    // Not before the public key is stored, which the member is confirmed with
+    if let Some(member_id) = accepted_member {
+        notify_pending_auto_confirm(&member_id, conn, nt).await;
+    }
+    Ok(())
 }
 
 #[get("/accounts/profile")]
@@ -1818,7 +1832,8 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
             data.unlock_data.emergency_access_unlock_data.iter().find(|ea| ea.id == saved_emergency_access.uuid)
         {
             saved_emergency_access.key_encrypted.clone_from(&emergency_access_data.key_encrypted);
-            saved_emergency_access.save(&conn).await?;
+            // Must not stop halfway because this was removed meanwhile
+            saved_emergency_access.save_if_exists(&conn).await?;
         }
     }
 

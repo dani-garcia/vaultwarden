@@ -228,7 +228,10 @@ async fn post_events_collect(data: Json<Vec<EventCollection>>, headers: Headers,
                 )
                 .await;
             }
-            t if t == EventType::OrganizationClientExportedVault as i32 => {
+            t if t == EventType::OrganizationClientExportedVault as i32
+                || t == EventType::OrganizationAutoConfirmEnabledAdmin as i32
+                || t == EventType::OrganizationAutoConfirmDisabledAdmin as i32 =>
+            {
                 // Only allow logging events for an organization the user is actually a member of.
                 if let Some(org_id) = &event.organization_id
                     && Membership::find_confirmed_by_user_and_org(&headers.user.uuid, org_id, &conn).await.is_some()

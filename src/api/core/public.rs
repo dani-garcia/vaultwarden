@@ -116,6 +116,7 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
             new_member.access_all = false;
             new_member.atype = MembershipType::User as i32;
             new_member.status = member_status;
+            new_member.invited_email = Some(user.email.clone());
 
             new_member.save(&conn).await?;
 
