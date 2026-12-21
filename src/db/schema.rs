@@ -290,6 +290,7 @@ table! {
         access_reports -> Bool,
         manage_reset_password -> Bool,
         v2_upgrade_token -> Nullable<Text>,
+        invited_email -> Nullable<Text>,
     }
 }
 

@@ -113,7 +113,7 @@ pub enum EventType {
     OrganizationUserRejectedAuthRequest = 1514,
     OrganizationUserDeleted = 1515, // Both user and organization user data were deleted
     OrganizationUserLeft = 1516,    // User voluntarily left the organization
-    // OrganizationUserAutomaticallyConfirmed = 1517,
+    OrganizationUserAutomaticallyConfirmed = 1517,
     OrganizationUserSelfRevoked = 1518, // User self-revoked due to declining organization data ownership policy
     OrganizationUserAdminResetTwoFactor = 1519,
     OrganizationUserRevokedTwoFactorNonCompliance = 1520,
@@ -131,6 +131,8 @@ pub enum EventType {
     // OrganizationDisabledKeyConnector = 1607, // Not supported
     // OrganizationSponsorshipsSynced = 1608, // Not supported
     // OrganizationCollectionManagementUpdated = 1609, // Not supported
+    OrganizationAutoConfirmEnabledAdmin = 1620, // An admin turned it on in their browser extension
+    OrganizationAutoConfirmDisabledAdmin = 1621,
 
     // Policy
     PolicyUpdated = 1700,

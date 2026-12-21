@@ -4,13 +4,13 @@ use diesel::prelude::*;
 use serde_json::Value;
 
 use crate::{
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     db::{DbConn, schema::emergency_access},
     error::MapResult,
 };
 use macros::UuidFromParam;
 
-use super::{User, UserId};
+use super::{Membership, User, UserId};
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset)]
 #[diesel(table_name = emergency_access)]
@@ -160,29 +160,82 @@ pub enum EmergencyAccessStatus {
 
 impl EmergencyAccess {
     pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
+        if !self.save_if_exists(conn).await? {
+            err!("Emergency access not valid.")
+        }
+        Ok(())
+    }
+
+    /// Only an update, like in Bitwarden: automatic user confirmation may have removed this emergency access. Returns
+    /// whether it still exists.
+    pub async fn save_if_exists(&mut self, conn: &DbConn) -> ApiResult<bool> {
         User::update_uuid_revision(&self.grantor_uuid, conn).await;
         self.updated_at = Utc::now().naive_utc();
 
-        db_run! { conn:
-            mysql {
+        conn.run(move |conn| {
+            diesel::update(emergency_access::table.filter(emergency_access::uuid.eq(&self.uuid)))
+                .set(&*self)
+                .execute(conn)
+                // Counts the matching rows on every database, even if they stay the same
+                .map(|rows| rows > 0)
+                .map_res("Error saving emergency access")
+        })
+        .await
+    }
+
+    /// Stores a new invitation
+    pub async fn insert(&self, conn: &DbConn) -> EmptyResult {
+        Membership::locked_transaction(&self.grantor_uuid, conn, async || {
+            Self::check_allowed(&self.grantor_uuid, "invite emergency contacts", conn).await?;
+            User::update_uuid_revision(&self.grantor_uuid, conn).await;
+            conn.run(move |conn| {
                 diesel::insert_into(emergency_access::table)
-                    .values(&*self)
-                    .on_conflict(diesel::dsl::DuplicatedKeys)
-                    .do_update()
-                    .set(&*self)
+                    .values(self)
                     .execute(conn)
                     .map_res("Error saving emergency access")
-            }
-            postgresql, sqlite {
-                diesel::insert_into(emergency_access::table)
-                    .values(&*self)
-                    .on_conflict(emergency_access::uuid)
-                    .do_update()
-                    .set(&*self)
-                    .execute(conn)
-                    .map_res("Error saving emergency access")
-            }
+            })
+            .await
+        })
+        .await
+    }
+
+    /// Members of an organization with automatic user confirmation can neither grant nor have emergency access, not even
+    /// while they are revoked.
+    pub async fn is_forbidden_for(user_uuid: &UserId, conn: &DbConn) -> ApiResult<bool> {
+        let restricted = Membership::find_by_user_with_auto_confirm(user_uuid, conn).await?;
+        Ok(restricted.iter().any(Membership::has_accepted_invitation))
+    }
+
+    pub async fn check_allowed(user_uuid: &UserId, action: &str, conn: &DbConn) -> EmptyResult {
+        if Self::is_forbidden_for(user_uuid, conn).await? {
+            err!(format!(
+                "You cannot {action} because you are a member of an organization that uses Automatic User Confirmation."
+            ))
         }
+        Ok(())
+    }
+
+    /// Removes and returns all emergency access that these users granted or have
+    pub async fn delete_all_by_users(user_uuids: &[UserId], conn: &DbConn) -> ApiResult<Vec<Self>> {
+        let removed = conn
+            .run(move |conn| {
+                let removed = emergency_access::table
+                    .filter(
+                        emergency_access::grantor_uuid
+                            .eq_any(user_uuids)
+                            .or(emergency_access::grantee_uuid.eq_any(user_uuids)),
+                    )
+                    .load::<Self>(conn)?;
+                diesel::delete(
+                    emergency_access::table.filter(emergency_access::uuid.eq_any(removed.iter().map(|ea| &ea.uuid))),
+                )
+                .execute(conn)?;
+                QueryResult::Ok(removed)
+            })
+            .await
+            .map_res("Error removing emergency access")?;
+        User::try_update_uuid_revisions(removed.iter().map(|ea| ea.grantor_uuid.clone()).collect(), conn).await?;
+        Ok(removed)
     }
 
     pub async fn update_access_status_and_save(
@@ -408,7 +461,11 @@ impl EmergencyAccess {
         self.status = EmergencyAccessStatus::Accepted as i32;
         self.grantee_uuid = Some(grantee_uuid.clone());
         self.email = None;
-        self.save(conn).await
+        Membership::locked_transaction(grantee_uuid, conn, async || {
+            Self::check_allowed(grantee_uuid, "accept emergency access invitations", conn).await?;
+            self.save(conn).await
+        })
+        .await
     }
 }
 

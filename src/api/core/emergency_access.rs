@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::Utc;
 use rocket::{Route, serde::json::Json};
 use serde_json::Value;
@@ -228,6 +230,7 @@ async fn send_invite(data: Json<EmergencyAccessInviteData>, headers: Headers, co
     if email == grantor_user.email {
         err!("You can not set yourself as an emergency contact.")
     }
+    EmergencyAccess::check_allowed(&grantor_user.uuid, "invite emergency contacts", &conn).await?;
 
     let (grantee_user, new_user) = match User::find_by_mail(&email, &conn).await {
         None => {
@@ -268,7 +271,7 @@ async fn send_invite(data: Json<EmergencyAccessInviteData>, headers: Headers, co
     let emergency_access_status = EmergencyAccessStatus::Invited as i32;
     let mut new_emergency_access =
         EmergencyAccess::new(grantor_user.uuid, grantee_user.email, emergency_access_status, new_type, wait_time_days);
-    new_emergency_access.save(&conn).await?;
+    new_emergency_access.insert(&conn).await?;
 
     if CONFIG.mail_enabled() {
         mail::send_emergency_access_invite(
@@ -448,6 +451,32 @@ async fn confirm_emergency_access(
 }
 
 // endregion
+
+/// Tells the grantors which emergency contacts they lost, in one mail each. The contacts are already gone, so a mail
+/// that can't be sent is only logged.
+pub async fn notify_removed(removed: Vec<EmergencyAccess>, conn: &DbConn) {
+    if !CONFIG.mail_enabled() {
+        return;
+    }
+    let mut grantees_by_grantor: HashMap<UserId, Vec<String>> = HashMap::new();
+    for emergency_access in removed {
+        let grantee_email = match emergency_access.grantee_uuid {
+            Some(grantee_uuid) => User::find_by_uuid(&grantee_uuid, conn).await.map(|u| u.email),
+            // Never accepted
+            None => emergency_access.email,
+        };
+        if let Some(grantee_email) = grantee_email {
+            grantees_by_grantor.entry(emergency_access.grantor_uuid).or_default().push(grantee_email);
+        }
+    }
+    for (grantor_uuid, grantee_emails) in grantees_by_grantor {
+        if let Some(grantor) = User::find_by_uuid(&grantor_uuid, conn).await
+            && let Err(e) = mail::send_emergency_access_grantees_removed(&grantor.email, &grantee_emails).await
+        {
+            error!("Unable to tell {} about their removed emergency contacts: {e:?}", grantor.email);
+        }
+    }
+}
 
 // region access emergency access
 

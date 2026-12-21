@@ -30,9 +30,9 @@ use crate::{
     db::{
         DbConn,
         models::{
-            AuthRequest, AuthRequestId, Device, DeviceId, DeviceType, EventType, Invitation, OIDCCodeResponseError,
-            OrganizationApiKey, OrganizationId, SendId, SsoAuth, SsoUser, TwoFactor, TwoFactorIncomplete,
-            TwoFactorType, User, UserId,
+            AuthRequest, AuthRequestId, Device, DeviceId, DeviceType, EventType, Invitation, Membership,
+            OIDCCodeResponseError, OrganizationApiKey, OrganizationId, SendId, SsoAuth, SsoUser, TwoFactor,
+            TwoFactorIncomplete, TwoFactorType, User, UserId,
         },
     },
     error::MapResult,
@@ -379,6 +379,11 @@ async fn sso_login(
                 }
 
                 user.save(conn).await?;
+
+                // They can accept an invitation without its mail, see `set_initial_password()`
+                if user_infos.email_verified == Some(true) && user_infos.email == user.email {
+                    Membership::prove_invited_email(&user, conn).await?;
+                }
             }
 
             if user.email != user_infos.email {
