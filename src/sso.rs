@@ -308,8 +308,8 @@ pub async fn exchange_code(
         email: email.clone(),
         email_verified,
         user_name: user_name.clone(),
-        acr: id_claims.auth_context_ref().map(|acr| acr.as_str().to_string()),
-        amr: id_claims.auth_method_refs().map(|amr| amr.iter().map(|method| method.as_str().to_string()).collect()),
+        acr: id_claims.auth_context_ref().map(|acr| acr.as_str().to_owned()),
+        amr: id_claims.auth_method_refs().map(|amr| amr.iter().map(|method| method.as_str().to_owned()).collect()),
     };
 
     if CONFIG.sso_debug_tokens() {

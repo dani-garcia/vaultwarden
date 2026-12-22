@@ -49,6 +49,7 @@ impl OIDCAuthenticatedUser {
         Self::should_skip_2fa_with(&skip_mode, self.acr.as_deref(), self.amr.as_deref(), &acr, &amr_values)
     }
 
+    #[allow(clippy::similar_names)]
     fn should_skip_2fa_with(
         skip_mode: &str,
         user_acr: Option<&str>,
