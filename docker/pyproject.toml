@@ -1,0 +1,11 @@
+[project]
+name = "docker"
+version = "0.1.0"
+description = "Env to run Makefile"
+package-mode = false
+requires-python = ">=3.11,<4.0"
+
+dependencies = [
+    "jinja2==3.1.6",
+    "pyyaml==6.0.4",
+]

@@ -3,11 +3,57 @@
 //
 use std::num::NonZeroU32;
 
+use aws_lc_rs::{digest, hmac, pbkdf2};
 use data_encoding::{Encoding, HEXLOWER};
-use ring::{digest, hmac, pbkdf2};
+use rsa::PrivateKey;
+
+use crate::error::Error;
 
 const DIGEST_ALG: pbkdf2::Algorithm = pbkdf2::PBKDF2_HMAC_SHA256;
 const OUTPUT_LEN: usize = digest::SHA256_OUTPUT_LEN;
+
+pub fn install_rustls_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .expect("failed to install rustls aws-lc-rs crypto provider");
+    }
+}
+
+pub fn rsa_private_key() -> Result<PrivateKey, Error> {
+    PrivateKey::new(&mut rand::rngs::SysRng, 2048).map_err(Into::into)
+}
+
+pub fn rsa_from_pem(pem: &str) -> Result<PrivateKey, Error> {
+    use rsa::{pkcs1::DecodeRsaPrivateKey, pkcs8::DecodePrivateKey};
+    PrivateKey::from_pkcs1_pem(pem).or_else(|_e| PrivateKey::from_pkcs8_pem(pem).map_err(Into::into))
+}
+
+pub fn rsa_priv_pem(private_key: &PrivateKey) -> Result<String, Error> {
+    use rsa::pkcs1::{EncodeRsaPrivateKey, LineEnding};
+    Ok(private_key.to_pkcs1_pem(LineEnding::LF)?.to_string())
+}
+
+pub fn rsa_priv_der(private_key: &PrivateKey) -> Result<rsa::pkcs8::SecretDocument, Error> {
+    use rsa::pkcs1::EncodeRsaPrivateKey;
+    private_key.to_pkcs1_der().map_err(Into::into)
+}
+
+#[cfg(feature = "unsafe_test_mode")]
+pub fn rsa_pkcs8_der(private_key: &PrivateKey) -> Result<rsa::pkcs8::SecretDocument, Error> {
+    use rsa::pkcs8::EncodePrivateKey;
+    private_key.to_pkcs8_der().map_err(Into::into)
+}
+
+pub fn rsa_pub_pkcs1_der(private_key: &PrivateKey) -> Result<rsa::pkcs8::Document, Error> {
+    use rsa::pkcs1::EncodeRsaPublicKey;
+    private_key.as_public_key().to_pkcs1_der().map_err(Into::into)
+}
+
+pub fn rsa_spki_der(private_key: &PrivateKey) -> Result<rsa::pkcs8::Document, Error> {
+    use spki::EncodePublicKey;
+    private_key.as_public_key().to_public_key_der().map_err(Into::into)
+}
 
 pub fn hash_password(secret: &[u8], salt: &[u8], iterations: u32) -> Vec<u8> {
     let mut out = vec![0u8; OUTPUT_LEN]; // Initialize array with zeros
@@ -39,7 +85,7 @@ pub fn hmac_sign(key: &str, data: &str) -> String {
 
 /// Return an array holding `N` random bytes.
 pub fn get_random_bytes<const N: usize>() -> [u8; N] {
-    use ring::rand::{SecureRandom, SystemRandom};
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
     let mut array = [0; N];
     SystemRandom::new().fill(&mut array).expect("Error generating random values");

@@ -187,3 +187,15 @@ podman run --rm -it \
 | BASE_TAGS             | testing            | Tags to be used. Can be a comma separated value like "latest,1.29.2"                                               |
 | CONTAINER_REGISTRIES  | vaultwarden/server | Comma separated value of container registries. Like `ghcr.io/dani-garcia/vaultwarden,docker.io/vaultwarden/server` |
 | VW_VERSION            | null               | To override the `SOURCE_VERSION` value. This is also used by the `build.rs` code for example                       |
+
+
+## Updating the docker images
+
+To regenerate the `Dockerfile.(alpine|debian)` use `make -B all`
+The script use `python` with `jinja2` and `pyyaml` dependencies.
+You can use [uv](https://docs.astral.sh/uv/) to resolve dependencies.
+
+```bash
+> uv sync
+> uv run make -B all
+```
