@@ -2046,3 +2046,38 @@ handlebars::handlebars_helper!(webver: | web_vault_version: String |
 handlebars::handlebars_helper!(vwver: | vw_version: String |
     semver::VersionReq::parse(&vw_version).expect("Invalid Vaultwarden version compare string").matches(&VW_VERSION)
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mail_templates_only_escape_html_bodies() {
+        let hb = load_templates("");
+        let data = json!({
+            "org_name": "Smith & Sons",
+            "user_name": "Zoë O'Brien",
+            "hint": "my dog's name",
+            "url": "https://vault.example.com",
+            "img_src": "",
+            "reset_password": true,
+            "reset_2fa": true,
+            "fallback_2fa_email": false,
+        });
+
+        // Plain text parts
+        let text = hb.render("email/send_org_invite", &data).unwrap();
+        assert!(text.contains("join the *Smith & Sons* organization"));
+        let text = hb.render("email/pw_hint_some", &data).unwrap();
+        assert!(text.contains("Your hint is: *my dog's name*"));
+        let text = hb.render("email/admin_account_recovery", &data).unwrap();
+        assert!(text.contains("The master password for Zoë O'Brien has been changed."));
+
+        // The subject is the first line of the HTML template and is not HTML either, but the body is
+        let html = hb.render("email/admin_account_recovery.html", &data).unwrap();
+        let (subject, body) = html.split_once("<!---------------->").unwrap();
+        assert_eq!(subject.trim(), "Admin account recovery from Smith & Sons organization");
+        assert!(body.contains("O&#x27;Brien"));
+    }
+}
