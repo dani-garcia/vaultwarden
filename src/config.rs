@@ -2080,4 +2080,35 @@ mod tests {
         assert_eq!(subject.trim(), "Admin account recovery from Smith & Sons organization");
         assert!(body.contains("O&#x27;Brien"));
     }
+
+    #[test]
+    fn mail_templates_do_not_allow_html_injection() {
+        let hb = load_templates("");
+        for value in ["<h1>My Name</h1>", "><h1>My Name</h1><", "/>My Injection Here<", "--><h1>My Name", "<h1"] {
+            let mut data = json!({
+                "org_name": value,
+                "user_name": value,
+                "hint": value,
+                "url": "https://vault.example.com",
+                "img_src": "",
+                "reset_password": true,
+                "reset_2fa": true,
+                "fallback_2fa_email": false,
+            });
+            crate::mail::sanitize_data(&mut data);
+            let shown = value.replace('<', "\u{FF1C}").replace('>', "\u{FF1E}");
+
+            for template in ["email/send_org_invite", "email/pw_hint_some", "email/admin_account_recovery"] {
+                // Some clients render the plain text part as HTML
+                let text = hb.render(template, &data).unwrap();
+                let (_, body) = text.split_once("<!---------------->").unwrap();
+                assert!(body.contains(&shown), "{template}: {value}");
+                assert!(!body.contains(['<', '>']), "{template}: {value}");
+
+                let html = hb.render(&format!("{template}.html"), &data).unwrap();
+                assert!(!html.contains(value), "{template}: {value}");
+                assert!(!html.contains("<h1>My Name"), "{template}: {value}");
+            }
+        }
+    }
 }
