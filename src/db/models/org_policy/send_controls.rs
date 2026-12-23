@@ -68,12 +68,10 @@ impl SendControlsPolicyData {
         if data.deletion_hours.is_some_and(|hours| hours < 1) {
             err!("The maximum lifetime of a Send has to be at least one hour")
         }
-        // Current clients may also list Item Sends (2), which can not be created here.
         if let Some(types) = &data.allowed_send_types
-            && (types.iter().any(|t| !(0..=2).contains(t))
-                || !types.iter().any(|t| *t == SendType::Text as i32 || *t == SendType::File as i32))
+            && (types.is_empty() || types.iter().any(|t| SendType::from_i32(*t).is_none()))
         {
-            err!("The allowed Send types have to include Text or File")
+            err!("The allowed Send types have to include Text, File or Item, and nothing else")
         }
         Ok(data)
     }
@@ -130,6 +128,7 @@ impl SendControlsPolicyData {
                 .map(|t| match *t {
                     0 => "Text",
                     1 => "File",
+                    2 => "Item",
                     _ => "Unknown",
                 })
                 .collect();
