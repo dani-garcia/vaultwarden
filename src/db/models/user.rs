@@ -273,7 +273,8 @@ impl User {
         exceptions.retain(|e| e.routes.is_some() && !e.is_expired());
         self.set_stamp_exceptions(&exceptions);
         Device::rotate_refresh_tokens_by_user(&self.uuid, conn).await?;
-        Ok(())
+        // The logins that wait for an approval, or didn't use theirs yet, end like the sessions
+        AuthRequest::delete_all_by_user(&self.uuid, conn).await
     }
 
     /// Resets the stamp but lets issued access tokens run out, as upstream only checks it on refresh.

@@ -60,6 +60,7 @@ table! {
         encrypted_private_key -> Nullable<Text>,
         encrypted_public_key -> Nullable<Text>,
         encrypted_user_key -> Nullable<Text>,
+        active -> Bool,
     }
 }
 

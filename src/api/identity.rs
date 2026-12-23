@@ -183,7 +183,7 @@ async fn refresh_login(data: ConnectData, conn: &DbConn, ip: &ClientIp) -> JsonR
         Err(err) => refresh_failed(&err),
         Ok((mut device, auth_tokens)) => {
             // Save to update `device.updated_at` to track usage and toggle new status
-            device.save(true, conn).await?;
+            device.save(conn).await?;
 
             let result = json!({
                 "refresh_token": auth_tokens.refresh_token(),
@@ -438,15 +438,9 @@ async fn password_login(
             )
         };
 
-        let expiration_time = auth_request.creation_date + chrono::Duration::minutes(5);
-        let request_expired = Utc::now().naive_utc() >= expiration_time;
-
-        if auth_request.user_uuid != user.uuid
-            || !auth_request.approved.unwrap_or(false)
-            || auth_request.authentication_date.is_some()
-            || request_expired
-            || ip.ip.to_string() != auth_request.request_ip
-            || !auth_request.check_access_code(password)
+        // Only the device that was approved can log in
+        if !auth_request.is_valid_for_login(password, &ip.ip)
+            || data.device_identifier.as_ref() != Some(&auth_request.request_device_identifier)
         {
             err!(
                 "Username or access code is incorrect. Try again",
@@ -728,7 +722,10 @@ async fn authenticated_response(
     }
 
     // Save to update `device.updated_at` to track usage and toggle new status
-    device.save(true, conn).await?;
+    device.save(conn).await?;
+    if twofactor_token.is_some() {
+        device.save_twofactor_remember(conn).await?;
+    }
 
     let master_password_policy = identity_master_password_policy(user, conn).await;
 
@@ -852,7 +849,7 @@ async fn user_api_key_login(
     let access_claims = auth::LoginJwtClaims::default(&device, &user, &AuthMethod::UserApiKey, data.client_id);
 
     // Save to update `device.updated_at` to track usage and toggle new status
-    device.save(true, conn).await?;
+    device.save(conn).await?;
 
     info!("User {} logged in successfully via API key. IP: {}", user.email, ip.ip);
 
@@ -921,13 +918,13 @@ async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> ApiResult
 
     // Find device or create new
     if let Some(device) = Device::find_by_uuid_and_user(&device_id, &user.uuid, conn).await {
-        Ok(device)
-    } else {
-        let mut device = Device::new(device_id, user.uuid.clone(), device_name, device_type);
-        // save device without updating `device.updated_at`
-        device.save(false, conn).await?;
-        Ok(device)
+        return Ok(device);
     }
+    let device = Device::new(device_id, user.uuid.clone(), device_name, device_type);
+    if device.create(conn).await? {
+        return Ok(device);
+    }
+    Device::find_by_uuid_and_user(&device.uuid, &user.uuid, conn).await.map_res("Error saving device")
 }
 
 async fn twofactor_auth(
@@ -1008,7 +1005,7 @@ async fn twofactor_auth(
                     if device.twofactor_remember.is_some() {
                         device.delete_twofactor_remember();
                         // We need to save here, since we send a err_json!() which prevents saving `device` at a later stage
-                        device.save(true, conn).await?;
+                        device.save_twofactor_remember(conn).await?;
                     }
                     err_json!(
                         json_err_twofactor(&twofactor_ids, user, data, conn).await?,
@@ -1033,9 +1030,7 @@ async fn twofactor_auth(
             TwoFactor::delete_all_by_user(&user.uuid, conn).await?;
 
             // No device may keep skipping 2FA once every second factor is gone.
-            // `device` is cleared in memory too, since saving it later would restore its token.
             Device::clear_twofactor_remember_by_user(&user.uuid, conn).await?;
-            device.delete_twofactor_remember();
 
             enforce_2fa_policy(user, &user.uuid, device.atype, &ip.ip, true, conn).await?;
 

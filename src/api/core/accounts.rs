@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use chrono::Utc;
 use num_traits::FromPrimitive;
@@ -79,6 +79,8 @@ pub fn routes() -> Vec<rocket::Route> {
         put_clear_device_token,
         post_clear_device_token,
         put_device_keys,
+        post_deactivate_device,
+        delete_device,
         get_tasks,
         post_auth_request,
         get_auth_request,
@@ -1842,13 +1844,9 @@ async fn rotate_account(data: RotateData, headers: Headers, conn: DbConn, nt: No
     }
 
     // Update device
-    let mut device_updates: HashMap<DeviceId, UpdateDeviceKeysData> =
-        data.unlock_data.device_key_unlock_data.into_iter().map(|d| (d.device_id.clone(), d)).collect();
-    for mut device in existing_devices.into_iter().filter(Device::is_trusted) {
-        if let Some(update) = device_updates.remove(&device.uuid) {
-            device.encrypted_public_key = Some(update.encrypted_public_key);
-            device.encrypted_user_key = Some(update.encrypted_user_key);
-            device.save(true, &conn).await?;
+    for device in existing_devices.iter().filter(|d| d.is_trusted()) {
+        if let Some(update) = data.unlock_data.device_key_unlock_data.iter().find(|d| d.device_id == device.uuid) {
+            device.rotate_trust_keys(&update.encrypted_user_key, &update.encrypted_public_key, &conn).await?;
         }
     }
 
@@ -2475,7 +2473,8 @@ impl<'r> FromRequest<'r> for KnownDevice {
 #[get("/devices")]
 async fn get_all_devices(headers: Headers, conn: DbConn) -> JsonResult {
     let devices = Device::find_with_auth_request_by_user(&headers.user.uuid, &conn).await;
-    let devices = devices.iter().map(DeviceWithAuthRequest::to_json).collect::<Vec<Value>>();
+    let devices =
+        devices.iter().filter(|d| d.device.active).map(DeviceWithAuthRequest::to_json).collect::<Vec<Value>>();
 
     Ok(Json(json!({
         "data": devices,
@@ -2487,7 +2486,7 @@ async fn get_all_devices(headers: Headers, conn: DbConn) -> JsonResult {
 /// Reported by a client that still holds a device key but did not get any keys back from us.
 #[post("/devices/lost-trust")]
 async fn post_device_lost_trust(headers: Headers, conn: DbConn) -> EmptyResult {
-    let mut device = headers.device;
+    let device = headers.device;
 
     warn!(
         "Device {} ({}) of user {} still holds a device key, but has no trusted device keys on the server",
@@ -2497,9 +2496,7 @@ async fn post_device_lost_trust(headers: Headers, conn: DbConn) -> EmptyResult {
     );
 
     // Still ensure that it's the case.
-    if device.lost_trust() {
-        device.save(true, &conn).await?;
-    }
+    Device::untrust(&device.uuid, &headers.user.uuid, &conn).await?;
 
     Ok(())
 }
@@ -2512,20 +2509,13 @@ struct DevicesUntrusted {
 
 #[post("/devices/untrust", data = "<data>")]
 async fn post_devices_untrust(headers: Headers, data: Json<DevicesUntrusted>, conn: DbConn) -> EmptyResult {
-    let untrusted = data.into_inner();
-    if !untrusted.devices.is_empty() {
-        for device_id in untrusted.devices {
-            if let Some(mut device) = Device::find_by_uuid_and_user(&device_id, &headers.user.uuid, &conn).await {
-                if device.lost_trust() {
-                    device.save(true, &conn).await?;
-                }
-            } else {
-                warn!(
-                    "Cannot find device {} of user {} to untrust",
-                    device_id.to_string().escape_debug(),
-                    headers.user.email
-                );
-            }
+    for device_id in data.into_inner().devices {
+        if !Device::untrust(&device_id, &headers.user.uuid, &conn).await? {
+            warn!(
+                "Cannot find device {} of user {} to untrust",
+                device_id.to_string().escape_debug(),
+                headers.user.email
+            );
         }
     }
 
@@ -2569,7 +2559,7 @@ async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: H
     }
 
     device.push_token = Some(token);
-    if let Err(e) = device.save(true, &conn).await {
+    if let Err(e) = device.save(&conn).await {
         err!(format!("An error occurred while trying to save the device push token: {e}"));
     }
 
@@ -2644,9 +2634,35 @@ async fn put_device_keys(
     device.encrypted_user_key = Some(data.encrypted_user_key);
     device.encrypted_public_key = Some(data.encrypted_public_key);
     device.encrypted_private_key = Some(data.encrypted_private_key);
-    device.save(true, &conn).await?;
+    if !device.save_trust_keys(&conn).await? {
+        err!("No device found");
+    }
 
     Ok(Json(device.to_json()))
+}
+
+/// Like upstream, this keeps the device, inactive and without its keys. Its session and its login requests go on.
+///
+/// Ref: <https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Core/Services/Implementations/DeviceService.cs>
+#[post("/devices/<device_id>/deactivate")]
+async fn post_deactivate_device(device_id: DeviceId, headers: Headers, conn: DbConn) -> EmptyResult {
+    let Some(device) = Device::find_by_uuid_and_user(&device_id, &headers.user.uuid, &conn).await else {
+        err_code!("Resource not found.", "No device found", Status::NotFound.code);
+    };
+    if !device.active {
+        return Ok(());
+    }
+    device.deactivate(&conn).await?;
+
+    if let Err(e) = unregister_push_device(device.push_uuid.as_ref()).await {
+        error!("An error occurred while unregistering the removed device from push notifications: {e}");
+    }
+    Ok(())
+}
+
+#[delete("/devices/<device_id>")]
+async fn delete_device(device_id: DeviceId, headers: Headers, conn: DbConn) -> EmptyResult {
+    post_deactivate_device(device_id, headers, conn).await
 }
 
 #[get("/tasks")]
@@ -2714,11 +2730,12 @@ async fn post_auth_request(
     Ok(Json(auth_request.to_json()))
 }
 
+// The clients take a 404 as a request that ran out, and any other error as a failure
 #[get("/auth-requests/<auth_request_id>")]
 async fn get_auth_request(auth_request_id: AuthRequestId, headers: Headers, conn: DbConn) -> JsonResult {
     let Some(auth_request) = AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn).await
     else {
-        err!("AuthRequest doesn't exist", "Record not found or user uuid does not match")
+        err_code!("AuthRequest doesn't exist", "Record not found or user uuid does not match", Status::NotFound.code)
     };
 
     Ok(Json(auth_request.to_json()))
@@ -2743,9 +2760,15 @@ async fn put_auth_request(
     nt: Notify<'_>,
 ) -> JsonResult {
     let data = data.into_inner();
-    let Some(mut auth_request) = AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn).await
+    let Some(mut auth_request) = AuthRequest::find_by_uuid_and_user(&auth_request_id, &headers.user.uuid, &conn)
+        .await
+        .filter(|auth_request| !auth_request.is_expired())
     else {
-        err!("AuthRequest doesn't exist", "Record not found or user uuid does not match")
+        err_code!(
+            "AuthRequest doesn't exist",
+            "Record not found or expired, or user uuid does not match",
+            Status::NotFound.code
+        )
     };
 
     if headers.device.uuid != data.device_identifier {
@@ -2756,16 +2779,33 @@ async fn put_auth_request(
         err!("An authentication request with the same device already exists")
     }
 
-    // Set the date now so that the response returns it
-    auth_request.response_date = Some(Utc::now().naive_utc());
+    // Like upstream, only the newest request of a device can be approved
+    // Ref: <https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Api/Auth/Controllers/AuthRequestsController.cs>
+    if data.request_approved
+        && AuthRequest::find_by_user_and_requested_device(
+            &auth_request.user_uuid,
+            &auth_request.request_device_identifier,
+            &conn,
+        )
+        .await
+        .is_none_or(|newest| newest.uuid != auth_request.uuid)
+    {
+        err!("This request is no longer valid. Make sure to approve the most recent request.")
+    }
 
+    // Like upstream, a denial is kept too: the device that asked only learns about it from the request
+    auth_request.approved = Some(data.request_approved);
+    auth_request.response_date = Some(Utc::now().naive_utc());
+    auth_request.response_device_id = Some(data.device_identifier);
     if data.request_approved {
-        auth_request.approved = Some(data.request_approved);
         auth_request.enc_key = Some(data.key);
         auth_request.master_password_hash = data.master_password_hash;
-        auth_request.response_device_id = Some(data.device_identifier.clone());
-        auth_request.save(&conn).await?;
+    }
+    if !auth_request.save_answer(&conn).await? {
+        err!("An authentication request with the same device already exists")
+    }
 
+    if data.request_approved {
         ant.send_auth_response(&auth_request.user_uuid, &auth_request.uuid);
         nt.send_auth_response(&auth_request.user_uuid, &auth_request.uuid, &headers.device, &conn).await;
 
@@ -2778,8 +2818,6 @@ async fn put_auth_request(
         )
         .await;
     } else {
-        // If denied, there's no reason to keep the request
-        auth_request.delete(&conn).await?;
         log_user_event(
             EventType::OrganizationUserRejectedAuthRequest,
             &headers.user.uuid,
@@ -2803,14 +2841,15 @@ async fn get_auth_request_response(
     crate::ratelimit::check_limit_unauthenticated(&client_headers.ip.ip)?;
 
     let Some(auth_request) = AuthRequest::find_by_uuid(&auth_request_id, &conn).await else {
-        err!("AuthRequest doesn't exist", "User not found")
+        err_code!("AuthRequest doesn't exist", "Record not found", Status::NotFound.code)
     };
 
-    if auth_request.device_type != client_headers.device_type
+    if auth_request.is_expired()
+        || auth_request.device_type != client_headers.device_type
         || auth_request.request_ip != client_headers.ip.ip.to_string()
         || !auth_request.check_access_code(code)
     {
-        err!("AuthRequest doesn't exist", "Invalid device, IP or code")
+        err_code!("AuthRequest doesn't exist", "Expired, or invalid device, IP or code", Status::NotFound.code)
     }
 
     Ok(Json(auth_request.to_json()))
@@ -2825,12 +2864,12 @@ async fn get_auth_requests(headers: Headers, conn: DbConn) -> JsonResult {
 
 #[get("/auth-requests/pending")]
 async fn get_auth_requests_pending(headers: Headers, conn: DbConn) -> JsonResult {
-    let auth_requests = AuthRequest::find_by_user(&headers.user.uuid, &conn).await;
+    let devices = Device::find_with_auth_request_by_user(&headers.user.uuid, &conn).await;
 
     Ok(Json(json!({
-        "data": auth_requests
+        "data": devices
             .iter()
-            .filter(|request| request.approved.is_none())
+            .filter_map(|device| device.pending_auth_request.as_ref())
             .map(AuthRequest::to_json)
             .collect::<Vec<Value>>(),
         "continuationToken": null,

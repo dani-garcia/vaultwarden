@@ -1,4 +1,6 @@
-use chrono::{NaiveDateTime, Utc};
+use std::net::IpAddr;
+
+use chrono::{NaiveDateTime, TimeDelta, Utc};
 use derive_more::{AsRef, Deref, Display, From};
 use diesel::prelude::*;
 use serde_json::Value;
@@ -74,6 +76,24 @@ impl AuthRequest {
         }
     }
 
+    /// The newest creation date of a request that has run out.
+    fn expired_before() -> NaiveDateTime {
+        Utc::now().naive_utc() - TimeDelta::minutes(15)
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.creation_date < Self::expired_before()
+    }
+
+    /// Whether a login can use the request: approved, not used yet, and within five minutes from the same IP.
+    pub fn is_valid_for_login(&self, access_code: &str, ip: &IpAddr) -> bool {
+        self.approved == Some(true)
+            && self.authentication_date.is_none()
+            && Utc::now().naive_utc() < self.creation_date + TimeDelta::minutes(5)
+            && self.request_ip == ip.to_string()
+            && self.check_access_code(access_code)
+    }
+
     pub fn to_json(&self) -> Value {
         json!({
             "id": self.uuid,
@@ -102,6 +122,12 @@ impl AuthRequest {
 
 impl AuthRequest {
     pub async fn save(&self, conn: &DbConn) -> EmptyResult {
+        // Upstream only limits the access code. For the public key the clients send about 400 characters.
+        // Ref: <https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Core/Auth/Models/Api/Request/AuthRequest/AuthRequestCreateRequestModel.cs>
+        if self.access_code.len() > 25 || self.public_key.len() > 10_000 {
+            err!("The access code or the public key is too long.")
+        }
+
         db_run! { conn:
             mysql {
                 diesel::insert_into(auth_requests::table)
@@ -139,16 +165,9 @@ impl AuthRequest {
         .await
     }
 
-    pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
-        conn.run(move |conn| {
-            auth_requests::table
-                .filter(auth_requests::user_uuid.eq(user_uuid))
-                .load::<Self>(conn)
-                .expect("Error loading auth_requests")
-        })
-        .await
-    }
-
+    /// The pending request of a device. Like upstream, that can only be its newest one, so an answer to that leaves none.
+    ///
+    /// Ref: <https://github.com/bitwarden/server/blob/36b47626c1d3924dc2f5a406aa2883f04359b94d/src/Sql/dbo/Auth/Views/AuthRequestPendingDetailsView.sql>
     pub async fn find_by_user_and_requested_device(
         user_uuid: &UserId,
         device_uuid: &DeviceId,
@@ -158,12 +177,13 @@ impl AuthRequest {
             auth_requests::table
                 .filter(auth_requests::user_uuid.eq(user_uuid))
                 .filter(auth_requests::request_device_identifier.eq(device_uuid))
-                .filter(auth_requests::approved.is_null())
-                .order_by(auth_requests::creation_date.desc())
+                .filter(auth_requests::creation_date.ge(Self::expired_before()))
+                .order_by((auth_requests::creation_date.desc(), auth_requests::uuid.desc()))
                 .first::<Self>(conn)
                 .ok()
         })
         .await
+        .filter(|auth_request| auth_request.approved.is_none())
     }
 
     pub async fn find_created_before(dt: &NaiveDateTime, conn: &DbConn) -> Vec<Self> {
@@ -194,6 +214,26 @@ impl AuthRequest {
         .await
     }
 
+    /// Saves the answer. Returns false when the request has one already, or was purged, so it is only answered once.
+    pub async fn save_answer(&self, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            diesel::update(auth_requests::table)
+                .filter(auth_requests::uuid.eq(&self.uuid))
+                .filter(auth_requests::approved.is_null())
+                .set((
+                    auth_requests::approved.eq(self.approved),
+                    auth_requests::response_date.eq(self.response_date),
+                    auth_requests::response_device_id.eq(&self.response_device_id),
+                    auth_requests::enc_key.eq(&self.enc_key),
+                    auth_requests::master_password_hash.eq(&self.master_password_hash),
+                ))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error saving the answer to the auth request")
+        })
+        .await
+    }
+
     /// Marks the request as used to log in. Returns false when it already was, so it only works once.
     pub async fn set_authentication_date(uuid: &AuthRequestId, conn: &DbConn) -> ApiResult<bool> {
         let now = Utc::now().naive_utc();
@@ -216,8 +256,7 @@ impl AuthRequest {
     pub async fn purge_expired_auth_requests(conn: &DbConn) {
         // delete auth requests older than 15 minutes which is functionally equivalent to upstream:
         // https://github.com/bitwarden/server/blob/f8ee2270409f7a13125cd414c450740af605a175/src/Sql/dbo/Auth/Stored%20Procedures/AuthRequest_DeleteIfExpired.sql
-        let expiry_time = Utc::now().naive_utc() - chrono::TimeDelta::minutes(15);
-        for auth_request in Self::find_created_before(&expiry_time, conn).await {
+        for auth_request in Self::find_created_before(&Self::expired_before(), conn).await {
             auth_request.delete(conn).await.ok();
         }
     }
@@ -240,3 +279,36 @@ impl AuthRequest {
     UuidFromParam,
 )]
 pub struct AuthRequestId(String);
+
+#[cfg(all(test, sqlite))]
+mod tests {
+    use super::*;
+    use crate::db::{models::User, test_db};
+
+    fn request(user: &User) -> AuthRequest {
+        let [device, ip, code, key] = ["device", "192.0.2.1", "code", "public"].map(String::from);
+        AuthRequest::new(user.uuid.clone(), DeviceId::from(device), 9, ip, code, key)
+    }
+
+    #[test]
+    fn a_request_is_answered_once_and_ends_with_the_sessions() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let mut user = User::new("user@example.com", None);
+            user.save(&conn).await.unwrap();
+            let mut request = request(&user);
+            request.save(&conn).await.unwrap();
+            let id = request.uuid.clone();
+            let stored = async || AuthRequest::find_by_uuid(&id, &conn).await;
+
+            request.approved = Some(false);
+            assert!(request.save_answer(&conn).await.unwrap());
+            request.approved = Some(true);
+            assert!(!request.save_answer(&conn).await.unwrap());
+            assert_eq!(stored().await.unwrap().approved, Some(false));
+
+            user.reset_security_stamp(&conn).await.unwrap();
+            assert!(stored().await.is_none());
+        });
+    }
+}
