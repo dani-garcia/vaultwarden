@@ -16,6 +16,7 @@ use super::{OrgPolicy, OrgPolicyType, SendOptionsPolicyData};
 use crate::{
     CONFIG,
     api::{ApiResult, EmptyResult},
+    config::item_sharing_enabled,
     db::{
         DbConn,
         models::{MembershipStatus, MembershipType, OrganizationId, Send, SendType, UserId},
@@ -287,6 +288,13 @@ impl OrgPolicy {
                 // it would leave members unable to use Sends at all. Turning the policy off stays possible.
                 if enabled && data.who_can_access == Some(ACCESS_SPECIFIC_PEOPLE) && !CONFIG.mail_enabled() {
                     err!("Email is disabled on this server, so Sends with email verification can't be required")
+                }
+                // The same goes for a policy that only allows Item Sends
+                if enabled
+                    && data.allowed_send_types.as_ref().is_some_and(|t| t.iter().all(|t| *t == SendType::Item as i32))
+                    && !(CONFIG.mail_enabled() && item_sharing_enabled())
+                {
+                    err!("Item Sends are disabled on this server, so they can't be the only allowed Send type")
                 }
                 Ok(Some(serde_json::to_value(data)?))
             }

@@ -25,7 +25,7 @@ use crate::{
     CONFIG,
     api::{EmptyResult, JsonResult, Notify, UpdateType},
     auth::{ClientHeaders, Headers},
-    config::ITEM_SHARING_FEATURE_FLAGS,
+    config::ITEM_SHARING_FEATURE_FLAG,
     db::{
         DbConn,
         models::{Membership, MembershipStatus, OrgPolicy, Organization, User},
@@ -215,7 +215,10 @@ fn config(client: ClientHeaders) -> Json<Value> {
     // Clients(2025.10.0-2026.4.1), Mobile(2026.1.1-2026.4.2)
     feature_states.insert("pm-19148-innovation-archive".to_owned(), true);
     if !sends::supports_item_sends(device_type, client_version.as_ref()) {
-        feature_states.retain(|flag, _| !ITEM_SHARING_FEATURE_FLAGS.contains(&flag.as_str()));
+        feature_states.remove(ITEM_SHARING_FEATURE_FLAG);
+    } else if feature_states.contains_key(ITEM_SHARING_FEATURE_FLAG) {
+        // Clients(2026.10.0-2026.11.0) can only handle Item Sends through the SDK
+        feature_states.insert("pm-30110-sdk-sends-api".to_owned(), true);
     }
 
     Json(json!({
