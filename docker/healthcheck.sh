@@ -57,6 +57,11 @@ addr="${ROCKET_ADDRESS}"
 if [ -z "${addr}" ] || [ "${addr}" = '0.0.0.0' ] || [ "${addr}" = '::' ]; then
     addr='localhost'
 fi
+# IPv6 addresses need to be enclosed in brackets when used in a URL
+case "${addr}" in
+    \[*) ;; # already enclosed
+    *:*) addr="[${addr}]" ;;
+esac
 base_path="$(get_base_path "${DOMAIN}")"
 if [ -n "${ROCKET_TLS}" ]; then
     s='s'
