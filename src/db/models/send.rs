@@ -65,7 +65,7 @@ pub enum SendType {
     Item = 2,
 }
 
-/// The data of an Item Send. The clients encrypt the item as a whole, and the names in the metadata.
+/// The data of an Item Send. The clients encrypt the item as a whole into `data`.
 ///
 /// https://github.com/bitwarden/server/blob/main/src/Api/Tools/Models/SendDataModel.cs
 #[derive(Deserialize, Serialize)]
