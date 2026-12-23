@@ -705,7 +705,9 @@ async fn save_cipher_data(
         cipher.user_uuid = Some(headers.user.uuid.clone());
     }
 
-    // Modify attachments name and keys when rotating
+    // Modify attachments name and keys when rotating. They are saved with the cipher below, in one transaction:
+    // an attachment key only decrypts with the cipher key it was saved with.
+    let mut rotated_attachments = Vec::new();
     if let Some(attachments) = data.attachments2.take() {
         for (id, attachment) in attachments {
             let Some(mut saved_att) = Attachment::find_by_id(&id, conn).await else {
@@ -726,14 +728,13 @@ async fn save_cipher_data(
 
             saved_att.akey = Some(attachment.key);
             saved_att.file_name = attachment.file_name;
-
-            saved_att.save(conn).await?;
+            rotated_attachments.push(saved_att);
         }
     }
 
     set_cipher_content(cipher, &mut data)?;
 
-    cipher.save(conn).await?;
+    cipher.save_with_attachments(&rotated_attachments, conn).await?;
     cipher.move_to_folder(data.folder_id, &headers.user.uuid, conn).await?;
     cipher.set_favorite(data.favorite, &headers.user.uuid, conn).await?;
 
