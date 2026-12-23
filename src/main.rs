@@ -51,6 +51,8 @@ use rocket::data::{Limits, ToByteUnit};
 mod error;
 mod api;
 mod auth;
+#[cfg(any(dsql, s3, ses))]
+mod aws;
 mod config;
 mod crypto;
 #[macro_use]
@@ -126,6 +128,8 @@ fn parse_args() {
     if pargs.contains(["-h", "--help"]) {
         println!("Vaultwarden {version}");
         print!("{HELP}");
+        #[cfg(dsql)]
+        println!("    migrate-dsql   Apply DSQL migrations using an explicit DATABASE_URL and exit");
         exit(0);
     } else if pargs.contains(["-v", "--version"]) {
         config::SKIP_CONFIG_VALIDATION.store(true, Ordering::Relaxed);
@@ -136,6 +140,28 @@ fn parse_args() {
     }
 
     if let Some(command) = pargs.subcommand().unwrap_or_default() {
+        #[cfg(not(dsql))]
+        if command == "migrate-dsql" {
+            eprintln!("The migrate-dsql command requires a build with the dsql feature");
+            exit(1);
+        }
+        #[cfg(dsql)]
+        if command == "migrate-dsql" {
+            let Ok(url) = std::env::var("DATABASE_URL") else {
+                eprintln!("Set DATABASE_URL to the intended dsql:// cluster explicitly");
+                exit(1);
+            };
+            if !url.starts_with("dsql://") || !pargs.finish().is_empty() {
+                eprintln!("Usage: DATABASE_URL=dsql://<endpoint> vaultwarden migrate-dsql");
+                exit(1);
+            }
+            if let Err(e) = db::dsql_migrations::run_migrations(&url) {
+                eprintln!("DSQL migration failed: {e:?}");
+                exit(1);
+            }
+            println!("DSQL migrations complete");
+            exit(0);
+        }
         if command == "hash" {
             use argon2::{Algorithm::Argon2id, Argon2, ParamsBuilder, PasswordHasher, Version::V0x13};
 

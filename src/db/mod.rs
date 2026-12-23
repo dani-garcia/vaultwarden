@@ -1,3 +1,5 @@
+#[cfg(dsql)]
+mod dsql;
 mod query_logger;
 
 use std::{
@@ -71,6 +73,12 @@ impl DbConnManager {
 
     fn establish_connection(&self) -> Result<DbConnInner, diesel::r2d2::Error> {
         match DbConnType::from_url(&self.database_url) {
+            #[cfg(dsql)]
+            Ok(DbConnType::Dsql) => {
+                let db_url = dsql::psql_url(&self.database_url).map_err(diesel::r2d2::Error::ConnectionError)?;
+                let conn = diesel::pg::PgConnection::establish(&db_url)?;
+                Ok(DbConnInner::Postgresql(conn))
+            }
             #[cfg(mysql)]
             Ok(DbConnType::Mysql) => {
                 let conn = diesel::mysql::MysqlConnection::establish(&mysql_url(&self.database_url))?;
@@ -113,8 +121,10 @@ impl diesel::r2d2::ManageConnection for DbConnManager {
     }
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub enum DbConnType {
+    #[cfg(dsql)]
+    Dsql,
     #[cfg(mysql)]
     Mysql,
     #[cfg(postgresql)]
@@ -208,6 +218,10 @@ impl DbPool {
         }
 
         match conn_type {
+            #[cfg(dsql)]
+            DbConnType::Dsql => {
+                dsql_migrations::run_migrations(&db_url)?;
+            }
             #[cfg(mysql)]
             DbConnType::Mysql => {
                 mysql_migrations::run_migrations(&db_url)?;
@@ -293,6 +307,14 @@ impl DbConnType {
             #[cfg(not(postgresql))]
             err!("`DATABASE_URL` is a PostgreSQL URL, but the 'postgresql' feature is not enabled")
 
+        // Amazon Aurora DSQL
+        } else if url.starts_with("dsql:") {
+            #[cfg(dsql)]
+            return Ok(Self::Dsql);
+
+            #[cfg(not(dsql))]
+            err!("`DATABASE_URL` is a DSQL URL, but the 'dsql' feature is not enabled")
+
         // Sqlite (explicit)
         } else if url.starts_with("sqlite:") {
             #[cfg(sqlite)]
@@ -310,7 +332,7 @@ impl DbConnType {
                 return Ok(Self::Sqlite);
             }
             err!(format!(
-                "`DATABASE_URL` does not match any known database scheme (mysql://, mariadb://, postgresql://, sqlite://) \
+                "`DATABASE_URL` does not match any known database scheme (mysql://, mariadb://, postgresql://, dsql://, sqlite://) \
                     and no existing SQLite database was found at '{url}'. \
                     If you intend to use SQLite, use an explicit `sqlite://` scheme in your `DATABASE_URL`. \
                     Otherwise, check your DATABASE_URL for typos or quoting issues."
@@ -318,10 +340,12 @@ impl DbConnType {
         }
 
         #[cfg(not(sqlite))]
-        err!("`DATABASE_URL` does not match any known database scheme (mysql://, mariadb://, postgresql://, sqlite://)")
+        err!(
+            "`DATABASE_URL` does not match any known database scheme (mysql://, mariadb://, postgresql://, dsql://, sqlite://)"
+        )
     }
 
-    pub fn get_init_stmts(&self) -> String {
+    pub fn get_init_stmts(self) -> String {
         let init_stmts = CONFIG.database_conn_init();
         if init_stmts.is_empty() {
             self.default_init_stmts()
@@ -330,8 +354,10 @@ impl DbConnType {
         }
     }
 
-    pub fn default_init_stmts(&self) -> String {
+    pub fn default_init_stmts(self) -> String {
         match self {
+            #[cfg(dsql)]
+            Self::Dsql => String::new(),
             #[cfg(mysql)]
             Self::Mysql => String::new(),
             #[cfg(postgresql)]
@@ -611,6 +637,9 @@ mod postgresql_migrations {
         Ok(())
     }
 }
+
+#[cfg(dsql)]
+pub(crate) mod dsql_migrations;
 
 /// A throwaway SQLite database with the real schema, for tests that need to run queries.
 #[cfg(all(test, sqlite))]
