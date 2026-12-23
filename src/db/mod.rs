@@ -342,6 +342,24 @@ impl DbConnType {
     }
 }
 
+/// The statement that starts a transaction on this connection.
+///
+/// SQLite takes the write lock up front: with a deferred `BEGIN`, a transaction that reads
+/// before it writes fixes a read snapshot, and upgrading it after another connection has
+/// committed fails immediately with "database is locked" instead of waiting out
+/// `busy_timeout`. `BEGIN IMMEDIATE` acquires the lock before the first read, so contention
+/// waits. MySQL and PostgreSQL have no such snapshot-upgrade failure and keep plain `BEGIN`.
+fn begin_transaction_stmt(conn: &DbConnInner) -> &'static str {
+    match conn {
+        #[cfg(mysql)]
+        DbConnInner::Mysql(_) => "BEGIN",
+        #[cfg(postgresql)]
+        DbConnInner::Postgresql(_) => "BEGIN",
+        #[cfg(sqlite)]
+        DbConnInner::Sqlite(_) => "BEGIN IMMEDIATE",
+    }
+}
+
 impl DbConn {
     /// Run asynchronous model calls on this request's pooled connection in one transaction.
     /// Send external notifications only after this returns successfully.
@@ -352,7 +370,9 @@ impl DbConn {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, Error>>,
     {
-        self.run(|conn| conn.batch_execute("BEGIN")).await.map_res("Error starting database transaction")?;
+        self.run(|conn| conn.batch_execute(begin_transaction_stmt(conn)))
+            .await
+            .map_res("Error starting database transaction")?;
         self.transaction_open.store(true, Ordering::Release);
         self.deferred_revisions().get_or_insert_default();
         let result = operation().await;
@@ -808,6 +828,25 @@ pub mod test_db {
                 // The same live connection must accept another transaction, before DbConn::drop can help.
                 conn.run(|c| c.batch_execute("BEGIN; ROLLBACK")).await.unwrap();
             }
+        });
+    }
+
+    #[test]
+    fn sqlite_transactions_take_the_write_lock_before_reading() {
+        run(async |db| {
+            let conn = db.conn();
+            let other = db.conn();
+            conn.transaction(async || {
+                // Read first, like the purge/import callers: a deferred BEGIN would only hold a
+                // read snapshot here, leaving the write lock free for the other connection and
+                // failing later when this transaction tries to write.
+                conn.run(|c| c.batch_execute("SELECT COUNT(*) FROM users")).await.unwrap();
+                let locked = other.run(|c| c.batch_execute("BEGIN IMMEDIATE")).await;
+                assert!(locked.is_err(), "transaction must already hold the SQLite write lock");
+                Ok(())
+            })
+            .await
+            .unwrap();
         });
     }
 
