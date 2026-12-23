@@ -27,7 +27,7 @@ function msg(text, reload_page = true) {
     reload_page && reload();
 }
 
-function _fetch(method, url, successMsg, errMsg, body, reload_page = true) {
+function _fetch(method, url, successMsg, errMsg, body, reload_page = true, reload_on_error = reload_page) {
     let respStatus;
     let respStatusText;
     fetch(url, {
@@ -57,15 +57,15 @@ function _fetch(method, url, successMsg, errMsg, body, reload_page = true) {
             return Promise.reject({ body: `${respStatus} - ${respStatusText}\n\n[Catch] ${e}`, error: true });
         }
     }).then(apiMsg => {
-        msg(`${errMsg}\n${apiMsg}`, reload_page);
+        msg(`${errMsg}\n${apiMsg}`, reload_on_error);
     }).catch(e => {
         if (e.error === false) { return true; }
-        else { msg(`${errMsg}\n${e.body}`, reload_page); }
+        else { msg(`${errMsg}\n${e.body}`, reload_on_error); }
     });
 }
 
-function _post(url, successMsg, errMsg, body, reload_page = true) {
-    return _fetch("POST", url, successMsg, errMsg, body, reload_page);
+function _post(url, successMsg, errMsg, body, reload_page = true, reload_on_error = reload_page) {
+    return _fetch("POST", url, successMsg, errMsg, body, reload_page, reload_on_error);
 }
 
 function _delete(url, successMsg, errMsg, body, reload_page = true) {
