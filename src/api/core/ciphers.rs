@@ -920,7 +920,12 @@ struct RelationsData {
 }
 
 #[post("/ciphers/import", data = "<data>")]
-async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
+async fn post_ciphers_import(
+    data: Json<ImportData>,
+    mut headers: Headers,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
     enforce_personal_ownership_policy(None, &headers, &conn).await?;
 
     let data: ImportData = data.into_inner();
@@ -932,23 +937,39 @@ async fn post_ciphers_import(data: Json<ImportData>, headers: Headers, conn: DbC
     Cipher::validate_cipher_data(&data.ciphers)?;
 
     let relations = data.folder_relationships.into_iter().map(|r| (r.key, r.value));
-    let cipher_folders = import_folders(data.folders, relations, &headers.user.uuid, &conn).await?;
 
-    // Read and create the ciphers
-    for (index, mut cipher_data) in data.ciphers.into_iter().enumerate() {
-        cipher_data.folder_id = cipher_folders.get(&index).cloned();
-        // A personal import always creates personal ciphers, the organization ID is ignored instead of rejected
-        // Upstream: https://github.com/bitwarden/server/blob/b06b81c1fb33ce9c9872b96397ba2b4d879b66af/src/Api/Tools/Controllers/ImportCiphersController.cs#L58
-        cipher_data.organization_id = None;
+    // In one transaction: a failure at any cipher must not leave a part of the import behind
+    let headers = conn
+        .transaction(async || {
+            let cipher_folders = import_folders(data.folders, relations, &headers.user.uuid, &conn).await?;
 
-        let mut cipher = Cipher::new(cipher_data.r#type);
-        update_cipher_from_data(&mut cipher, cipher_data, &headers, None, &conn, &nt, UpdateType::None, true, false)
-            .await?;
-    }
+            // Read and create the ciphers
+            for (index, mut cipher_data) in data.ciphers.into_iter().enumerate() {
+                cipher_data.folder_id = cipher_folders.get(&index).cloned();
+                // A personal import always creates personal ciphers, the organization ID is ignored instead of rejected
+                // Upstream: https://github.com/bitwarden/server/blob/b06b81c1fb33ce9c9872b96397ba2b4d879b66af/src/Api/Tools/Controllers/ImportCiphersController.cs#L58
+                cipher_data.organization_id = None;
 
-    let mut user = headers.user;
-    user.update_revision(&conn).await?;
-    nt.send_user_update(UpdateType::SyncVault, &user, headers.device.push_uuid.as_ref(), &conn).await;
+                let mut cipher = Cipher::new(cipher_data.r#type);
+                update_cipher_from_data(
+                    &mut cipher,
+                    cipher_data,
+                    &headers,
+                    None,
+                    &conn,
+                    &nt,
+                    UpdateType::None,
+                    true,
+                    false,
+                )
+                .await?;
+            }
+
+            headers.user.update_revision(&conn).await?;
+            Ok(headers)
+        })
+        .await?;
+    nt.send_user_update(UpdateType::SyncVault, &headers.user, headers.device.push_uuid.as_ref(), &conn).await;
 
     Ok(())
 }
@@ -3017,6 +3038,68 @@ mod custom_role_tests {
     use chrono::Datelike;
     use diesel::connection::SimpleConnection;
     use std::sync::Arc;
+
+    #[test]
+    fn personal_import_is_all_or_nothing() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let mut user = User::new("import@example.com", None);
+            user.save(&conn).await.unwrap();
+            let rocket = rocket::build().manage(Arc::clone(&WS_USERS));
+            let notify = rocket.state::<Arc<WebSocketUsers>>().unwrap();
+            for valid in [false, true] {
+                conn.run(|db| db.batch_execute("UPDATE users SET updated_at='2000-01-01 00:00:00'")).await.unwrap();
+                if !valid {
+                    // The second cipher fails once the folder and the first cipher are written
+                    conn.run(|db| {
+                        db.batch_execute(
+                            "CREATE TRIGGER reject_cipher BEFORE INSERT ON ciphers WHEN (SELECT COUNT(*) FROM ciphers) = 1
+                            BEGIN SELECT RAISE(ABORT, 'test failure'); END",
+                        )
+                    })
+                    .await
+                    .unwrap();
+                }
+                let payload = json!({
+                    "ciphers": [
+                        {"name": "First", "type": 2, "encryptedFor": user.uuid, "secureNote": {"type": 0}},
+                        {"name": "Second", "type": 2, "encryptedFor": user.uuid, "secureNote": {"type": 0}},
+                    ],
+                    "folders": [{"name": "Folder"}],
+                    "folderRelationships": [{"key": 0, "value": 0}],
+                });
+                let headers = Headers {
+                    host: "http://localhost".into(),
+                    device: Device::new("test".to_owned().into(), user.uuid.clone(), "test".into(), 1),
+                    user: User::find_by_uuid(&user.uuid, &conn).await.unwrap(),
+                    ip: ClientIp {
+                        ip: "127.0.0.1".parse().unwrap(),
+                    },
+                };
+                let result = post_ciphers_import(
+                    Json(serde_json::from_value(payload).unwrap()),
+                    headers,
+                    db.conn(),
+                    notify.into(),
+                )
+                .await;
+                conn.run(|db| db.batch_execute("DROP TRIGGER IF EXISTS reject_cipher")).await.unwrap();
+                assert_eq!(result.is_ok(), valid);
+                assert_eq!(
+                    Cipher::find_owned_by_user(&user.uuid, &conn).await.len(),
+                    if valid {
+                        2
+                    } else {
+                        0
+                    }
+                );
+                assert_eq!(Folder::find_by_user(&user.uuid, &conn).await.len(), usize::from(valid));
+                assert_eq!(FolderCipher::find_by_user(&user.uuid, &conn).await.len(), usize::from(valid));
+                let revision = User::find_by_uuid(&user.uuid, &conn).await.unwrap().updated_at;
+                assert_eq!(revision.year() > 2000, valid);
+            }
+        });
+    }
 
     #[test]
     fn bulk_share_preserves_vault_scope_collection_ids_and_user_revisions() {
