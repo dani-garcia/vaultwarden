@@ -50,7 +50,6 @@ use lettre::address::AddressError as AddrErr;
 use lettre::error::Error as LettreErr;
 use lettre::transport::smtp::Error as SmtpErr;
 use opendal::Error as OpenDALErr;
-use openssl::error::ErrorStack as SSLErr;
 use regex::Error as RegexErr;
 use reqwest::Error as ReqErr;
 use rocket::error::Error as RocketErr;
@@ -98,8 +97,13 @@ make_error! {
     Lettre(LettreErr): has_source, api_error,
     Address(AddrErr):  has_source, api_error,
     Smtp(SmtpErr):     has_source, api_error,
-    OpenSSL(SSLErr):   has_source, api_error,
     Rocket(RocketErr): has_source, api_error,
+
+    AwsLcUnspecified(aws_lc_rs::error::Unspecified):    has_source, api_error,
+    RsaError(rsa::Error):                               has_source, api_error,
+    RsaPkcs1Error(rsa::pkcs1::Error):                   has_source, api_error,
+    RsaPkcs8Error(rsa::pkcs8::Error):                   has_source, api_error,
+    SpkiError(spki::Error):                             has_source, api_error,
 
     DieselCon(DieselConErr): has_source, api_error,
     Webauthn(WebauthnErr):   has_source, api_error,
@@ -157,6 +161,14 @@ impl Error {
     pub const fn with_code(mut self, code: u16) -> Self {
         self.code = code;
         self
+    }
+
+    pub const fn get_code(&self) -> u16 {
+        self.code
+    }
+
+    pub const fn is_server_error(&self) -> bool {
+        matches!(self.code, 500..=599)
     }
 
     #[must_use]
@@ -238,8 +250,7 @@ impl Serialize for ApiErrorResponse<'_> {
 
         state.serialize_field("message", self.0.message)?;
 
-        let mut validation_errors = std::collections::HashMap::with_capacity(1);
-        validation_errors.insert("", vec![self.0.message]);
+        let validation_errors = std::collections::HashMap::from([("", vec![self.0.message])]);
         state.serialize_field("validationErrors", &validation_errors)?;
 
         let error_model = ErrorModel {

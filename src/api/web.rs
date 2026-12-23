@@ -20,7 +20,7 @@ use crate::{
     crypto::sha256_hex,
     db::{
         DbConn,
-        models::{AttachmentId, CipherId},
+        models::{AttachmentId, CipherId, custom_roles_enabled},
     },
     error::Error,
     util::{Cached, EtagCached},
@@ -90,6 +90,7 @@ fn vaultwarden_css() -> EtagCached<String> {
 
     // Else, there is either no cache, or reload_templates is true and we need to rebuild the CSS
     let css_options = json!({
+        "custom_roles_enabled": custom_roles_enabled(),
         "email_change_allowed": CONFIG.email_change_allowed(),
         "emergency_access_allowed": CONFIG.emergency_access_allowed(),
         "load_user_scss": true,
@@ -98,6 +99,7 @@ fn vaultwarden_css() -> EtagCached<String> {
         "sends_allowed": CONFIG.sends_allowed(),
         "remember_2fa_disabled": CONFIG.disable_2fa_remember(),
         "password_hints_allowed": CONFIG.password_hints_allowed(),
+        "passkey_login_available": crate::api::core::webauthn_login::passkey_login_available(),
         "signup_disabled": CONFIG.is_signup_disabled(),
         "sso_enabled": CONFIG.sso_enabled(),
         "sso_only": CONFIG.sso_enabled() && CONFIG.sso_only(),
@@ -116,10 +118,8 @@ fn vaultwarden_css() -> EtagCached<String> {
         }
     };
 
-    let css = match grass_compiler::from_string(
-        scss,
-        &grass_compiler::Options::default().style(grass_compiler::OutputStyle::Compressed),
-    ) {
+    let options = sasso_core::Options::default().with_style(sasso_core::OutputStyle::Compressed);
+    let css = match sasso_core::compile(&scss, &options) {
         Ok(css) => css,
         Err(e) => {
             // Something went wrong compiling the scss. Use the fallback
@@ -129,11 +129,7 @@ fn vaultwarden_css() -> EtagCached<String> {
             let scss = CONFIG
                 .render_fallback_template("scss/vaultwarden.scss", &css_options)
                 .expect("Fallback scss/vaultwarden.scss.hbs to render");
-            grass_compiler::from_string(
-                scss,
-                &grass_compiler::Options::default().style(grass_compiler::OutputStyle::Compressed),
-            )
-            .expect("SCSS to compile")
+            sasso_core::compile(&scss, &options).expect("SCSS to compile")
         }
     };
 
@@ -332,6 +328,6 @@ pub fn static_files(filename: &str) -> Result<EtagCached<&'static [u8]>, Error> 
     if let Some(file) = STATIC_FILES.get(filename) {
         Ok(EtagCached::new(file.bytes, file.content_type.clone(), &file.etag))
     } else {
-        err!(format!("Static file not found: {filename}"))
+        err!(format!("Static file not found: {}", filename.escape_debug()))
     }
 }

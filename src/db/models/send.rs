@@ -1,38 +1,42 @@
 use std::path::Path;
 
-use chrono::{NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use data_encoding::BASE64URL_NOPAD;
 use derive_more::{AsRef, Deref, Display, From};
 use diesel::prelude::*;
 use macros::{IdFromParam, UuidFromParam};
 use serde_json::Value;
+use serde_repr::Deserialize_repr;
 use uuid::Uuid;
 
 use crate::{
     CONFIG,
     api::EmptyResult,
-    config::PathType,
-    db::{DbConn, schema::sends},
+    config::{PathType, item_sharing_enabled},
+    db::{
+        DbConn, DbPool,
+        schema::{ciphers, sends, sends_otp},
+    },
     error::MapResult,
     util::{LowerCase, NumberOrString, format_date},
 };
 
-use super::{CipherId, OrganizationId, User, UserId};
+use super::{Cipher, CipherId, User, UserId};
 
-#[derive(Identifiable, Queryable, Insertable, AsChangeset)]
+#[derive(Identifiable, Queryable, Insertable, AsChangeset, Selectable)]
 #[diesel(table_name = sends)]
 #[diesel(treat_none_as_null = true)]
 #[diesel(primary_key(uuid))]
 pub struct Send {
     pub uuid: SendId,
 
-    pub user_uuid: Option<UserId>,
-    pub organization_uuid: Option<OrganizationId>,
+    pub user_uuid: UserId,
 
     pub name: String,
     pub notes: Option<String>,
 
     pub atype: i32,
+    pub auth_type: i32,
     pub data: String,
     pub akey: String,
     pub password_hash: Option<Vec<u8>>,
@@ -41,6 +45,7 @@ pub struct Send {
 
     pub max_access_count: Option<i32>,
     pub access_count: i32,
+    pub emails: Option<String>,
 
     pub creation_date: NaiveDateTime,
     pub revision_date: NaiveDateTime,
@@ -48,18 +53,42 @@ pub struct Send {
     pub deletion_date: NaiveDateTime,
 
     pub disabled: bool,
-    pub hide_email: Option<bool>,
+    pub hide_email: bool,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, num_derive::FromPrimitive)]
+#[derive(Copy, Clone, Deserialize_repr, PartialEq, Eq, num_derive::FromPrimitive)]
+#[repr(u8)]
 pub enum SendType {
     Text = 0,
     File = 1,
-    // A shared vault item, encrypted client side as a single blob (temporary item sharing)
+    // A copy of a vault item
     Item = 2,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, num_derive::FromPrimitive)]
+/// The data of an Item Send. The clients encrypt the item as a whole into `data`.
+///
+/// https://github.com/bitwarden/server/blob/main/src/Api/Tools/Models/SendDataModel.cs
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendItemData {
+    encryption_version: i32,
+    pub data: String,
+    pub metadata: SendItemMetadata,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendItemMetadata {
+    pub item_id: CipherId,
+    folder_name: Option<String>,
+    collection_names: Option<Vec<String>>,
+    organization_name: Option<String>,
+    creation_date: Option<DateTime<Utc>>,
+    revision_date: Option<DateTime<Utc>>,
+}
+
+#[derive(Copy, Clone, Deserialize_repr, Eq, PartialEq, num_derive::FromPrimitive)]
+#[repr(u8)]
 pub enum SendAuthType {
     // Send requires email OTP verification
     Email = 0,
@@ -69,51 +98,49 @@ pub enum SendAuthType {
     None = 2,
 }
 
-/// Key inside `sends.data` holding the normalized, comma separated list of emails allowed to
-/// access an email verified Send. It lives inside `data` instead of a new column so the feature
-/// needs no schema change, and it is stripped before `data` is sent to any client.
-const AUTH_EMAILS_KEY: &str = "vwAuthEmails";
-
-/// Normalizes a comma separated email list: trimmed, lowercased, deduplicated, empty entries dropped.
-pub fn normalize_emails(emails: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for e in emails.split(',').map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty()) {
-        if !out.contains(&e) {
-            out.push(e);
-        }
-    }
-    out
-}
-
 impl Send {
-    pub fn new(atype: i32, name: String, data: String, akey: String, deletion_date: NaiveDateTime) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        atype: SendType,
+        auth_type: SendAuthType,
+        user_uuid: UserId,
+        name: String,
+        notes: Option<String>,
+        data: String,
+        akey: String,
+        max_access_count: Option<i32>,
+        emails: Option<String>,
+        expiration_date: Option<NaiveDateTime>,
+        deletion_date: NaiveDateTime,
+        disabled: bool,
+        hide_email: bool,
+    ) -> Self {
         let now = Utc::now().naive_utc();
 
         Self {
             uuid: SendId::from(crate::util::get_uuid()),
-            user_uuid: None,
-            organization_uuid: None,
-
+            user_uuid,
             name,
-            notes: None,
-
-            atype,
+            notes,
+            atype: atype as i32,
+            auth_type: auth_type as i32,
             data,
             akey,
             password_hash: None,
             password_salt: None,
             password_iter: None,
 
-            max_access_count: None,
+            max_access_count,
             access_count: 0,
+            emails: emails.map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty()),
 
             creation_date: now,
             revision_date: now,
-            expiration_date: None,
+            expiration_date,
             deletion_date,
 
-            disabled: false,
-            hide_email: None,
+            disabled,
+            hide_email,
         }
     }
 
@@ -143,95 +170,46 @@ impl Send {
     }
 
     pub async fn creator_identifier(&self, conn: &DbConn) -> Option<String> {
-        if let Some(hide_email) = self.hide_email
-            && hide_email
+        if !self.hide_email
+            && let Some(user) = User::find_by_uuid(&self.user_uuid, conn).await
         {
+            Some(user.email)
+        } else {
+            None
+        }
+    }
+
+    /// The vault item an Item Send is a copy of.
+    pub fn item_id(&self) -> Option<CipherId> {
+        if self.atype != SendType::Item as i32 {
             return None;
         }
+        serde_json::from_str::<SendItemData>(&self.data).ok().map(|data| data.metadata.item_id)
+    }
 
-        if let Some(user_uuid) = &self.user_uuid
-            && let Some(user) = User::find_by_uuid(user_uuid, conn).await
-        {
-            return Some(user.email);
+    /// An Item Send can only be opened while item sharing is enabled and, like upstream, its item exists. An item
+    /// in the trash still does. Always true for the other types.
+    pub async fn is_item_available(&self, conn: &DbConn) -> bool {
+        if self.atype != SendType::Item as i32 {
+            return true;
         }
-
-        None
+        match self.item_id() {
+            Some(item_id) if item_sharing_enabled() => Cipher::find_by_uuid(&item_id, conn).await.is_some(),
+            _ => false,
+        }
     }
 
     fn access_id(&self) -> String {
         BASE64URL_NOPAD.encode(Uuid::parse_str(&self.uuid).unwrap_or_default().as_bytes())
     }
 
-    /// The emails allowed to access this Send through email OTP verification, if any.
-    pub fn auth_emails(&self) -> Option<Vec<String>> {
-        let data = serde_json::from_str::<Value>(&self.data).ok()?;
-        let emails = normalize_emails(data.get(AUTH_EMAILS_KEY)?.as_str()?);
-        (!emails.is_empty()).then_some(emails)
-    }
-
-    /// Stores (or removes, with `None` or an empty list) the emails allowed to access this Send.
-    /// Setting emails clears the password: the two auth methods are mutually exclusive.
-    pub fn set_auth_emails(&mut self, emails: Option<&str>) -> EmptyResult {
-        let mut data = serde_json::from_str::<Value>(&self.data).unwrap_or_else(|_| json!({}));
-        let Some(obj) = data.as_object_mut() else {
-            err!("Invalid Send data")
-        };
-        let emails = emails.map(normalize_emails).unwrap_or_default();
-        if emails.is_empty() {
-            obj.remove(AUTH_EMAILS_KEY);
-        } else {
-            obj.insert(AUTH_EMAILS_KEY.to_owned(), Value::String(emails.join(",")));
-            self.set_password(None);
-        }
-        self.data = serde_json::to_string(&data)?;
-        Ok(())
-    }
-
-    /// The id of the shared vault item, stored unencrypted next to the sealed item (`metadata.itemId`,
-    /// bitwarden/server#8485). The clients restore the item id from it on decrypt.
-    pub fn item_id(&self) -> Option<CipherId> {
-        if self.atype != SendType::Item as i32 {
-            return None;
-        }
-        let data = serde_json::from_str::<Value>(&self.data).ok()?;
-        let item_id = data.get("metadata")?.get("itemId")?.as_str()?;
-        Uuid::parse_str(item_id).ok().map(|u| CipherId::from(u.to_string()))
-    }
-
-    /// An Item Send without `metadata` was created before the clients sealed the item as a blob (SDK
-    /// 0.2.0-main.1073, bitwarden/sdk-internal#1539). No client decrypts it anymore, and listing it to
-    /// one that does breaks its whole Send list, so it is hidden everywhere until it is purged.
-    pub fn is_legacy_item(&self) -> bool {
-        self.atype == SendType::Item as i32 && self.item_id().is_none()
-    }
-
-    pub fn auth_type(&self) -> SendAuthType {
-        // Item Sends are always email verified, matching the Bitwarden server
-        if self.atype == SendType::Item as i32 || self.auth_emails().is_some() {
-            SendAuthType::Email
-        } else if self.password_hash.is_some() {
-            SendAuthType::Password
-        } else {
-            SendAuthType::None
-        }
-    }
-
-    /// The `data` column as sent to clients: keys lowercased and the server side auth list removed.
-    fn client_data(&self) -> Value {
-        let mut data = serde_json::from_str::<LowerCase<Value>>(&self.data).map(|d| d.data).unwrap_or_default();
-        if let Some(obj) = data.as_object_mut() {
-            obj.remove(AUTH_EMAILS_KEY);
-        }
+    pub fn to_json(&self) -> Value {
+        let mut data = serde_json::from_str::<LowerCase<Value>>(&self.data).map_or_default(|d| d.data);
 
         // Mobile clients expect size to be a string instead of a number
         if let Some(size) = data.get("size").and_then(Value::as_i64) {
             data["size"] = Value::String(size.to_string());
         }
-        data
-    }
-
-    pub fn to_json(&self) -> Value {
-        let data = self.client_data();
 
         json!({
             "id": self.uuid,
@@ -240,18 +218,18 @@ impl Send {
 
             "name": self.name,
             "notes": self.notes,
-            "text": if self.atype == SendType::Text as i32 { Some(&data) } else { None },
-            "file": if self.atype == SendType::File as i32 { Some(&data) } else { None },
-            "data": if self.atype == SendType::Item as i32 { Some(&data) } else { None },
+            "text": (self.atype == SendType::Text as i32).then_some(&data),
+            "file": (self.atype == SendType::File as i32).then_some(&data),
+            "data": (self.atype == SendType::Item as i32).then_some(&data),
 
             "key": self.akey,
             "maxAccessCount": self.max_access_count,
             "accessCount": self.access_count,
             "password": self.password_hash.as_deref().map(|h| BASE64URL_NOPAD.encode(h)),
-            "emails": self.auth_emails().map(|e| e.join(",")),
-            "authType": self.auth_type() as i32,
+            "authType": self.auth_type,
             "disabled": self.disabled,
-            "hideEmail": self.hide_email.unwrap_or(false),
+            "hideEmail": self.hide_email,
+            "emails": self.emails,
 
             "revisionDate": format_date(&self.revision_date),
             "expirationDate": self.expiration_date.as_ref().map(format_date),
@@ -261,17 +239,21 @@ impl Send {
     }
 
     pub async fn to_json_access(&self, conn: &DbConn) -> Value {
-        let data = self.client_data();
+        let mut data = serde_json::from_str::<LowerCase<Value>>(&self.data).map_or_default(|d| d.data);
+
+        // Mobile clients expect size to be a string instead of a number
+        if let Some(size) = data.get("size").and_then(Value::as_i64) {
+            data["size"] = Value::String(size.to_string());
+        }
 
         json!({
             "id": self.access_id(),
             "type": self.atype,
-            "authType": self.auth_type() as i32,
 
             "name": self.name,
-            "text": if self.atype == SendType::Text as i32 { Some(&data) } else { None },
-            "file": if self.atype == SendType::File as i32 { Some(&data) } else { None },
-            "data": if self.atype == SendType::Item as i32 { Some(&data) } else { None },
+            "text": (self.atype == SendType::Text as i32).then_some(&data),
+            "file": (self.atype == SendType::File as i32).then_some(&data),
+            "data": (self.atype == SendType::Item as i32).then_some(&data),
 
             "expirationDate": self.expiration_date.as_ref().map(format_date),
             "creatorIdentifier": self.creator_identifier(conn).await,
@@ -368,22 +350,9 @@ impl Send {
         .await
     }
 
-    /// Purge all sends that are past their deletion date.
-    pub async fn purge(conn: &DbConn) {
-        for send in Self::find_by_past_deletion_date(conn).await {
-            send.delete(conn).await.ok();
-        }
-    }
-
     pub async fn update_users_revision(&self, conn: &DbConn) -> Vec<UserId> {
-        let mut user_uuids = Vec::new();
-        if let Some(user_uuid) = &self.user_uuid {
-            User::update_uuid_revision(user_uuid, conn).await;
-            user_uuids.push(user_uuid.clone());
-        } else {
-            // Belongs to Organization, not implemented
-        }
-        user_uuids
+        User::update_uuid_revision(&self.user_uuid, conn).await;
+        vec![self.user_uuid.clone()]
     }
 
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
@@ -414,7 +383,6 @@ impl Send {
     pub async fn size_by_user(user_uuid: &UserId, conn: &DbConn) -> Option<i64> {
         #[derive(serde::Deserialize)]
         struct FileData {
-            #[serde(rename = "size", alias = "Size")]
             size: NumberOrString,
         }
 
@@ -436,6 +404,28 @@ impl Send {
         let now = Utc::now().naive_utc();
         conn.run(move |conn| {
             sends::table.filter(sends::deletion_date.lt(now)).load::<Self>(conn).expect("Error loading sends")
+        })
+        .await
+    }
+
+    /// The Item Sends whose item was permanently deleted. Loads them one by one, as each can hold a whole item.
+    pub async fn find_by_deleted_item(conn: &DbConn) -> Vec<Self> {
+        conn.run(move |conn| {
+            let ids = sends::table
+                .filter(sends::atype.eq(SendType::Item as i32))
+                .select(sends::uuid)
+                .load::<SendId>(conn)
+                .expect("Error loading sends");
+            ids.into_iter()
+                .filter_map(|id| {
+                    let send = sends::table.filter(sends::uuid.eq(id)).first::<Self>(conn).ok()?;
+                    let item_id = send.item_id()?;
+                    let exists = diesel::select(diesel::dsl::exists(ciphers::table.filter(ciphers::uuid.eq(item_id))))
+                        .get_result::<bool>(conn)
+                        .expect("Error checking the item of a send");
+                    (!exists).then_some(send)
+                })
+                .collect()
         })
         .await
     }
@@ -478,91 +468,112 @@ impl AsRef<Path> for SendFileId {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Identifiable, Queryable, Insertable, AsChangeset, Selectable)]
+#[diesel(table_name = sends_otp)]
+#[diesel(treat_none_as_null = true)]
+#[diesel(primary_key(send_uuid, email))]
+pub struct SendOTP {
+    pub send_uuid: SendId,
+    pub email: String,
 
-    fn new_send(atype: SendType, data: &str) -> Send {
-        let deletion = Utc::now().naive_utc() + chrono::TimeDelta::try_days(1).unwrap();
-        Send::new(atype as i32, "2.name".into(), data.into(), "2.key".into(), deletion)
+    pub code: String,
+
+    pub creation_date: NaiveDateTime,
+    pub revision_date: NaiveDateTime,
+    pub expiration_date: NaiveDateTime,
+}
+
+impl SendOTP {
+    pub fn new(send_id: SendId, email: &str, code: String) -> Self {
+        let now = Utc::now().naive_utc();
+
+        Self {
+            send_uuid: send_id,
+            email: email.to_lowercase(),
+            code,
+            creation_date: now,
+            revision_date: now,
+            expiration_date: now + TimeDelta::try_minutes(5).unwrap(),
+        }
     }
 
-    #[test]
-    fn normalize_emails_trims_lowercases_and_dedups() {
-        assert_eq!(normalize_emails(" A@x.com, b@Y.com,,a@x.com , "), vec!["a@x.com", "b@y.com"]);
-        assert!(normalize_emails(" , ").is_empty());
+    pub async fn save(&self, conn: &DbConn) -> EmptyResult {
+        db_run! { conn:
+            mysql {
+                diesel::insert_into(sends_otp::table)
+                    .values(&*self)
+                    .on_conflict(diesel::dsl::DuplicatedKeys)
+                    .do_update()
+                    .set((
+                        sends_otp::code.eq(&self.code),
+                        sends_otp::expiration_date.eq(self.expiration_date),
+                        sends_otp::revision_date.eq(Utc::now().naive_utc()),
+                    ))
+                    .execute(conn)
+                    .map_res("Error saving send_otp")
+            }
+            postgresql, sqlite {
+                diesel::insert_into(sends_otp::table)
+                    .values(&*self)
+                    .on_conflict((sends_otp::send_uuid, sends_otp::email))
+                    .do_update()
+                    .set((
+                        sends_otp::code.eq(&self.code),
+                        sends_otp::expiration_date.eq(self.expiration_date),
+                        sends_otp::revision_date.eq(Utc::now().naive_utc()),
+                    ))
+                    .execute(conn)
+                    .map_res("Error saving send_otp")
+            }
+        }
     }
 
-    #[test]
-    fn auth_emails_round_trip_and_clear_password() {
-        let mut send = new_send(SendType::Text, r#"{"text":"2.t","hidden":false}"#);
-        send.set_password(Some("hash"));
-        send.set_auth_emails(Some("B@y.com, a@x.com")).unwrap();
-
-        assert_eq!(send.auth_emails(), Some(vec!["b@y.com".to_string(), "a@x.com".to_string()]));
-        assert!(send.password_hash.is_none(), "email and password auth are exclusive");
-        assert_eq!(send.auth_type(), SendAuthType::Email);
-
-        send.set_auth_emails(None).unwrap();
-        assert_eq!(send.auth_emails(), None);
-        assert_eq!(send.auth_type(), SendAuthType::None);
-        assert!(!send.data.contains(AUTH_EMAILS_KEY));
+    pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            let deleted: usize = diesel::delete(
+                sends_otp::table
+                    .filter(sends_otp::send_uuid.eq(&self.send_uuid))
+                    .filter(sends_otp::email.eq(&self.email))
+                    .filter(sends_otp::code.eq(&self.code)),
+            )
+            .execute(conn)
+            .map_res("Error deleting send_otp")?;
+            // Another request with the same code got here first
+            if deleted == 0 {
+                err!("Send OTP already used")
+            }
+            Ok(())
+        })
+        .await
     }
 
-    #[test]
-    fn email_list_never_reaches_clients() {
-        let mut send = new_send(SendType::Text, r#"{"text":"2.t","hidden":false}"#);
-        send.set_auth_emails(Some("a@x.com")).unwrap();
-
-        let json = send.to_json();
-        assert_eq!(json["emails"], "a@x.com");
-        assert_eq!(json["authType"], SendAuthType::Email as i32);
-        assert!(json["text"].get(AUTH_EMAILS_KEY).is_none());
-        assert_eq!(json["text"]["text"], "2.t");
+    pub async fn find_with_send(uuid: &SendId, email: Option<&String>, conn: &DbConn) -> Option<(Send, Option<Self>)> {
+        if let Some(mail) = email.map(|e| e.to_lowercase()) {
+            conn.run(move |conn| {
+                sends::table
+                    .left_join(sends_otp::table.on(sends::uuid.eq(sends_otp::send_uuid).and(sends_otp::email.eq(mail))))
+                    .select(<(Send, Option<Self>)>::as_select())
+                    .filter(sends::uuid.eq(uuid))
+                    .first::<(Send, Option<Self>)>(conn)
+                    .ok()
+            })
+            .await
+        } else {
+            Send::find_by_uuid(uuid, conn).await.map(|s| (s, None))
+        }
     }
 
-    #[test]
-    fn item_send_json_carries_data_and_is_email_verified() {
-        let send = new_send(SendType::Item, r#"{"encryptionVersion":1,"data":"{\"id\":\"c\"}"}"#);
-
-        let json = send.to_json();
-        assert_eq!(json["type"], 2);
-        assert!(json["text"].is_null() && json["file"].is_null());
-        assert_eq!(json["data"]["encryptionVersion"], 1);
-        assert_eq!(json["data"]["data"], "{\"id\":\"c\"}");
-        assert_eq!(send.auth_type(), SendAuthType::Email, "Item Sends are always email verified");
-    }
-
-    #[test]
-    fn item_id_comes_from_the_metadata_and_marks_the_legacy_format() {
-        let item_id = "5d4fbf2b-7a36-4b3c-9f2e-1a6d8c0e9b71";
-        let sealed = new_send(
-            SendType::Item,
-            &format!(r#"{{"encryptionVersion":1,"data":"{{}}","metadata":{{"itemId":"{item_id}"}}}}"#),
-        );
-        assert_eq!(sealed.item_id().map(|i| i.to_string()), Some(item_id.to_owned()));
-        assert!(!sealed.is_legacy_item());
-        let json = sealed.to_json();
-        assert_eq!(json["data"]["metadata"]["itemId"], item_id, "the owner gets the item id back");
-
-        let legacy = new_send(SendType::Item, r#"{"encryptionVersion":1,"data":"{\"id\":\"c\"}"}"#);
-        assert_eq!(legacy.item_id(), None);
-        assert!(legacy.is_legacy_item());
-
-        let bad_id = new_send(SendType::Item, r#"{"encryptionVersion":1,"data":"{}","metadata":{"itemId":"c"}}"#);
-        assert!(bad_id.is_legacy_item(), "an item id that is not a UUID is no item id");
-
-        let text =
-            new_send(SendType::Text, r#"{"text":"2.t","metadata":{"itemId":"5d4fbf2b-7a36-4b3c-9f2e-1a6d8c0e9b71"}}"#);
-        assert_eq!(text.item_id(), None);
-        assert!(!text.is_legacy_item(), "only Item Sends have a format");
-    }
-
-    #[test]
-    fn password_auth_type() {
-        let mut send = new_send(SendType::Text, r#"{"text":"2.t"}"#);
-        assert_eq!(send.auth_type(), SendAuthType::None);
-        send.set_password(Some("hash"));
-        assert_eq!(send.auth_type(), SendAuthType::Password);
+    pub async fn delete_expired(pool: DbPool) -> EmptyResult {
+        debug!("Purging expired sends_otp");
+        if let Ok(conn) = pool.get().await {
+            conn.run(move |conn| {
+                diesel::delete(sends_otp::table.filter(sends_otp::expiration_date.lt(Utc::now().naive_utc())))
+                    .execute(conn)
+                    .map_res("Error deleting expired Sends OTP")
+            })
+            .await
+        } else {
+            err!("Failed to get DB connection while purging expired sends_otp")
+        }
     }
 }

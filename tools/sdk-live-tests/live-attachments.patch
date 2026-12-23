@@ -1,0 +1,65 @@
+diff --git a/e2e/wasm/live/vaultwarden-attachment-files.ts b/e2e/wasm/live/vaultwarden-attachment-files.ts
+new file mode 100644
+index 000000000..878b59f88
+--- /dev/null
++++ b/e2e/wasm/live/vaultwarden-attachment-files.ts
+@@ -0,0 +1,41 @@
++import type { ClientEmulator } from "../client-emulator/client-emulator";
++import type { SeedAttachmentFile, SeedVault } from "../server-emulator/server-emulator";
++import { asCipherId } from "../tests/type-assertion-helpers";
++
++/** Downloads and decrypts every attachment in local state, and adds its file to the recorded vault. */
++export async function withAttachmentFiles(
++  client: ClientEmulator,
++  recorded: { vault: SeedVault },
++): Promise<{ vault: SeedVault }> {
++  const sdk = client.getPasswordManagerClient();
++  const attachments = sdk.vault().attachments();
++
++  for (const cipher of await client.local.ciphers.list()) {
++    const cipherId = String(cipher.id);
++    const view = await sdk.vault().ciphers().decrypt(cipher);
++    const files: Record<string, SeedAttachmentFile> = {};
++
++    for (const attachment of view.attachments ?? []) {
++      const attachmentId = String(attachment.id);
++      const url = await attachments.get_attachment_download_url(asCipherId(cipherId), attachmentId);
++      const response = await fetch(url);
++      if (!response.ok) {
++        throw new Error(`downloading ${url} answered ${response.status}`);
++      }
++
++      const encrypted = new Uint8Array(await response.arrayBuffer());
++      files[attachmentId] = {
++        version: attachment.key == null ? "V0" : cipher.key == null ? "V1" : "V2",
++        encrypted: Buffer.from(encrypted).toString("base64"),
++        decrypted: Buffer.from(attachments.decrypt_buffer(cipher, attachment, encrypted)).toString("base64"),
++      };
++    }
++
++    const item = recorded.vault.ciphers?.find((recordedCipher) => recordedCipher.id === cipherId);
++    if (item !== undefined) {
++      item.attachmentFiles = files;
++    }
++  }
++
++  return recorded;
++}
+diff --git a/e2e/wasm/tests/user-crypto-management/rotate-user-keys.live.test.ts b/e2e/wasm/tests/user-crypto-management/rotate-user-keys.live.test.ts
+index a749323ae..4b92137ad 100644
+--- a/e2e/wasm/tests/user-crypto-management/rotate-user-keys.live.test.ts
++++ b/e2e/wasm/tests/user-crypto-management/rotate-user-keys.live.test.ts
+@@ -1,3 +1,4 @@
++import { withAttachmentFiles } from "../../live/vaultwarden-attachment-files";
+ // Key rotation against a real server.
+ //
+ // Opt-in through `BW_LIVE_SERVER_URL`; skipped otherwise. See `live/config.ts` and the Readme.
+@@ -139,7 +140,7 @@ describeLive("rotate user keys (live server)", () => {
+       const client = await loggedIn();
+ 
+       await ensureVaultNotEmpty(client);
+-      const recorded = await recordVault(client);
++      const recorded = await withAttachmentFiles(client, await recordVault(client));
+ 
+       // 1. Rotate repeatedly, restarting the session onto each new key before the next round. The
+       //    user key is read back every round, so a rotation that left the key untouched is caught

@@ -8,12 +8,15 @@ mod folders;
 mod organizations;
 mod public;
 mod sends;
+pub mod webauthn_login;
 
 pub use accounts::purge_auth_requests;
 pub use ciphers::{CipherData, CipherSyncData, CipherSyncType, purge_trashed_ciphers};
 pub use emergency_access::{emergency_notification_reminder_job, emergency_request_timeout_job};
-pub use events::{event_cleanup_job, log_event, log_user_event};
+pub use events::{event_cleanup_job, log_event, log_send_event, log_user_event};
 pub use sends::purge_sends;
+#[cfg(feature = "unsafe_test_mode")]
+pub use {ciphers::seed_cipher, sends::seed_send};
 
 use reqwest::Method;
 use rocket::{Catcher, Route, serde::json::Json, serde::json::Value};
@@ -21,7 +24,8 @@ use rocket::{Catcher, Route, serde::json::Json, serde::json::Value};
 use crate::{
     CONFIG,
     api::{EmptyResult, JsonResult, Notify, UpdateType},
-    auth::{Headers, MaybeClientVersion},
+    auth::{ClientHeaders, Headers},
+    config::ITEM_SHARING_FEATURE_FLAG,
     db::{
         DbConn,
         models::{Membership, MembershipStatus, OrgPolicy, Organization, User},
@@ -35,7 +39,7 @@ use crate::{
 pub fn routes() -> Vec<Route> {
     let mut eq_domains_routes = routes![get_settings_domains, post_settings_domains, put_settings_domains];
     let mut hibp_routes = routes![hibp_breach];
-    let mut meta_routes = routes![alive, now, version, config, get_api_webauthn];
+    let mut meta_routes = routes![alive, now, version, config];
 
     let mut routes = Vec::new();
     routes.append(&mut accounts::routes());
@@ -45,6 +49,7 @@ pub fn routes() -> Vec<Route> {
     routes.append(&mut folders::routes());
     routes.append(&mut organizations::routes());
     routes.append(&mut two_factor::routes());
+    routes.append(&mut webauthn_login::routes());
     routes.append(&mut sends::routes());
     routes.append(&mut public::routes());
     routes.append(&mut eq_domains_routes);
@@ -195,37 +200,25 @@ fn version() -> Json<&'static str> {
     Json(crate::VERSION.unwrap_or_default())
 }
 
-#[get("/webauthn")]
-fn get_api_webauthn(_headers: Headers) -> Json<Value> {
-    // Prevent a 404 error, which also causes key-rotation issues
-    // It looks like this is used when login with passkeys is enabled, which Vaultwarden does not (yet) support
-    // An empty list/data also works fine
-    Json(json!({
-        "object": "list",
-        "data": [],
-        "continuationToken": null
-    }))
-}
-
 #[get("/config")]
-fn config(client_version: MaybeClientVersion) -> Json<Value> {
+fn config(client: ClientHeaders) -> Json<Value> {
+    let ClientHeaders {
+        device_type,
+        client_version,
+        ..
+    } = client;
     let domain = CONFIG.domain();
-    // Official available feature flags can be found here:
-    // Server (v2026.2.1): https://github.com/bitwarden/server/blob/0e42725d0837bd1c0dabd864ff621a579959744b/src/Core/Constants.cs#L135
-    // Client (v2026.2.1): https://github.com/bitwarden/clients/blob/f96380c3138291a028bdd2c7a5fee540d5c98ba5/libs/common/src/enums/feature-flag.enum.ts#L12
-    // Android (v2026.2.1): https://github.com/bitwarden/android/blob/6902c19c0093fa476bbf74ccaa70c9f14afbb82f/core/src/main/kotlin/com/bitwarden/core/data/manager/model/FlagKey.kt#L31
-    // iOS (v2026.2.1): https://github.com/bitwarden/ios/blob/cdd9ba1770ca2ffc098d02d12cc3208e3a830454/BitwardenShared/Core/Platform/Models/Enum/FeatureFlag.swift#L7
     let mut feature_states = parse_experimental_client_feature_flags(
         &CONFIG.experimental_client_feature_flags(),
         &FeatureFlagFilter::ValidOnly,
     );
+    // Clients(2025.10.0-2026.4.1), Mobile(2026.1.1-2026.4.2)
     feature_states.insert("pm-19148-innovation-archive".to_owned(), true);
-    // These flags switch every Send of the client to the SDK and enable Item Sends, which older
-    // clients can't handle: only clients at or above `ITEM_SHARING_MIN_CLIENT_VERSION` get them
-    if !client_version.0.is_some_and(|v| sends::client_version_supports_item_sharing(Some(&v))) {
-        for flag in crate::config::ITEM_SHARING_FEATURE_FLAGS {
-            feature_states.remove(*flag);
-        }
+    if !sends::supports_item_sends(device_type, client_version.as_ref()) {
+        feature_states.remove(ITEM_SHARING_FEATURE_FLAG);
+    } else if feature_states.contains_key(ITEM_SHARING_FEATURE_FLAG) {
+        // Clients(2026.10.0-2026.11.0) can only handle Item Sends through the SDK
+        feature_states.insert("pm-30110-sdk-sends-api".to_owned(), true);
     }
 
     Json(json!({
@@ -254,6 +247,7 @@ fn config(client_version: MaybeClientVersion) -> Json<Value> {
           "notifications": format!("{domain}/notifications"),
           "sso": "",
           "cloudRegion": null,
+          "fillAssistRules": CONFIG.fill_assist_rules_url(),
         },
         // Bitwarden uses this for the self-hosted servers to indicate the default push technology
         "push": {
@@ -297,7 +291,6 @@ async fn accept_org_invite(
     member.status = MembershipStatus::Accepted as i32;
     member.reset_password_key = reset_password_key;
 
-    // This check is also done at accept_invite, _confirm_invite, _activate_member, edit_member, admin::update_membership_type
     OrgPolicy::check_user_allowed(&member, "join", conn).await?;
 
     member.save(conn).await?;

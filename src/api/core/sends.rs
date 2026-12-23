@@ -1,7 +1,6 @@
 use std::{path::Path, sync::LazyLock, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use num_traits::{FromPrimitive, ToPrimitive};
 use rocket::{
     form::Form,
     fs::{NamedFile, TempFile},
@@ -11,14 +10,14 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{ApiResult, EmptyResult, JsonResult, Notify, UpdateType},
-    auth::{ClientVersion, Headers, Host, SendHeaders},
-    config::PathType,
+    api::{ApiResult, EmptyResult, JsonResult, Notify, UpdateType, core::log_send_event},
+    auth::{ClientHeaders, Headers, Host, SendHeaders},
+    config::{PathType, item_sharing_enabled},
     db::{
         DbConn, DbPool,
         models::{
-            Cipher, CipherId, Device, DeviceType, OrgPolicy, OrgPolicyType, Send, SendAuthType, SendFileId, SendId,
-            SendType, UserId, normalize_emails,
+            Cipher, CipherAccessScope, CipherId, Device, DeviceType, EventType, OrgPolicy, Send, SendAuthType,
+            SendFileId, SendId, SendItemData, SendType, UserId,
         },
     },
     util::{NumberOrString, save_temp_file},
@@ -38,6 +37,9 @@ static ANON_PUSH_DEVICE: LazyLock<Device> = LazyLock::new(|| {
         push_token: None,
         refresh_token: String::new(),
         twofactor_remember: None,
+        encrypted_private_key: None,
+        encrypted_public_key: None,
+        encrypted_user_key: None,
     }
 });
 
@@ -63,17 +65,68 @@ pub fn routes() -> Vec<rocket::Route> {
 pub async fn purge_sends(pool: DbPool) {
     debug!("Purging sends");
     if let Ok(conn) = pool.get().await {
-        Send::purge(&conn).await;
+        // Like upstream's `DeleteSendsJob`, the deletions are logged, as done by the server
+        let mut sends = Send::find_by_past_deletion_date(&conn).await;
+        for send in Send::find_by_deleted_item(&conn).await {
+            if !sends.iter().any(|s| s.uuid == send.uuid) {
+                sends.push(send);
+            }
+        }
+        for send in sends {
+            if send.delete(&conn).await.is_ok() {
+                log_send_event(send_deleted_event_type(&send), &send, DeviceType::Server as i32, None, &conn).await;
+            }
+        }
     } else {
         error!("Failed to get DB connection while purging sends");
     }
 }
 
+/// The event type upstream logs for a change of this Send, depending on the type of the Send.
+fn send_event_type(send: &Send, text: EventType, file: EventType, item: EventType) -> EventType {
+    if send.atype == SendType::Item as i32 {
+        item
+    } else if send.atype == SendType::File as i32 {
+        file
+    } else {
+        text
+    }
+}
+
+/// Upstream logs which protection a new Send has. An Item Send always has email verification.
+fn send_created_event_type(send: &Send) -> EventType {
+    if send.auth_type == SendAuthType::Email as i32 {
+        send_event_type(
+            send,
+            EventType::SendCreatedTextWithEmailVerification,
+            EventType::SendCreatedFileWithEmailVerification,
+            EventType::SendCreatedItem,
+        )
+    } else if send.password_hash.is_some() {
+        send_event_type(
+            send,
+            EventType::SendCreatedTextWithPasswordProtection,
+            EventType::SendCreatedFileWithPasswordProtection,
+            EventType::SendCreatedItem,
+        )
+    } else {
+        send_event_type(send, EventType::SendCreatedText, EventType::SendCreatedFile, EventType::SendCreatedItem)
+    }
+}
+
+fn send_edited_event_type(send: &Send) -> EventType {
+    send_event_type(send, EventType::SendEditedText, EventType::SendEditedFile, EventType::SendEditedItem)
+}
+
+fn send_deleted_event_type(send: &Send) -> EventType {
+    send_event_type(send, EventType::SendDeletedText, EventType::SendDeletedFile, EventType::SendDeletedItem)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendData {
-    r#type: i32,
-    auth_type: Option<i32>,
+    r#type: SendType,
+    auth_type: SendAuthType,
     pub key: String,
     password: Option<String>,
     max_access_count: Option<NumberOrString>,
@@ -88,7 +141,7 @@ pub struct SendData {
     notes: Option<String>,
     text: Option<Value>,
     file: Option<Value>,
-    // Item Sends: `{ encryptionVersion, data }`, the whole shared item encrypted client side
+    // Item Sends, see `SendItemData`
     data: Option<Value>,
     file_length: Option<NumberOrString>,
 
@@ -96,227 +149,139 @@ pub struct SendData {
     pub id: Option<SendId>,
 }
 
-/// Enforces the `Disable Send` policy. A non-owner/admin user belonging to
-/// an org with this policy enabled isn't allowed to create new Sends or
-/// modify existing ones, but is allowed to delete them.
-///
-/// Ref: https://bitwarden.com/help/article/policies/#disable-send
+/// Enforces the Send policies (`Send controls` and the legacy `Disable Send` and `Send Options` it
+/// absorbs) on the Send as it would be saved. Deleting a Send is always allowed.
 ///
 /// There is also a Vaultwarden-specific `sends_allowed` config setting that
 /// controls this policy globally.
-async fn enforce_disable_send_policy(headers: &Headers, conn: &DbConn) -> EmptyResult {
-    let user_id = &headers.user.uuid;
-    if !CONFIG.sends_allowed()
-        || OrgPolicy::is_applicable_to_user(user_id, OrgPolicyType::DisableSend, None, conn).await
-    {
+async fn enforce_send_policy(send: &Send, headers: &Headers, conn: &DbConn) -> EmptyResult {
+    if !CONFIG.sends_allowed() {
         err!("Due to an Enterprise Policy, you are only able to delete an existing Send.")
     }
-    Ok(())
+    OrgPolicy::check_send(&headers.user.uuid, send, conn).await
 }
 
-/// Enforces the `DisableHideEmail` option of the `Send Options` policy.
-/// A non-owner/admin user belonging to an org with this option enabled isn't
-/// allowed to hide their email address from the recipient of a Bitwarden Send,
-/// but is allowed to remove this option from an existing Send.
+/// Stores a text Send that is already encrypted, as [`create_send`] does, for the test seeder (`unsafe_test_mode`).
+/// Its deletion date becomes a week from now: a recorded one can be years ahead, more than a Send may be.
+#[cfg(feature = "unsafe_test_mode")]
+pub async fn seed_send(mut encrypted: Value, user_id: &UserId, conn: &DbConn) -> ApiResult<SendId> {
+    let Some(fields) = encrypted.as_object_mut() else {
+        err!("A seeded Send has to be a JSON object")
+    };
+    fields.insert("deletionDate".to_owned(), serde_json::to_value(Utc::now() + TimeDelta::try_days(7).unwrap())?);
+    let data: SendData = serde_json::from_value(encrypted)?;
+    if data.r#type != SendType::Text {
+        err!("Only text Sends can be seeded: a file Send needs its file")
+    }
+    let mut send = create_send(data, user_id.clone())?;
+    send.save(conn).await?;
+    Ok(send.uuid)
+}
+
+/// Whether this client can handle Item Sends. Older clients use a format the current ones can't decrypt. In the
+/// Android app, a Send type it doesn't know fails the whole sync, and no mobile app supports Item Sends yet.
+pub fn supports_item_sends(device_type: i32, client_version: Option<&semver::Version>) -> bool {
+    const MOBILE_APPS: [i32; 3] =
+        [DeviceType::Android as i32, DeviceType::Ios as i32, DeviceType::AndroidAmazon as i32];
+
+    !MOBILE_APPS.contains(&device_type) && client_version.is_some_and(|v| *v >= semver::Version::new(2026, 10, 0))
+}
+
+/// Whether to list this Send to a client. Like upstream, Item Sends aren't while item sharing is disabled.
+fn is_listed(send: &Send, headers: &Headers, client_version: Option<&semver::Version>) -> bool {
+    send.atype != SendType::Item as i32
+        || (item_sharing_enabled() && supports_item_sends(headers.device.atype, client_version))
+}
+
+/// The Sends of the user that the client can handle.
+pub async fn sends_json(headers: &Headers, client_version: Option<&semver::Version>, conn: &DbConn) -> Vec<Value> {
+    Send::find_by_user(&headers.user.uuid, conn)
+        .await
+        .iter()
+        .filter(|send| is_listed(send, headers, client_version))
+        .map(Send::to_json)
+        .collect()
+}
+
+/// Validates the data of an Item Send and returns the data to store.
+fn item_data_str(data: Option<Value>) -> ApiResult<String> {
+    // The same limit as upstream
+    const MAX_ITEM_LEN: usize = 500_000;
+
+    let Some(data) = data else {
+        err!("Send data not provided");
+    };
+    let data = match serde_json::from_value::<SendItemData>(data) {
+        Ok(data) => data,
+        Err(e) => err!(format!("Invalid Item Send data: {e}")),
+    };
+    if data.data.is_empty() || data.data.len() > MAX_ITEM_LEN {
+        err!("The shared item is empty or too large")
+    }
+    Ok(serde_json::to_string(&data)?)
+}
+
+/// Checks an Item Send as it would be saved, like upstream's `SendRequestModel` and `SendValidationService`. The
+/// item is only checked when it changes, so a Send can still be edited after its item was moved to the trash.
 ///
-/// Ref: https://bitwarden.com/help/article/policies/#send-options
-async fn enforce_disable_hide_email_policy(data: &SendData, headers: &Headers, conn: &DbConn) -> EmptyResult {
-    let user_id = &headers.user.uuid;
-    let hide_email = data.hide_email.unwrap_or(false);
-    if hide_email && OrgPolicy::is_hide_email_disabled(user_id, conn).await {
-        err!(
-            "Due to an Enterprise Policy, you are not allowed to hide your email address \
-              from recipients when creating or editing a Send."
-        )
-    }
-    Ok(())
-}
-
-/// Max length of the encrypted blob of an Item Send, the same limit as the Bitwarden server
-const ITEM_DATA_MAX_LEN: usize = 500_000;
-/// Max recipients of an email verified Send
-const SEND_EMAILS_MAX: usize = 50;
-
-/// Whether temporary item sharing (`pm-34203-temporary-item-sharing`) is enabled on this server
-pub fn item_sharing_enabled() -> bool {
-    crate::util::parse_experimental_client_feature_flags(
-        &CONFIG.experimental_client_feature_flags(),
-        &crate::util::FeatureFlagFilter::ValidOnly,
-    )
-    .contains_key("pm-34203-temporary-item-sharing")
-}
-
-/// Whether this client version is recent enough for Item Sends and the SDK Sends API.
-/// A client that does not tell its version is treated as too old.
-pub fn client_version_supports_item_sharing(client_version: Option<&ClientVersion>) -> bool {
-    let Ok(min) = semver::Version::parse(&CONFIG.item_sharing_min_client_version()) else {
-        return false;
-    };
-    client_version.is_some_and(|v| v.0 >= min)
-}
-
-/// Whether Item Sends can be listed to this client. An unknown Send type fails the whole sync of the
-/// Android app (its Send type enum has no fallback), and the mobile apps follow their own release
-/// train, so they never get Item Sends whatever version they report.
-pub fn client_supports_item_sends(device_type: i32, client_version: Option<&ClientVersion>) -> bool {
-    const MOBILE: [i32; 3] = [DeviceType::Android as i32, DeviceType::Ios as i32, DeviceType::AndroidAmazon as i32];
-    item_sharing_enabled() && client_version_supports_item_sharing(client_version) && !MOBILE.contains(&device_type)
-}
-
-/// Validates the encrypted blob of an Item Send and keeps only the fields the server stores.
-fn item_data_str(data: Option<&Value>) -> ApiResult<String> {
-    let Some(d) = data else {
-        err!("Send data not provided")
-    };
-    let blob = d.get("data").or_else(|| d.get("Data")).and_then(Value::as_str).unwrap_or_default();
-    if blob.is_empty() {
-        err!("Item Sends need the encrypted item data")
-    }
-    if blob.len() > ITEM_DATA_MAX_LEN {
-        err!("The shared item is too large")
-    }
-    // The id of the shared item travels unencrypted next to the sealed item, and the clients need it back
-    // to decrypt (bitwarden/server#8485). Required, as on the Bitwarden server: an Item Send without it
-    // is in the old format, which no client decrypts anymore.
-    let metadata = d.get("metadata").or_else(|| d.get("Metadata"));
-    let item_id = metadata.and_then(|m| m.get("itemId").or_else(|| m.get("ItemId"))).and_then(Value::as_str);
-    let Some(item_id) = item_id.and_then(|i| uuid::Uuid::parse_str(i).ok()) else {
-        err!("Metadata is required for item sends.")
-    };
-    let version =
-        d.get("encryptionVersion").or_else(|| d.get("EncryptionVersion")).and_then(Value::as_i64).unwrap_or(1);
-    Ok(serde_json::to_string(&json!({
-        "encryptionVersion": version,
-        "data": blob,
-        "metadata": { "itemId": item_id.to_string() },
-    }))?)
-}
-
-/// Lets an Item Send share only what its owner may share, as the Bitwarden server does: their own item,
-/// or an organization item they can edit and see the password of, and never a deleted, archived or SSH
-/// key item. A save keeping the stored item id skips the check, so a Send whose item was deleted since
-/// can still be edited. Missing and restricted items get the same error, so item ids can't be probed.
-async fn validate_item_send(
+/// https://github.com/bitwarden/server/blob/main/src/Core/Tools/SendFeatures/Services/SendValidationService.cs
+async fn check_item_send(
     send: &Send,
     stored_item_id: Option<CipherId>,
     user_id: &UserId,
     conn: &DbConn,
 ) -> EmptyResult {
     const SSH_KEY: i32 = 5;
-    let Some(item_id) = send.item_id() else {
+
+    if send.atype != SendType::Item as i32 {
         return Ok(());
+    }
+    if !item_sharing_enabled() {
+        err!("Item Sends are disabled on this server")
+    }
+    if send.auth_type != SendAuthType::Email as i32 || send.emails.is_none() {
+        err!("Item-type Sends require email verification")
+    }
+
+    // The same error for missing and restricted items, so item ids can't be probed
+    let Some(item_id) = send.item_id() else {
+        err!("Item not found.")
     };
     if stored_item_id.as_ref() == Some(&item_id) {
         return Ok(());
     }
     let Some(cipher) = Cipher::find_by_uuid(&item_id, conn).await else {
-        err!("Item not found.", format!("Item Send of {user_id}: item {item_id} does not exist"))
+        err!("Item not found.")
     };
-    let can_share = matches!(cipher.get_access_restrictions(user_id, None, conn).await, Some((false, false, _)));
+    // Neither read-only nor with hidden passwords. Always the case for the user's own items.
+    let can_share = matches!(
+        cipher.get_access_restrictions(user_id, CipherAccessScope::User, None, conn).await,
+        Some((false, false, _))
+    );
     if !can_share
-        || cipher.deleted_at.is_some()
         || cipher.atype == SSH_KEY
+        || cipher.deleted_at.is_some()
         || cipher.get_archived_at(user_id, conn).await.is_some()
     {
-        err!("Item not found.", format!("Item Send of {user_id}: item {item_id} can't be shared by this user"))
-    }
-    Ok(())
-}
-
-fn set_send_emails(send: &mut Send, emails: &[String], current: Option<&[String]>) -> EmptyResult {
-    // Keeping the current recipients doesn't need mail: a key rotation re-saves every Send after other
-    // writes, and must not fail halfway because email was switched off after the Send was created
-    let unchanged = current.is_some_and(|c| {
-        let (mut a, mut b) = (c.to_vec(), emails.to_vec());
-        a.sort_unstable();
-        b.sort_unstable();
-        a == b
-    });
-    if !unchanged && !CONFIG.mail_enabled() {
-        err!("Email verified Sends need email to be configured on this server")
-    }
-    if emails.len() > SEND_EMAILS_MAX {
-        err!(format!("A Send can be verified by at most {SEND_EMAILS_MAX} emails"))
-    }
-    if emails.iter().any(|e| e.len() > 254 || !e.contains('@')) {
-        err!("Invalid email address")
-    }
-    send.set_auth_emails(Some(&emails.join(",")))
-}
-
-/// Applies the requested access control, following the Bitwarden server: `authType` decides, and a
-/// request carrying the type without its secret keeps the current one (the SDK edits that way when
-/// the auth is not being changed). An existing email gate is never dropped implicitly: only an
-/// explicit `authType` does it, unlike the Bitwarden server, which clears it for older clients.
-fn apply_send_auth(
-    send: &mut Send,
-    auth_type: Option<i32>,
-    password: Option<&str>,
-    emails: Option<&str>,
-    current_emails: Option<&[String]>,
-) -> EmptyResult {
-    let requested_emails = emails.map(normalize_emails).filter(|e| !e.is_empty());
-    match auth_type.map(SendAuthType::from_i32) {
-        Some(None) => err!("Invalid Send auth type"),
-        Some(Some(SendAuthType::Email)) => {
-            let Some(list) = requested_emails.or_else(|| current_emails.map(<[String]>::to_vec)) else {
-                err!("Email verified Sends need at least one email")
-            };
-            set_send_emails(send, &list, current_emails)?;
-        }
-        Some(Some(SendAuthType::Password)) => {
-            if password.is_none() && send.password_hash.is_none() {
-                err!("Password protected Sends need a password")
-            }
-            send.set_auth_emails(None)?;
-            if let Some(p) = password {
-                send.set_password(Some(p));
-            }
-        }
-        Some(Some(SendAuthType::None)) => {
-            send.set_auth_emails(None)?;
-            send.set_password(None);
-        }
-        // Clients from before the SDK Sends API don't send `authType`
-        None => {
-            if let Some(list) = requested_emails {
-                set_send_emails(send, &list, current_emails)?;
-            } else if let Some(p) = password {
-                send.set_auth_emails(None)?;
-                send.set_password(Some(p));
-            } else if let Some(list) = current_emails {
-                set_send_emails(send, list, Some(list))?;
-            }
-        }
-    }
-
-    if send.atype == SendType::Item as i32 && send.auth_emails().is_none() {
-        err!("Item Sends require email verification")
+        err!("Item not found.")
     }
     Ok(())
 }
 
 fn create_send(data: SendData, user_id: UserId) -> ApiResult<Send> {
-    let data_str = match SendType::from_i32(data.r#type) {
-        Some(send_type @ (SendType::Text | SendType::File)) => {
-            let data_val = if send_type == SendType::Text {
-                data.text
-            } else {
-                data.file
-            };
-            let Some(mut d) = data_val else {
-                err!("Send data not provided");
-            };
-            d.as_object_mut().and_then(|o| o.remove("response"));
-            serde_json::to_string(&d)?
-        }
-        Some(SendType::Item) => {
-            if !item_sharing_enabled() {
-                err!("Item Sends are not enabled on this server")
-            }
-            item_data_str(data.data.as_ref())?
-        }
-        None => err!("Invalid Send type"),
+    let data_val = match data.r#type {
+        SendType::Text => data.text,
+        SendType::File => data.file,
+        SendType::Item => data.data,
+    };
+
+    let data_str = if data.r#type == SendType::Item {
+        item_data_str(data_val)?
+    } else if let Some(mut d) = data_val {
+        d.as_object_mut().and_then(|o| o.remove("response"));
+        serde_json::to_string(&d)?
+    } else {
+        err!("Send data not provided");
     };
 
     if data.deletion_date > Utc::now() + TimeDelta::try_days(31).unwrap() {
@@ -325,74 +290,67 @@ fn create_send(data: SendData, user_id: UserId) -> ApiResult<Send> {
         );
     }
 
-    let mut send = Send::new(data.r#type, data.name, data_str, data.key, data.deletion_date.naive_utc());
-    send.user_uuid = Some(user_id);
-    send.notes = data.notes;
-    send.max_access_count = match data.max_access_count {
+    if !CONFIG.mail_enabled() && data.emails.is_some() {
+        err!("Email are disabled, cannot send verification code");
+    }
+
+    let max_access_count = match data.max_access_count {
         Some(m) => Some(m.into_i32()?),
         _ => None,
     };
-    send.expiration_date = data.expiration_date.map(|d| d.naive_utc());
-    send.disabled = data.disabled;
-    send.hide_email = data.hide_email;
-    send.atype = data.r#type;
 
-    // A client could put the server side email list inside its own data: start from none
-    send.set_auth_emails(None)?;
-    apply_send_auth(&mut send, data.auth_type, data.password.as_deref(), data.emails.as_deref(), None)?;
+    let mut send = Send::new(
+        data.r#type,
+        data.auth_type,
+        user_id,
+        data.name,
+        data.notes,
+        data_str,
+        data.key,
+        max_access_count,
+        data.emails,
+        data.expiration_date.map(|d| d.naive_utc()),
+        data.deletion_date.naive_utc(),
+        data.disabled,
+        data.hide_email.unwrap_or(false),
+    );
+
+    send.set_password(data.password.as_deref());
 
     Ok(send)
 }
 
 #[get("/sends")]
-async fn get_sends(headers: Headers, client_version: Option<ClientVersion>, conn: DbConn) -> Json<Value> {
-    let show_items = client_supports_item_sends(headers.device.atype, client_version.as_ref());
-    let sends = Send::find_by_user(&headers.user.uuid, &conn).await;
-    let sends_json: Vec<Value> = sends
-        .iter()
-        .filter(|s| s.atype != SendType::Item as i32 || (show_items && !s.is_legacy_item()))
-        .map(Send::to_json)
-        .collect();
-
+async fn get_sends(headers: Headers, client: ClientHeaders, conn: DbConn) -> Json<Value> {
     Json(json!({
-      "data": sends_json,
+      "data": sends_json(&headers, client.client_version.as_ref(), &conn).await,
       "object": "list",
       "continuationToken": null
     }))
 }
 
 #[get("/sends/<send_id>")]
-async fn get_send(
-    send_id: SendId,
-    headers: Headers,
-    client_version: Option<ClientVersion>,
-    conn: DbConn,
-) -> JsonResult {
-    match Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await {
-        Some(send)
-            if send.atype != SendType::Item as i32
-                || (!send.is_legacy_item()
-                    && client_supports_item_sends(headers.device.atype, client_version.as_ref())) =>
-        {
-            Ok(Json(send.to_json()))
-        }
-        _ => err!("Send not found", "Invalid send uuid or does not belong to user"),
+async fn get_send(send_id: SendId, headers: Headers, client: ClientHeaders, conn: DbConn) -> JsonResult {
+    if let Some(send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await
+        && is_listed(&send, &headers, client.client_version.as_ref())
+    {
+        Ok(Json(send.to_json()))
+    } else {
+        err_code!("Resource not found.", "Invalid send uuid or does not belong to user", 404)
     }
 }
 
 #[post("/sends", data = "<data>")]
 async fn post_send(data: Json<SendData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
-    enforce_disable_send_policy(&headers, &conn).await?;
-
     let data: SendData = data.into_inner();
-    enforce_disable_hide_email_policy(&data, &headers, &conn).await?;
 
-    if data.r#type == SendType::File as i32 {
+    if data.r#type == SendType::File {
         err!("File sends should use /api/sends/file/v2")
     }
 
     let mut send = create_send(data, headers.user.uuid.clone())?;
-    validate_item_send(&send, None, &headers.user.uuid, &conn).await?;
+    check_item_send(&send, None, &headers.user.uuid, &conn).await?;
+    enforce_send_policy(&send, &headers, &conn).await?;
     send.save(&conn).await?;
     nt.send_send_update(
         UpdateType::SyncSendCreate,
@@ -402,6 +360,7 @@ async fn post_send(data: Json<SendData>, headers: Headers, conn: DbConn, nt: Not
         &conn,
     )
     .await;
+    log_send_event(send_created_event_type(&send), &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
 
     Ok(Json(send.to_json()))
 }
@@ -414,15 +373,11 @@ struct UploadDataV2<'f> {
 // Upstream: https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/Tools/Controllers/SendsController.cs#L165
 #[post("/sends/file/v2", data = "<data>")]
 async fn post_send_file_v2(data: Json<SendData>, headers: Headers, conn: DbConn) -> JsonResult {
-    enforce_disable_send_policy(&headers, &conn).await?;
-
     let data = data.into_inner();
 
-    if data.r#type != SendType::File as i32 {
+    if data.r#type != SendType::File {
         err!("Send content is not a file");
     }
-
-    enforce_disable_hide_email_policy(&data, &headers, &conn).await?;
 
     let file_length = if let Some(m) = &data.file_length {
         m.into_i64()?
@@ -454,18 +409,22 @@ async fn post_send_file_v2(data: Json<SendData>, headers: Headers, conn: DbConn)
         err!("Send storage limit exceeded with this file");
     }
 
-    let mut send = create_send(data, headers.user.uuid)?;
+    let mut send = create_send(data, headers.user.uuid.clone())?;
+    enforce_send_policy(&send, &headers, &conn).await?;
 
     let file_id = crate::crypto::generate_send_file_id();
 
     let mut data_value: Value = serde_json::from_str(&send.data)?;
-    if let Some(o) = data_value.as_object_mut() {
-        o.insert(String::from("id"), Value::String(file_id.clone()));
-        o.insert(String::from("size"), Value::Number(file_length.into()));
-        o.insert(String::from("sizeName"), Value::String(crate::util::get_display_size(file_length)));
-    }
+    let Some(o) = data_value.as_object_mut() else {
+        err!("Invalid Send file data")
+    };
+    o.insert(String::from("id"), Value::String(file_id.clone()));
+    o.insert(String::from("size"), Value::Number(file_length.into()));
+    o.insert(String::from("sizeName"), Value::String(crate::util::get_display_size(file_length)));
     send.data = serde_json::to_string(&data_value)?;
     send.save(&conn).await?;
+    // Like upstream, the creation is logged here, and not again when the file is uploaded
+    log_send_event(send_created_event_type(&send), &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
 
     Ok(Json(json!({
         "fileUploadType": 0, // 0 == Direct | 1 == Azure
@@ -476,7 +435,7 @@ async fn post_send_file_v2(data: Json<SendData>, headers: Headers, conn: DbConn)
 }
 
 #[derive(Deserialize)]
-#[allow(non_snake_case)]
+#[expect(non_snake_case, reason = "Bitwarden clients use this format")]
 pub struct SendFileData {
     id: SendFileId,
     size: u64,
@@ -493,17 +452,16 @@ async fn post_send_file_v2_data(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> EmptyResult {
-    enforce_disable_send_policy(&headers, &conn).await?;
-
     let data = data.into_inner();
 
     let Some(send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await else {
-        err!("Send not found. Unable to save the file.", "Invalid send uuid or does not belong to user.")
+        err_code!("Resource not found.", "Invalid send uuid or does not belong to user.", 404)
     };
 
     if send.atype != SendType::File as i32 {
         err!("Send is not a file type send.");
     }
+    enforce_send_policy(&send, &headers, &conn).await?;
 
     let Ok(send_data) = serde_json::from_str::<SendFileData>(&send.data) else {
         err!("Unable to decode send data as json.")
@@ -530,15 +488,28 @@ async fn post_send_file_v2_data(
         err!("Send file does not match send data.", format!("Expected id {} got {file_id}", send_data.id));
     }
 
-    let Some(size) = data.data.len().to_u64() else {
-        err!("Send file size overflow.");
-    };
+    let file_path = format!("{send_id}/{file_id}");
 
-    if size != send_data.size {
-        err!("Send file size does not match.", format!("Expected a file size of {} got {size}", send_data.size));
+    // Like upstream, checked first, so that another upload can't delete a Send whose file was uploaded
+    if CONFIG.opendal_operator_for_path_type(&PathType::Sends)?.exists(&file_path).await? {
+        err!("File has already been uploaded.")
     }
 
-    let file_path = format!("{send_id}/{file_id}");
+    let size = data.data.len();
+    if size != send_data.size {
+        // Like upstream, a file of another size than announced deletes its Send, which is logged
+        send.delete(&conn).await?;
+        nt.send_send_update(
+            UpdateType::SyncSendDelete,
+            &send,
+            &send.update_users_revision(&conn).await,
+            &headers.device,
+            &conn,
+        )
+        .await;
+        log_send_event(EventType::SendDeletedFile, &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
+        err!("Send file size does not match.", format!("Expected a file size of {} got {size}", send_data.size));
+    }
 
     save_temp_file(&PathType::Sends, &file_path, data.data, false).await?;
 
@@ -555,16 +526,25 @@ async fn post_send_file_v2_data(
 }
 
 #[post("/sends/access")]
-async fn post_access(headers: SendHeaders, conn: DbConn, nt: Notify<'_>) -> JsonResult {
+async fn post_access(headers: SendHeaders, client: ClientHeaders, conn: DbConn, nt: Notify<'_>) -> JsonResult {
     let Some(mut send) = Send::find_by_uuid(&headers.send_id, &conn).await else {
         err_code!(SEND_INACCESSIBLE_MSG, 404)
     };
-    if !send.is_accessible() || (send.atype == SendType::Item as i32 && !item_sharing_enabled()) {
+    if !send.is_accessible() || !send.is_item_available(&conn).await {
         err_code!(SEND_INACCESSIBLE_MSG, 404)
     }
-    // Files are incremented during the download, text and item Sends here
-    if send.atype != SendType::File as i32 && !send.register_access(&conn).await? {
-        err_code!(SEND_INACCESSIBLE_MSG, 404)
+    // Files are incremented and logged during the download, like upstream
+    if send.atype != SendType::File as i32 {
+        if !send.register_access(&conn).await? {
+            err_code!(SEND_INACCESSIBLE_MSG, 404)
+        }
+        let event_type = send_event_type(
+            &send,
+            EventType::SendAccessedText,
+            EventType::SendAccessedFile,
+            EventType::SendAccessedItem,
+        );
+        log_send_event(event_type, &send, client.device_type, Some(&client.ip.ip), &conn).await;
     }
     process_access(send, conn, nt).await
 }
@@ -586,6 +566,7 @@ async fn process_access(send: Send, conn: DbConn, nt: Notify<'_>) -> JsonResult 
 async fn post_access_file(
     file_id: SendFileId,
     headers: SendHeaders,
+    client: ClientHeaders,
     host: Host,
     conn: DbConn,
     nt: Notify<'_>,
@@ -600,7 +581,7 @@ async fn post_access_file(
     if !send.register_access(&conn).await? {
         err_code!(SEND_INACCESSIBLE_MSG, 404)
     }
-    process_access_file(send, file_id, host, conn, nt).await
+    process_access_file(send, file_id, host, client, conn, nt).await
 }
 
 fn check_send_file_id(send: &Send, file_id: &SendFileId) -> EmptyResult {
@@ -613,7 +594,14 @@ fn check_send_file_id(send: &Send, file_id: &SendFileId) -> EmptyResult {
     }
 }
 
-async fn process_access_file(send: Send, file_id: SendFileId, host: Host, conn: DbConn, nt: Notify<'_>) -> JsonResult {
+async fn process_access_file(
+    send: Send,
+    file_id: SendFileId,
+    host: Host,
+    client: ClientHeaders,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> JsonResult {
     nt.send_send_update(
         UpdateType::SyncSendUpdate,
         &send,
@@ -623,10 +611,14 @@ async fn process_access_file(send: Send, file_id: SendFileId, host: Host, conn: 
     )
     .await;
 
+    let url = download_url(&host, &send.uuid, &file_id).await?;
+    // Upstream logs it once the download URL was created, not when the file is downloaded with it
+    log_send_event(EventType::SendAccessedFile, &send, client.device_type, Some(&client.ip.ip), &conn).await;
+
     Ok(Json(json!({
         "object": "send-fileDownload",
         "id": file_id,
-        "url": download_url(&host, &send.uuid, &file_id).await?,
+        "url": url,
     })))
 }
 
@@ -655,16 +647,18 @@ async fn download_send(send_id: SendId, file_id: SendFileId, t: &str) -> Option<
 
 #[put("/sends/<send_id>", data = "<data>")]
 async fn put_send(send_id: SendId, data: Json<SendData>, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
-    enforce_disable_send_policy(&headers, &conn).await?;
-
     let data: SendData = data.into_inner();
-    enforce_disable_hide_email_policy(&data, &headers, &conn).await?;
+
+    if !CONFIG.mail_enabled() && data.emails.is_some() {
+        err!("Email are disabled, cannot send verification code");
+    }
 
     let Some(mut send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await else {
-        err!("Send not found", "Send send_id is invalid or does not belong to user")
+        err_code!("Resource not found.", "Send send_id is invalid or does not belong to user", 404)
     };
 
     update_send_from_data(&mut send, data, &headers, &conn, &nt, UpdateType::SyncSendUpdate).await?;
+    log_send_event(send_edited_event_type(&send), &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
 
     Ok(Json(send.to_json()))
 }
@@ -677,11 +671,11 @@ async fn update_send_from_data(
     nt: &Notify<'_>,
     ut: UpdateType,
 ) -> EmptyResult {
-    if send.user_uuid.as_ref() != Some(&headers.user.uuid) {
+    if send.user_uuid != headers.user.uuid {
         err!("Send is not owned by user")
     }
 
-    if send.atype != data.r#type {
+    if send.atype != data.r#type as i32 {
         err!("Sends can't change type")
     }
 
@@ -691,13 +685,13 @@ async fn update_send_from_data(
         );
     }
 
-    // The email list lives inside `data`, which a Text or Item update replaces, and so does the item id
-    let current_emails = send.auth_emails();
     let stored_item_id = send.item_id();
 
     // When updating a file Send, we receive nulls in the File field, as it's immutable,
     // so we only need to update the data field in the Text and Item cases
-    if data.r#type == SendType::Text as i32 {
+    if data.r#type == SendType::Item {
+        send.data = item_data_str(data.data)?;
+    } else if data.r#type == SendType::Text {
         let data_str = if let Some(mut d) = data.text {
             d.as_object_mut().and_then(|d| d.remove("response"));
             serde_json::to_string(&d)?
@@ -705,30 +699,41 @@ async fn update_send_from_data(
             err!("Send data not provided");
         };
         send.data = data_str;
-    } else if data.r#type == SendType::Item as i32 {
-        if !item_sharing_enabled() {
-            err!("Item Sends are not enabled on this server")
-        }
-        if data.data.is_some() {
-            send.data = item_data_str(data.data.as_ref())?;
-        }
     }
 
     send.name = data.name;
     send.akey = data.key;
     send.deletion_date = data.deletion_date.naive_utc();
     send.notes = data.notes;
-    send.max_access_count = match data.max_access_count {
-        Some(m) => Some(m.into_i32()?),
-        _ => None,
-    };
+    send.max_access_count = data.max_access_count.map(|m| m.into_i32()).transpose()?;
     send.expiration_date = data.expiration_date.map(|d| d.naive_utc());
-    send.hide_email = data.hide_email;
+    send.hide_email = data.hide_email.unwrap_or(false);
     send.disabled = data.disabled;
 
-    apply_send_auth(send, data.auth_type, data.password.as_deref(), data.emails.as_deref(), current_emails.as_deref())?;
-    validate_item_send(send, stored_item_id, &headers.user.uuid, conn).await?;
+    send.auth_type = data.auth_type as i32;
+    match data.auth_type {
+        SendAuthType::Email => {
+            send.emails = data.emails.map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty());
+            send.set_password(None);
+        }
+        SendAuthType::Password => {
+            send.emails = None;
+            // Only change the value if it's present
+            if let Some(password) = data.password {
+                send.set_password(Some(&password));
+            } else if send.password_hash.is_none() {
+                // Without a stored or a new password, saving it would open the Send to everyone
+                err!("A password is required")
+            }
+        }
+        SendAuthType::None => {
+            send.emails = None;
+            send.set_password(None);
+        }
+    }
 
+    check_item_send(send, stored_item_id, &headers.user.uuid, conn).await?;
+    enforce_send_policy(send, headers, conn).await?;
     send.save(conn).await?;
     if ut != UpdateType::None {
         nt.send_send_update(ut, send, &send.update_users_revision(conn).await, &headers.device, conn).await;
@@ -739,7 +744,7 @@ async fn update_send_from_data(
 #[delete("/sends/<send_id>")]
 async fn delete_send(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> EmptyResult {
     let Some(send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await else {
-        err!("Send not found", "Invalid send uuid, or does not belong to user")
+        err_code!("Resource not found.", "Invalid send uuid, or does not belong to user", 404)
     };
 
     send.delete(&conn).await?;
@@ -751,19 +756,22 @@ async fn delete_send(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify
         &conn,
     )
     .await;
+    log_send_event(send_deleted_event_type(&send), &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
 
     Ok(())
 }
 
 #[put("/sends/<send_id>/remove-password")]
 async fn put_remove_password(send_id: SendId, headers: Headers, conn: DbConn, nt: Notify<'_>) -> JsonResult {
-    enforce_disable_send_policy(&headers, &conn).await?;
-
     let Some(mut send) = Send::find_by_uuid_and_user(&send_id, &headers.user.uuid, &conn).await else {
-        err!("Send not found", "Invalid send uuid, or does not belong to user")
+        err_code!("Resource not found.", "Invalid send uuid, or does not belong to user", 404)
     };
 
     send.set_password(None);
+    send.emails = None;
+    send.auth_type = SendAuthType::None as i32;
+    check_item_send(&send, send.item_id(), &headers.user.uuid, &conn).await?;
+    enforce_send_policy(&send, &headers, &conn).await?;
     send.save(&conn).await?;
     nt.send_send_update(
         UpdateType::SyncSendUpdate,
@@ -773,126 +781,178 @@ async fn put_remove_password(send_id: SendId, headers: Headers, conn: DbConn, nt
         &conn,
     )
     .await;
+    log_send_event(send_edited_event_type(&send), &send, headers.device.atype, Some(&headers.ip.ip), &conn).await;
 
     Ok(Json(send.to_json()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, sqlite))]
 mod tests {
     use super::*;
+    use crate::db::{
+        models::{CollectionCipher, CollectionUser, MembershipType, OrgPolicyType},
+        test_db,
+    };
 
-    fn new_send(atype: SendType) -> Send {
-        let deletion = (Utc::now() + TimeDelta::try_days(1).unwrap()).naive_utc();
-        Send::new(atype as i32, "2.name".into(), r#"{"text":"2.t"}"#.into(), "2.key".into(), deletion)
-    }
-
-    #[test]
-    fn item_data_is_validated_and_trimmed_to_known_fields() {
-        let item_id = "5d4fbf2b-7a36-4b3c-9f2e-1a6d8c0e9b71";
-        let metadata = json!({"itemId": item_id, "extra": 1});
-        let stored = item_data_str(Some(
-            &json!({"encryptionVersion": 1, "data": "blob", "metadata": metadata, "vwAuthEmails": "x@y.z"}),
-        ))
+    fn item_send(item_id: &CipherId, user_id: &UserId) -> Send {
+        let data = item_data_str(Some(json!({
+            "encryptionVersion": 1,
+            "data": "sealed",
+            "metadata": {"itemId": item_id, "folderName": "2.folder", "creationDate": "2026-01-02T03:04:05.678Z"},
+        })))
         .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&stored).unwrap(),
-            json!({"encryptionVersion": 1, "data": "blob", "metadata": {"itemId": item_id}})
-        );
+        Send::new(
+            SendType::Item,
+            SendAuthType::Email,
+            user_id.clone(),
+            "2.name".into(),
+            None,
+            data,
+            "2.key".into(),
+            None,
+            Some("a@example.com".into()),
+            None,
+            (Utc::now() + TimeDelta::try_days(1).unwrap()).naive_utc(),
+            false,
+            false,
+        )
+    }
 
-        let metadata = json!({"itemId": item_id});
+    #[test]
+    fn item_sends_are_only_for_clients_that_support_them() {
+        let version = |v: &str| Some(semver::Version::parse(v).unwrap());
+        let browser = DeviceType::ChromeBrowser as i32;
+        assert!(supports_item_sends(browser, version("2026.10.0").as_ref()));
+        assert!(supports_item_sends(browser, version("2027.1.0").as_ref()));
+        assert!(!supports_item_sends(browser, version("2026.9.3").as_ref()));
+        assert!(!supports_item_sends(browser, None));
+        assert!(!supports_item_sends(DeviceType::Android as i32, version("2027.1.0").as_ref()));
+    }
+
+    #[test]
+    fn item_data_keeps_the_metadata() {
+        let send = item_send(&"item".to_owned().into(), &"user".to_owned().into());
+        assert_eq!(send.item_id(), Some("item".to_owned().into()));
+        let json = send.to_json();
+        assert!(json["text"].is_null() && json["file"].is_null());
+        assert_eq!(json["data"]["encryptionVersion"], 1);
+        assert_eq!(json["data"]["data"], "sealed");
+        assert_eq!(json["data"]["metadata"]["itemId"], "item");
+        assert_eq!(json["data"]["metadata"]["folderName"], "2.folder");
+        assert_eq!(json["data"]["metadata"]["creationDate"], "2026-01-02T03:04:05.678Z");
+
+        let metadata = json!({"itemId": "item"});
+        let too_long = "a".repeat(500_001);
+        for data in [
+            json!({"encryptionVersion": 1, "data": "sealed"}),
+            json!({"encryptionVersion": 1, "data": "sealed", "metadata": {}}),
+            json!({"encryptionVersion": 1, "data": "", "metadata": metadata}),
+            json!({"encryptionVersion": 1, "data": too_long, "metadata": metadata}),
+        ] {
+            assert!(item_data_str(Some(data)).is_err());
+        }
         assert!(item_data_str(None).is_err());
-        assert!(item_data_str(Some(&json!({"encryptionVersion": 1, "data": "", "metadata": metadata}))).is_err());
-        let too_big = "a".repeat(ITEM_DATA_MAX_LEN + 1);
-        assert!(item_data_str(Some(&json!({"data": too_big, "metadata": metadata}))).is_err());
     }
 
     #[test]
-    fn item_data_needs_the_item_id() {
-        assert!(item_data_str(Some(&json!({"encryptionVersion": 1, "data": "blob"}))).is_err(), "old format");
-        assert!(item_data_str(Some(&json!({"data": "blob", "metadata": {}}))).is_err());
-        assert!(item_data_str(Some(&json!({"data": "blob", "metadata": {"itemId": "c"}}))).is_err());
-        assert!(item_data_str(Some(&json!({"data": "blob", "metadata": {"itemId": 7}}))).is_err());
+    fn item_sends_follow_the_send_controls_policy() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let org = test_db::organization(&conn).await;
+            let (user, _) = test_db::member(&conn, &org.uuid, MembershipType::User, &[]).await;
+            let item = item_send(&"item".to_owned().into(), &user.uuid);
+            let mut text = item_send(&"item".to_owned().into(), &user.uuid);
+            text.atype = SendType::Text as i32;
 
-        let upper = "5D4FBF2B-7A36-4B3C-9F2E-1A6D8C0E9B71";
-        let stored = item_data_str(Some(&json!({"Data": "blob", "Metadata": {"ItemId": upper}}))).unwrap();
-        let stored = serde_json::from_str::<Value>(&stored).unwrap();
-        assert_eq!(stored["metadata"]["itemId"], upper.to_lowercase(), "stored as the clients write cipher ids");
+            let mut policy = OrgPolicy::new(org.uuid.clone(), OrgPolicyType::SendControls, true, "null".into());
+            for (data, item_allowed, text_allowed) in [
+                (json!({"allowedSendTypes": [2]}), true, false),
+                (json!({"allowedSendTypes": [0, 1]}), false, true),
+                (json!({"whoCanAccess": 1}), false, false),
+                (json!({"whoCanAccess": 2}), true, true),
+            ] {
+                policy.data = data.to_string();
+                policy.save(&conn).await.unwrap();
+                assert_eq!(OrgPolicy::check_send(&user.uuid, &item, &conn).await.is_ok(), item_allowed, "{data}");
+                assert_eq!(OrgPolicy::check_send(&user.uuid, &text, &conn).await.is_ok(), text_allowed, "{data}");
+            }
+
+            // Without email there are no Item Sends, so they can't be the only allowed type
+            let save = |types: Value| {
+                let data = Some(json!({"allowedSendTypes": types}));
+                OrgPolicy::send_policy_data(OrgPolicyType::SendControls, true, data)
+            };
+            assert!(save(json!([2])).is_err());
+            assert!(save(json!([0, 2])).is_ok());
+            assert!(save(json!([])).is_err());
+            assert!(save(json!([3])).is_err());
+        });
     }
 
     #[test]
-    fn password_auth_needs_a_password_unless_one_exists() {
-        let mut send = new_send(SendType::Text);
-        assert!(apply_send_auth(&mut send, Some(SendAuthType::Password as i32), None, None, None).is_err());
+    fn item_sends_need_an_item_the_user_can_share() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let org = test_db::organization(&conn).await;
+            let (user, _) = test_db::member(&conn, &org.uuid, MembershipType::User, &[]).await;
+            let (other, _) = test_db::member(&conn, &org.uuid, MembershipType::User, &[]).await;
+            let can_share = async |cipher: &Cipher, stored: Option<CipherId>| {
+                check_item_send(&item_send(&cipher.uuid, &user.uuid), stored, &user.uuid, &conn).await.is_ok()
+            };
+            let personal = async |atype: i32, owner: &UserId| {
+                let mut cipher = Cipher::new(atype);
+                cipher.name = "2.name".into();
+                cipher.user_uuid = Some(owner.clone());
+                cipher.save(&conn).await.unwrap();
+                cipher
+            };
 
-        apply_send_auth(&mut send, Some(SendAuthType::Password as i32), Some("hash"), None, None).unwrap();
-        let hash = send.password_hash.clone();
-        assert!(hash.is_some());
+            let mut own = personal(1, &user.uuid).await;
+            assert!(can_share(&own, None).await);
+            assert!(!can_share(&personal(1, &other.uuid).await, None).await);
+            assert!(!can_share(&personal(5, &user.uuid).await, None).await);
+            assert!(!can_share(&Cipher::new(1), None).await);
 
-        // The SDK edits with the type and no secret to keep the current password
-        apply_send_auth(&mut send, Some(SendAuthType::Password as i32), None, None, None).unwrap();
-        assert_eq!(send.password_hash, hash);
-    }
+            own.set_archived_at(Utc::now().naive_utc(), &user.uuid, &conn).await.unwrap();
+            assert!(!can_share(&own, None).await);
+            own.unarchive(&user.uuid, &conn).await.unwrap();
 
-    #[test]
-    fn explicit_none_removes_the_password() {
-        let mut send = new_send(SendType::Text);
-        send.set_password(Some("hash"));
-        apply_send_auth(&mut send, Some(SendAuthType::None as i32), None, None, None).unwrap();
-        assert!(send.password_hash.is_none());
-    }
+            let mut open = item_send(&own.uuid, &user.uuid);
+            open.auth_type = SendAuthType::None as i32;
+            assert!(check_item_send(&open, None, &user.uuid, &conn).await.is_err());
+            open.auth_type = SendAuthType::Email as i32;
+            open.emails = None;
+            assert!(check_item_send(&open, None, &user.uuid, &conn).await.is_err());
 
-    #[test]
-    fn older_clients_keep_the_password_when_they_send_none() {
-        let mut send = new_send(SendType::Text);
-        send.set_password(Some("hash"));
-        apply_send_auth(&mut send, None, None, None, None).unwrap();
-        assert!(send.password_hash.is_some());
-    }
+            // Organization items need edit access with visible passwords
+            let mut shared = Cipher::new(1);
+            shared.name = "2.name".into();
+            shared.organization_uuid = Some(org.uuid.clone());
+            shared.save(&conn).await.unwrap();
+            let collection = test_db::collection(&conn, &org.uuid).await;
+            CollectionCipher::save(&shared.uuid, &collection.uuid, &conn).await.unwrap();
+            assert!(!can_share(&shared, None).await);
+            for (read_only, hide_passwords) in [(true, false), (false, true), (false, false)] {
+                CollectionUser::save(&user.uuid, &collection.uuid, read_only, hide_passwords, false, &conn)
+                    .await
+                    .unwrap();
+                assert_eq!(can_share(&shared, None).await, !read_only && !hide_passwords);
+            }
 
-    #[test]
-    fn unknown_auth_type_is_refused() {
-        let mut send = new_send(SendType::Text);
-        assert!(apply_send_auth(&mut send, Some(9), None, None, None).is_err());
-    }
+            // An item in the trash can't be shared anymore, but the Sends it already has keep working
+            let mut send = item_send(&own.uuid, &user.uuid);
+            send.save(&conn).await.unwrap();
+            own.deleted_at = Some(Utc::now().naive_utc());
+            own.save(&conn).await.unwrap();
+            assert!(!can_share(&own, None).await);
+            assert!(can_share(&own, Some(own.uuid.clone())).await);
+            assert!(send.is_item_available(&conn).await);
+            assert!(Send::find_by_deleted_item(&conn).await.is_empty());
 
-    #[test]
-    fn item_sends_can_not_drop_email_verification() {
-        let mut send = new_send(SendType::Item);
-        assert!(apply_send_auth(&mut send, Some(SendAuthType::None as i32), None, None, None).is_err());
-        assert!(apply_send_auth(&mut send, Some(SendAuthType::Password as i32), Some("hash"), None, None).is_err());
-        assert!(apply_send_auth(&mut send, None, None, None, None).is_err());
-    }
-
-    #[test]
-    fn email_verified_sends_need_mail() {
-        // The test config has no SMTP: an email verified Send would be impossible to open
-        let mut send = new_send(SendType::Text);
-        assert!(!CONFIG.mail_enabled());
-        assert!(apply_send_auth(&mut send, Some(SendAuthType::Email as i32), None, Some("a@x.com"), None).is_err());
-    }
-
-    #[test]
-    fn keeping_the_recipients_needs_no_mail() {
-        // A key rotation re-saves every Send: switching email off later must not make it fail halfway
-        assert!(!CONFIG.mail_enabled());
-        let current = || Some(vec!["a@x.com".to_owned(), "b@x.com".to_owned()]);
-        let email = Some(SendAuthType::Email as i32);
-        let mut send = new_send(SendType::Text);
-        assert!(apply_send_auth(&mut send, email, None, Some("b@x.com, A@x.com"), current().as_deref()).is_ok());
-        assert!(apply_send_auth(&mut send, email, None, None, current().as_deref()).is_ok());
-        assert!(apply_send_auth(&mut send, None, None, None, current().as_deref()).is_ok());
-        assert_eq!(send.auth_emails(), current());
-        // Changing the recipients still needs mail
-        assert!(apply_send_auth(&mut send, email, None, Some("a@x.com"), current().as_deref()).is_err());
-        assert!(apply_send_auth(&mut send, None, None, Some("c@x.com"), current().as_deref()).is_err());
-    }
-
-    #[test]
-    fn min_client_version_gate() {
-        let v = |s: &str| ClientVersion(semver::Version::parse(s).unwrap());
-        assert!(!client_version_supports_item_sharing(None));
-        assert!(!client_version_supports_item_sharing(Some(&v("2026.9.3"))));
-        assert!(client_version_supports_item_sharing(Some(&v("2026.10.0"))));
-        assert!(client_version_supports_item_sharing(Some(&v("2027.1.0"))));
+            own.delete(&conn).await.unwrap();
+            assert!(!send.is_item_available(&conn).await);
+            let deleted = Send::find_by_deleted_item(&conn).await;
+            assert!(deleted.len() == 1 && deleted[0].uuid == send.uuid);
+        });
     }
 }
