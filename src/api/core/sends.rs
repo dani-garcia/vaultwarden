@@ -790,7 +790,7 @@ async fn put_remove_password(send_id: SendId, headers: Headers, conn: DbConn, nt
 mod tests {
     use super::*;
     use crate::db::{
-        models::{CollectionCipher, CollectionUser, MembershipType},
+        models::{CollectionCipher, CollectionUser, MembershipType, OrgPolicyType},
         test_db,
     };
 
@@ -852,6 +852,41 @@ mod tests {
             assert!(item_data_str(Some(data)).is_err());
         }
         assert!(item_data_str(None).is_err());
+    }
+
+    #[test]
+    fn item_sends_follow_the_send_controls_policy() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let org = test_db::organization(&conn).await;
+            let (user, _) = test_db::member(&conn, &org.uuid, MembershipType::User, &[]).await;
+            let item = item_send(&"item".to_owned().into(), &user.uuid);
+            let mut text = item_send(&"item".to_owned().into(), &user.uuid);
+            text.atype = SendType::Text as i32;
+
+            let mut policy = OrgPolicy::new(org.uuid.clone(), OrgPolicyType::SendControls, true, "null".into());
+            for (data, item_allowed, text_allowed) in [
+                (json!({"allowedSendTypes": [2]}), true, false),
+                (json!({"allowedSendTypes": [0, 1]}), false, true),
+                (json!({"whoCanAccess": 1}), false, false),
+                (json!({"whoCanAccess": 2}), true, true),
+            ] {
+                policy.data = data.to_string();
+                policy.save(&conn).await.unwrap();
+                assert_eq!(OrgPolicy::check_send(&user.uuid, &item, &conn).await.is_ok(), item_allowed, "{data}");
+                assert_eq!(OrgPolicy::check_send(&user.uuid, &text, &conn).await.is_ok(), text_allowed, "{data}");
+            }
+
+            // Without email there are no Item Sends, so they can't be the only allowed type
+            let save = |types: Value| {
+                let data = Some(json!({"allowedSendTypes": types}));
+                OrgPolicy::send_policy_data(OrgPolicyType::SendControls, true, data)
+            };
+            assert!(save(json!([2])).is_err());
+            assert!(save(json!([0, 2])).is_ok());
+            assert!(save(json!([])).is_err());
+            assert!(save(json!([3])).is_err());
+        });
     }
 
     #[test]
