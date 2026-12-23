@@ -98,6 +98,11 @@ impl SendTokens {
             return Self::invalid_error(&format!("Send {send_id}, not accessible"), "send_id_invalid", true);
         }
 
+        // Checked before a code is mailed for it
+        if !send.is_item_available(conn).await {
+            return Self::invalid_error(&format!("Send {send_id}, item not available"), "send_id_invalid", true);
+        }
+
         // Without a list, a Send with email verification would be open to everyone with the link
         if send.auth_type == SendAuthType::Email as i32 && send.emails.is_none() {
             return Self::invalid_error(

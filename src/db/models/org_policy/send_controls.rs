@@ -16,6 +16,7 @@ use super::{OrgPolicy, OrgPolicyType, SendOptionsPolicyData};
 use crate::{
     CONFIG,
     api::{ApiResult, EmptyResult},
+    config::item_sharing_enabled,
     db::{
         DbConn,
         models::{MembershipStatus, MembershipType, OrganizationId, Send, SendType, UserId},
@@ -68,12 +69,10 @@ impl SendControlsPolicyData {
         if data.deletion_hours.is_some_and(|hours| hours < 1) {
             err!("The maximum lifetime of a Send has to be at least one hour")
         }
-        // Current clients may also list Item Sends (2), which can not be created here.
         if let Some(types) = &data.allowed_send_types
-            && (types.iter().any(|t| !(0..=2).contains(t))
-                || !types.iter().any(|t| *t == SendType::Text as i32 || *t == SendType::File as i32))
+            && (types.is_empty() || types.iter().any(|t| SendType::from_i32(*t).is_none()))
         {
-            err!("The allowed Send types have to include Text or File")
+            err!("The allowed Send types have to include Text, File or Item, and nothing else")
         }
         Ok(data)
     }
@@ -130,6 +129,7 @@ impl SendControlsPolicyData {
                 .map(|t| match *t {
                     0 => "Text",
                     1 => "File",
+                    2 => "Item",
                     _ => "Unknown",
                 })
                 .collect();
@@ -288,6 +288,13 @@ impl OrgPolicy {
                 // it would leave members unable to use Sends at all. Turning the policy off stays possible.
                 if enabled && data.who_can_access == Some(ACCESS_SPECIFIC_PEOPLE) && !CONFIG.mail_enabled() {
                     err!("Email is disabled on this server, so Sends with email verification can't be required")
+                }
+                // The same goes for a policy that only allows Item Sends
+                if enabled
+                    && data.allowed_send_types.as_ref().is_some_and(|t| t.iter().all(|t| *t == SendType::Item as i32))
+                    && !(CONFIG.mail_enabled() && item_sharing_enabled())
+                {
+                    err!("Item Sends are disabled on this server, so they can't be the only allowed Send type")
                 }
                 Ok(Some(serde_json::to_value(data)?))
             }

@@ -24,7 +24,8 @@ use rocket::{Catcher, Route, serde::json::Json, serde::json::Value};
 use crate::{
     CONFIG,
     api::{EmptyResult, JsonResult, Notify, UpdateType},
-    auth::Headers,
+    auth::{ClientHeaders, Headers},
+    config::ITEM_SHARING_FEATURE_FLAG,
     db::{
         DbConn,
         models::{Membership, MembershipStatus, OrgPolicy, Organization, User},
@@ -200,7 +201,12 @@ fn version() -> Json<&'static str> {
 }
 
 #[get("/config")]
-fn config() -> Json<Value> {
+fn config(client: ClientHeaders) -> Json<Value> {
+    let ClientHeaders {
+        device_type,
+        client_version,
+        ..
+    } = client;
     let domain = CONFIG.domain();
     let mut feature_states = parse_experimental_client_feature_flags(
         &CONFIG.experimental_client_feature_flags(),
@@ -208,6 +214,12 @@ fn config() -> Json<Value> {
     );
     // Clients(2025.10.0-2026.4.1), Mobile(2026.1.1-2026.4.2)
     feature_states.insert("pm-19148-innovation-archive".to_owned(), true);
+    if !sends::supports_item_sends(device_type, client_version.as_ref()) {
+        feature_states.remove(ITEM_SHARING_FEATURE_FLAG);
+    } else if feature_states.contains_key(ITEM_SHARING_FEATURE_FLAG) {
+        // Clients(2026.10.0-2026.11.0) can only handle Item Sends through the SDK
+        feature_states.insert("pm-30110-sdk-sends-api".to_owned(), true);
+    }
 
     Json(json!({
         // Note: The clients use this version to handle backwards compatibility concerns

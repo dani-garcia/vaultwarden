@@ -1600,13 +1600,23 @@ pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
     "pm-30529-webauthn-related-origins",    // Clients(2026.2.0-2026.9.3)
     "content-script-ipc-channel-framework", // Browser(2026.2.0-)
     // Tools Team
-    "pm-31885-send-controls", // Clients(2026.4.0-2026.10.4), Mobile(2026.7.1-)
+    "pm-31885-send-controls",  // Clients(2026.4.0-2026.10.4), Mobile(2026.7.1-)
+    ITEM_SHARING_FEATURE_FLAG, // Clients(2026.10.0-)
     // Vault Team
     "pm-31948-org-user-notification-banner", // Clients(2026.6.2-2026.8.1), iOS(2026.6.1-)
     "pm-32009-new-item-types",               // Clients(2026.4.0-), Mobile(2026.5.0-)
     "pm-20558-migrate-myvault-to-myitems",   // Clients(2025.12.1-2026.5.1), Mobile(2026.1.0-2026.11.0)
     "pm-35928-premium-user-health-reports",  // Browser(2026.10.0-)
 ];
+
+/// Lets clients share vault items through Item Sends. Only sent to the clients that can handle them.
+pub const ITEM_SHARING_FEATURE_FLAG: &str = "pm-34203-temporary-item-sharing";
+
+/// Whether vault items can be shared through Item Sends on this server.
+pub fn item_sharing_enabled() -> bool {
+    parse_experimental_client_feature_flags(&CONFIG.experimental_client_feature_flags(), &FeatureFlagFilter::ValidOnly)
+        .contains_key(ITEM_SHARING_FEATURE_FLAG)
+}
 
 #[derive(Clone, Copy, Serialize)]
 pub enum ConfigFileStatus {

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use chrono::{NaiveDateTime, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use data_encoding::BASE64URL_NOPAD;
 use derive_more::{AsRef, Deref, Display, From};
 use diesel::prelude::*;
@@ -12,16 +12,16 @@ use uuid::Uuid;
 use crate::{
     CONFIG,
     api::EmptyResult,
-    config::PathType,
+    config::{PathType, item_sharing_enabled},
     db::{
         DbConn, DbPool,
-        schema::{sends, sends_otp},
+        schema::{ciphers, sends, sends_otp},
     },
     error::MapResult,
     util::{LowerCase, NumberOrString, format_date},
 };
 
-use super::{User, UserId};
+use super::{Cipher, CipherId, User, UserId};
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset, Selectable)]
 #[diesel(table_name = sends)]
@@ -61,6 +61,30 @@ pub struct Send {
 pub enum SendType {
     Text = 0,
     File = 1,
+    // A copy of a vault item
+    Item = 2,
+}
+
+/// The data of an Item Send. The clients encrypt the item as a whole into `data`.
+///
+/// https://github.com/bitwarden/server/blob/main/src/Api/Tools/Models/SendDataModel.cs
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendItemData {
+    encryption_version: i32,
+    pub data: String,
+    pub metadata: SendItemMetadata,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendItemMetadata {
+    pub item_id: CipherId,
+    folder_name: Option<String>,
+    collection_names: Option<Vec<String>>,
+    organization_name: Option<String>,
+    creation_date: Option<DateTime<Utc>>,
+    revision_date: Option<DateTime<Utc>>,
 }
 
 #[derive(Copy, Clone, Deserialize_repr, Eq, PartialEq, num_derive::FromPrimitive)]
@@ -155,6 +179,26 @@ impl Send {
         }
     }
 
+    /// The vault item an Item Send is a copy of.
+    pub fn item_id(&self) -> Option<CipherId> {
+        if self.atype != SendType::Item as i32 {
+            return None;
+        }
+        serde_json::from_str::<SendItemData>(&self.data).ok().map(|data| data.metadata.item_id)
+    }
+
+    /// An Item Send can only be opened while item sharing is enabled and, like upstream, its item exists. An item
+    /// in the trash still does. Always true for the other types.
+    pub async fn is_item_available(&self, conn: &DbConn) -> bool {
+        if self.atype != SendType::Item as i32 {
+            return true;
+        }
+        match self.item_id() {
+            Some(item_id) if item_sharing_enabled() => Cipher::find_by_uuid(&item_id, conn).await.is_some(),
+            _ => false,
+        }
+    }
+
     fn access_id(&self) -> String {
         BASE64URL_NOPAD.encode(Uuid::parse_str(&self.uuid).unwrap_or_default().as_bytes())
     }
@@ -176,6 +220,7 @@ impl Send {
             "notes": self.notes,
             "text": (self.atype == SendType::Text as i32).then_some(&data),
             "file": (self.atype == SendType::File as i32).then_some(&data),
+            "data": (self.atype == SendType::Item as i32).then_some(&data),
 
             "key": self.akey,
             "maxAccessCount": self.max_access_count,
@@ -208,6 +253,7 @@ impl Send {
             "name": self.name,
             "text": (self.atype == SendType::Text as i32).then_some(&data),
             "file": (self.atype == SendType::File as i32).then_some(&data),
+            "data": (self.atype == SendType::Item as i32).then_some(&data),
 
             "expirationDate": self.expiration_date.as_ref().map(format_date),
             "creatorIdentifier": self.creator_identifier(conn).await,
@@ -358,6 +404,28 @@ impl Send {
         let now = Utc::now().naive_utc();
         conn.run(move |conn| {
             sends::table.filter(sends::deletion_date.lt(now)).load::<Self>(conn).expect("Error loading sends")
+        })
+        .await
+    }
+
+    /// The Item Sends whose item was permanently deleted. Loads them one by one, as each can hold a whole item.
+    pub async fn find_by_deleted_item(conn: &DbConn) -> Vec<Self> {
+        conn.run(move |conn| {
+            let ids = sends::table
+                .filter(sends::atype.eq(SendType::Item as i32))
+                .select(sends::uuid)
+                .load::<SendId>(conn)
+                .expect("Error loading sends");
+            ids.into_iter()
+                .filter_map(|id| {
+                    let send = sends::table.filter(sends::uuid.eq(id)).first::<Self>(conn).ok()?;
+                    let item_id = send.item_id()?;
+                    let exists = diesel::select(diesel::dsl::exists(ciphers::table.filter(ciphers::uuid.eq(item_id))))
+                        .get_result::<bool>(conn)
+                        .expect("Error checking the item of a send");
+                    (!exists).then_some(send)
+                })
+                .collect()
         })
         .await
     }

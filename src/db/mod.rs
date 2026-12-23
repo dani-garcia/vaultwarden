@@ -656,6 +656,7 @@ pub mod test_db {
                 .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
                 .env("VAULTWARDEN_ISOLATED_CONFIG_TEST", "1")
                 .env("DATABASE_URL", "sqlite://:memory:")
+                .env("EXPERIMENTAL_CLIENT_FEATURE_FLAGS", "pm-34203-temporary-item-sharing")
                 // Keep a local `.env` out of the tests, such as SMTP settings that would send mail
                 .env(
                     "ENV_FILE",
