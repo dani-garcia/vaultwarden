@@ -408,21 +408,24 @@ impl Send {
         .await
     }
 
-    /// The Item Sends whose item was permanently deleted.
+    /// The Item Sends whose item was permanently deleted. Loads them one by one, as each can hold a whole item.
     pub async fn find_by_deleted_item(conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| {
-            let mut sends = sends::table
+            let ids = sends::table
                 .filter(sends::atype.eq(SendType::Item as i32))
-                .load::<Self>(conn)
+                .select(sends::uuid)
+                .load::<SendId>(conn)
                 .expect("Error loading sends");
-            sends.retain(|send| {
-                send.item_id().is_some_and(|item_id| {
-                    !diesel::select(diesel::dsl::exists(ciphers::table.filter(ciphers::uuid.eq(item_id))))
+            ids.into_iter()
+                .filter_map(|id| {
+                    let send = sends::table.filter(sends::uuid.eq(id)).first::<Self>(conn).ok()?;
+                    let item_id = send.item_id()?;
+                    let exists = diesel::select(diesel::dsl::exists(ciphers::table.filter(ciphers::uuid.eq(item_id))))
                         .get_result::<bool>(conn)
-                        .expect("Error checking the item of a send")
+                        .expect("Error checking the item of a send");
+                    (!exists).then_some(send)
                 })
-            });
-            sends
+                .collect()
         })
         .await
     }
