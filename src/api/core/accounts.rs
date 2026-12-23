@@ -2560,15 +2560,7 @@ async fn put_device_token(device_id: DeviceId, data: Json<PushToken>, headers: H
         err!(format!("Error: device {device_id} should be present before a token can be assigned"))
     };
 
-    if device.push_token.as_ref() != Some(&token) {
-        device.push_token = Some(token);
-
-        if let Err(e) = device.save(true, &conn).await {
-            err!(format!("An error occurred while trying to save the device push token: {e}"));
-        }
-    }
-
-    // The relay registration can be missing even when the token is unchanged.
+    device.push_token = Some(token);
     register_push_device(&mut device, &conn).await?;
 
     Ok(())
