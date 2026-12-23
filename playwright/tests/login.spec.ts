@@ -31,6 +31,10 @@ test('Authenticator 2fa', async ({ page }) => {
 
     await utils.logout(test, page, users.user1);
 
+    // A code from another secret is refused
+    await logUser(test, page, users.user1, { totp: new OTPAuth.TOTP() });
+    await expect(page.getByText('Invalid verification code')).toBeVisible();
+
     await logUser(test, page, users.user1, { totp });
 
     await disableTOTP(test, page, users.user1);
@@ -68,5 +72,8 @@ test('Recovery codes', async ({ context, page }) => {
 
         await expect(tabs[1]).toHaveTitle(/Two-step login/);
     });
+
+    await logUser(test, page, users.user1);
+    await expect(page).toHaveTitle('Vaults | Vaultwarden Web');
 });
 

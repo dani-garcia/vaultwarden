@@ -126,6 +126,7 @@ test('Emergency access', async ({ browser, page }) => {
         await page.getByRole('menuitem', { name: 'Remove' }).click();
         await page.getByRole('button', { name: 'Yes' }).click();
         await utils.checkNotification(page, 'Removed user ' + users.user2.name);
+        await emergencyAccess(test, page, users.user1);
         await expect(page.getByText('You have not added any emergency contacts')).toBeVisible();
     });
 });
