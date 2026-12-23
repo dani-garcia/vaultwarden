@@ -44,10 +44,11 @@ function getFormData() {
 
 function saveConfig(event) {
     const data = JSON.stringify(getFormData());
+    // Don't reload on an error, that would discard all the unsaved changes
     _post(`${BASE_URL}/admin/config`,
         "Config saved correctly",
         "Error saving config",
-        data
+        data, true, false
     );
     event.preventDefault();
 }
