@@ -38,7 +38,7 @@ jobs:
   docker-build:
     name: Build Vaultwarden containers
     if: ${{ github.repository == 'dani-garcia/vaultwarden' }}
-    environment: 
+    environment:
       name: release
       deployment: false
     permissions:
@@ -192,6 +192,7 @@ jobs:
           SOURCE_VERSION: "${{ env.SOURCE_VERSION }}"
           SOURCE_REPOSITORY_URL: "${{ env.SOURCE_REPOSITORY_URL }}"
         with:
+          sbom: true
           pull: true
           source: .
           files: docker/docker-bake.hcl
@@ -251,7 +252,7 @@ jobs:
     name: Merge manifests
     runs-on: ubuntu-24.04
     needs: docker-build
-    environment: 
+    environment:
       name: release
       deployment: false
     permissions:
