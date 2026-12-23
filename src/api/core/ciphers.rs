@@ -1702,16 +1702,17 @@ async fn share_cipher_by_uuid(
         })
         .await?;
 
+    // Bulk sharing skips the push for every single cipher, but like upstream it still logs an event for each of them
+    if let Some(org_id) = &cipher.organization_uuid {
+        let event_type = match (&ut, transfer_cipher) {
+            (UpdateType::SyncCipherCreate, true) => EventType::CipherCreated,
+            (_, true) => EventType::CipherShared,
+            (_, false) => EventType::CipherUpdated,
+        };
+        log_event(event_type, &cipher.uuid, org_id, &headers.user.uuid, headers.device.atype, &headers.ip.ip, conn)
+            .await;
+    }
     if ut != UpdateType::None {
-        if let Some(org_id) = &cipher.organization_uuid {
-            let event_type = match (&ut, transfer_cipher) {
-                (UpdateType::SyncCipherCreate, true) => EventType::CipherCreated,
-                (UpdateType::SyncCipherUpdate, true) => EventType::CipherShared,
-                (_, _) => EventType::CipherUpdated,
-            };
-            log_event(event_type, &cipher.uuid, org_id, &headers.user.uuid, headers.device.atype, &headers.ip.ip, conn)
-                .await;
-        }
         nt.send_cipher_update(ut, &cipher, &affected_users, &headers.device, Some(shared_to_collections), conn).await;
     }
     Ok(Json(cipher_json_for_scope(&cipher, headers, response_scope, conn).await?))
