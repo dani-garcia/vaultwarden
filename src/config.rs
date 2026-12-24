@@ -700,7 +700,8 @@ make_config! {
         /// Allow email change |> Controls whether users can change their email. This setting applies globally to all users.
         email_change_allowed:    bool,   true,   def,    true;
         /// Password iterations |> Number of server-side passwords hashing iterations for the password hash.
-        /// The default for new users. If changed, it will be updated during login for existing users.
+        /// The default for new users. If increased, it will be updated during login for existing users.
+        /// If decreased, existing users keep their current value.
         password_iterations:    i32,    true,   def,    600_000;
         /// Allow password hints |> Controls whether users can set or show password hints. This setting applies globally to all users.
         password_hints_allowed: bool,   true,   def,    true;
