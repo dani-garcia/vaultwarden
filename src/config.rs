@@ -870,6 +870,10 @@ make_config! {
         /// Enable groups (BETA!) (Know the risks!) |> Enables groups support for organizations (Currently contains known issues!).
         org_groups_enabled:            bool, false, def, false;
 
+        /// Enable automatic user confirmation (Know the risks!) |> Allows organizations to enable the automatic user confirmation policy.
+        /// The browser extension of an unlocked admin then confirms everyone who accepts an invitation. Requires a mail transport.
+        org_auto_confirm_enabled:      bool, false, def, false;
+
         /// Enable Custom roles (EXPERIMENTAL!) (Know the risks!) |> Enables the in-development Custom member role with granular permissions for organizations.
         /// Only the permissions this version enforces can be granted. Disabling it again keeps the stored Custom roles, but they grant nothing until it is re-enabled.
         experimental_custom_roles:     bool, false, def, false;
@@ -1314,6 +1318,11 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
 
     if cfg._enable_email_2fa && !(cfg.smtp_host.is_some() || cfg.use_sendmail) {
         err!("To enable email 2FA, a mail transport must be configured")
+    }
+
+    // Nobody checks who accepted an invitation, so it has to be proven by the invitation mail
+    if cfg.org_auto_confirm_enabled && !(cfg._enable_smtp && (cfg.smtp_host.is_some() || cfg.use_sendmail)) {
+        err!("To enable automatic user confirmation, a mail transport must be configured")
     }
 
     if !cfg._enable_email_2fa && cfg.email_2fa_enforce_on_verified_invite {
@@ -1925,6 +1934,7 @@ where
     reg!("email/change_email_invited", ".html");
     reg!("email/change_email", ".html");
     reg!("email/delete_account", ".html");
+    reg!("email/emergency_access_grantees_removed", ".html");
     reg!("email/emergency_access_invite_accepted", ".html");
     reg!("email/emergency_access_invite_confirmed", ".html");
     reg!("email/emergency_access_recovery_approved", ".html");

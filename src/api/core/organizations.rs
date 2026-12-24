@@ -9,7 +9,10 @@ use crate::{
     api::admin::FAKE_ADMIN_UUID,
     api::{
         ApiResult, EmptyResult, JsonResult, Notify, PasswordOrOtpData, UpdateType,
-        core::{CipherSyncData, CipherSyncType, accept_org_invite, log_event, two_factor},
+        core::{
+            CipherSyncData, CipherSyncType, accept_org_invite, emergency_access, join_organization, log_event,
+            notify_pending_auto_confirm, two_factor,
+        },
     },
     auth::{
         AccessImportExportHeaders, AdminHeaders, CollectionAction, CollectionDeleteHeaders, CollectionReadHeaders,
@@ -22,10 +25,11 @@ use crate::{
         DbConn,
         models::{
             Cipher, CipherAccessScope, CipherId, Collection, CollectionCipher, CollectionGroup, CollectionId,
-            CollectionUser, CustomPermission, Device, EventType, FillAssistPolicyData, Group, GroupId, GroupUser,
-            Invitation, KeyId, MasterPasswordPolicyData, Membership, MembershipId, MembershipStatus, MembershipType,
-            OrgPolicy, OrgPolicyType, Organization, OrganizationApiKey, OrganizationId, ResetPasswordDataModel,
-            SendOptionsPolicyData, TwoFactor, TwoFactorType, User, UserId, custom_roles_enabled,
+            CollectionUser, CustomPermission, Device, EmergencyAccess, EventType, FillAssistPolicyData, Group, GroupId,
+            GroupUser, Invitation, KeyId, MasterPasswordPolicyData, Membership, MembershipId, MembershipStatus,
+            MembershipType, OrgPolicy, OrgPolicyType, Organization, OrganizationApiKey, OrganizationId,
+            ResetPasswordDataModel, SendOptionsPolicyData, TwoFactor, TwoFactorType, User, UserId,
+            custom_roles_enabled,
         },
     },
     mail,
@@ -63,6 +67,9 @@ pub fn routes() -> Vec<Route> {
         bulk_reinvite_members,
         confirm_invite,
         bulk_confirm_invite,
+        get_pending_auto_confirm_members,
+        auto_confirm_member,
+        bulk_auto_confirm_members,
         accept_invite,
         get_org_user_mini_details,
         get_user,
@@ -233,9 +240,18 @@ async fn create_organization(headers: Headers, data: Json<OrgData>, conn: DbConn
     member.atype = MembershipType::Owner as i32;
     member.status = MembershipStatus::Confirmed as i32;
 
-    org.save(&conn).await?;
-    member.save(&conn).await?;
-    collection.save(&conn).await?;
+    Membership::locked_transaction(&member.user_uuid, &conn, async || {
+        // Unlike the policy above, automatic user confirmation forbids this in every role, and even once invited
+        if !Membership::find_by_user_with_auto_confirm(&member.user_uuid, &conn).await?.is_empty() {
+            err!(
+                "You cannot create a new organization vault because your current membership doesn't allow you to join or create additional organization vaults."
+            )
+        }
+        org.save(&conn).await?;
+        member.save(&conn).await?;
+        collection.save(&conn).await
+    })
+    .await?;
 
     Ok(Json(org.to_json()))
 }
@@ -1368,6 +1384,7 @@ async fn send_invite(
             new_member.set_custom_permissions(permissions);
         }
         new_member.status = member_status;
+        new_member.invited_email = Some(user.email.clone());
         // The membership and the access it was invited with are saved together, before the invitation mail, like
         // upstream: a failure must not leave the member with part of their collections and groups
         conn.transaction(async || {
@@ -1535,6 +1552,7 @@ async fn accept_invite(
     data: Json<AcceptData>,
     headers: Headers,
     conn: DbConn,
+    nt: Notify<'_>,
 ) -> EmptyResult {
     // The web-vault passes org_id and member_id in the URL, but we are just reading them from the JWT instead
     let data: AcceptData = data.into_inner();
@@ -1573,7 +1591,10 @@ async fn accept_invite(
         // In case the user was invited before the mail was saved in db.
         membership.invited_by_email = membership.invited_by_email.or(claims.invited_by_email);
 
-        accept_org_invite(&headers.user, membership, reset_password_key, &conn).await?;
+        let accepted = accept_org_invite(&headers.user, membership, reset_password_key, true, &conn).await;
+        // Even if only the mail about it failed: the member has accepted then, so there is no second attempt
+        notify_pending_auto_confirm(member_id, &conn, &nt).await;
+        accepted?;
     } else if CONFIG.mail_enabled() {
         // User was invited from /admin, so they are automatically confirmed
         let org_name = CONFIG.invitation_org_name();
@@ -1622,10 +1643,31 @@ async fn bulk_confirm_invite(
     conn: DbConn,
     nt: Notify<'_>,
 ) -> JsonResult {
+    bulk_confirm_impl(org_id, data.into_inner(), false, headers, conn, nt).await
+}
+
+#[post("/organizations/<org_id>/users/bulk-auto-confirm", data = "<data>")]
+async fn bulk_auto_confirm_members(
+    org_id: OrganizationId,
+    data: Json<BulkConfirmData>,
+    headers: ManageUsersHeaders,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> JsonResult {
+    bulk_confirm_impl(org_id, data.into_inner(), true, headers, conn, nt).await
+}
+
+async fn bulk_confirm_impl(
+    org_id: OrganizationId,
+    data: BulkConfirmData,
+    automatic: bool,
+    headers: ManageUsersHeaders,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> JsonResult {
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
     }
-    let data = data.into_inner();
     check_default_user_collection_name(data.default_user_collection_name.as_deref())?;
 
     let mut bulk_response = Vec::new();
@@ -1636,17 +1678,16 @@ async fn bulk_confirm_invite(
                     err!("Member id is required")
                 };
                 let user_key = invite.key.unwrap_or_default();
-                let collection_name = data.default_user_collection_name.as_deref();
-                let err_msg =
-                    match confirm_invite_impl(&org_id, &member_id, &user_key, collection_name, &headers, &conn, &nt)
-                        .await
-                    {
-                        Ok(()) => String::new(),
-                        Err(e) => {
-                            warn!("Unable to confirm member {}: {e:?}", member_id.escape_debug());
-                            e.message().to_owned()
-                        }
-                    };
+                let name = data.default_user_collection_name.as_deref();
+                let confirmed =
+                    confirm_invite_impl(&org_id, &member_id, &user_key, name, automatic, &headers, &conn, &nt).await;
+                let err_msg = match confirmed {
+                    Ok(()) => String::new(),
+                    Err(e) => {
+                        warn!("Unable to confirm member {}: {e:?}", member_id.escape_debug());
+                        e.message().to_owned()
+                    }
+                };
 
                 bulk_response.push(json!(
                     {
@@ -1677,25 +1718,64 @@ async fn confirm_invite(
     nt: Notify<'_>,
 ) -> EmptyResult {
     let data = data.into_inner();
-    check_default_user_collection_name(data.default_user_collection_name.as_deref())?;
+    let collection_name = data.default_user_collection_name.as_deref();
+    check_default_user_collection_name(collection_name)?;
     let user_key = data.key.unwrap_or_default();
-    confirm_invite_impl(
-        &org_id,
-        &member_id,
-        &user_key,
-        data.default_user_collection_name.as_deref(),
-        &headers,
-        &conn,
-        &nt,
-    )
-    .await
+    confirm_invite_impl(&org_id, &member_id, &user_key, collection_name, false, &headers, &conn, &nt).await
 }
 
+/// The members a browser extension confirms automatically, once it is unlocked. Like Bitwarden, there are none while the
+/// feature is off.
+#[get("/organizations/<org_id>/users/pending-auto-confirm")]
+async fn get_pending_auto_confirm_members(
+    org_id: OrganizationId,
+    headers: ManageUsersHeaders,
+    conn: DbConn,
+) -> JsonResult {
+    if org_id != headers.org_id {
+        err!("Organization not found", "Organization id's do not match");
+    }
+
+    let mut members = Vec::new();
+    if OrgPolicy::is_auto_confirm_enabled(&org_id, &conn).await? {
+        members = Membership::find_by_org(&org_id, &conn).await;
+        members.retain(Membership::can_be_auto_confirmed);
+    }
+
+    Ok(Json(json!({
+        "data": members.iter().map(|m| json!({
+            "id": m.uuid,
+            "userId": m.user_uuid,
+            "object": "OrganizationUserPendingAutoConfirmResponseModel",
+        })).collect::<Value>(),
+        "object": "list",
+        "continuationToken": null
+    })))
+}
+
+#[post("/organizations/<org_id>/users/<member_id>/auto-confirm", data = "<data>")]
+async fn auto_confirm_member(
+    org_id: OrganizationId,
+    member_id: MembershipId,
+    data: Json<ConfirmData>,
+    headers: ManageUsersHeaders,
+    conn: DbConn,
+    nt: Notify<'_>,
+) -> EmptyResult {
+    let data = data.into_inner();
+    let collection_name = data.default_user_collection_name.as_deref();
+    check_default_user_collection_name(collection_name)?;
+    let user_key = data.key.unwrap_or_default();
+    confirm_invite_impl(&org_id, &member_id, &user_key, collection_name, true, &headers, &conn, &nt).await
+}
+
+#[expect(clippy::too_many_arguments, reason = "Manual and automatic confirmation share one path")]
 async fn confirm_invite_impl(
     org_id: &OrganizationId,
     member_id: &MembershipId,
     key: &str,
     default_collection_name: Option<&str>,
+    automatic: bool,
     headers: &ManageUsersHeaders,
     conn: &DbConn,
     nt: &Notify<'_>,
@@ -1711,54 +1791,74 @@ async fn confirm_invite_impl(
         err!("The specified user isn't a member of the organization")
     };
 
-    // As in Bitwarden, confirming is open to everyone managing the members, whatever the role of the member
+    // As in Bitwarden, confirming is open to everyone managing the members, whatever the role of the member. Only members
+    // with the User role are confirmed automatically.
+    let confirm = async |member: &mut Membership| {
+        if !member.has_status(MembershipStatus::Accepted) || (automatic && member.invited_email.is_some()) {
+            err!(if automatic {
+                "Cannot confirm user that has not accepted the invitation."
+            } else {
+                "User in invalid state"
+            })
+        }
+        if automatic && !member.has_type(MembershipType::User) {
+            err!("Only organization users with the User role can be automatically confirmed")
+        }
+        if automatic && !OrgPolicy::is_auto_confirm_enabled(&member.org_uuid, conn).await? {
+            err!("Cannot confirm this member because the Automatically Confirm Users policy is not enabled.")
+        }
+        member.status = MembershipStatus::Confirmed as i32;
+        key.clone_into(&mut member.akey);
+        Ok(())
+    };
 
-    if member_to_confirm.status != MembershipStatus::Accepted as i32 {
-        err!("User in invalid state")
+    let log = async |event| {
+        log_event(event, member_id, org_id, &headers.user.uuid, headers.device.atype, &headers.ip.ip, conn).await;
+    };
+
+    // Like in Bitwarden, nobody is confirmed by hand if the mail can't be sent. The automatic confirmation sends it
+    // afterwards: several extensions may try at once, and only one of them succeeds.
+    if !automatic {
+        confirm(&mut member_to_confirm).await?;
+        OrgPolicy::check_user_allowed(&member_to_confirm, "confirm", conn).await?;
+        log(EventType::OrganizationUserConfirmed).await;
+        if CONFIG.mail_enabled() {
+            send_confirmation_mail(&member_to_confirm, conn).await?;
+        }
+    }
+    let member_to_confirm = join_organization(&member_to_confirm, "confirm", confirm, conn).await?;
+    if automatic {
+        log(EventType::OrganizationUserAutomaticallyConfirmed).await;
     }
 
-    member_to_confirm.status = MembershipStatus::Confirmed as i32;
-    member_to_confirm.akey = key.to_owned();
-
-    OrgPolicy::check_user_allowed(&member_to_confirm, "confirm", conn).await?;
-
-    log_event(
-        EventType::OrganizationUserConfirmed,
-        &member_to_confirm.uuid,
-        org_id,
-        &headers.user.uuid,
-        headers.device.atype,
-        &headers.ip.ip,
-        conn,
-    )
-    .await;
-
-    if CONFIG.mail_enabled() {
-        let org_name = if let Some(org) = Organization::find_by_uuid(org_id, conn).await {
-            org.name
-        } else {
-            err!("Error looking up organization.")
-        };
-        let address = if let Some(user) = User::find_by_uuid(&member_to_confirm.user_uuid, conn).await {
-            user.email
-        } else {
-            err!("Error looking up user.")
-        };
-        mail::send_invite_confirmed(&address, &org_name).await?;
-    }
-
-    let mut result = member_to_confirm.save(conn).await;
     // Only once the membership is stored as confirmed, like upstream: a concurrent policy update then either
     // finds this member confirmed or this check finds the policy enabled, so the member always gets one.
-    if result.is_ok() {
-        result = Collection::create_default_user_collection(&member_to_confirm, default_collection_name, conn).await;
+    let mut result =
+        Collection::create_default_user_collection(&member_to_confirm, default_collection_name, conn).await;
+    if automatic && let Err(e) = result {
+        error!("Unable to create the My Items collection of member {}: {e:?}", member_to_confirm.uuid);
+        result = Ok(());
     }
 
     if let Some(user) = User::find_by_uuid(&member_to_confirm.user_uuid, conn).await {
         nt.send_user_update(UpdateType::SyncOrgKeys, &user, headers.device.push_uuid.as_ref(), conn).await;
     }
 
+    if automatic && let Err(e) = send_confirmation_mail(&member_to_confirm, conn).await {
+        error!("Unable to tell member {} about the automatic confirmation: {e:?}", member_to_confirm.uuid);
+    }
+
     result
+}
+
+async fn send_confirmation_mail(member: &Membership, conn: &DbConn) -> EmptyResult {
+    let Some(org) = Organization::find_by_uuid(&member.org_uuid, conn).await else {
+        err!("Error looking up organization.")
+    };
+    let Some(user) = User::find_by_uuid(&member.user_uuid, conn).await else {
+        err!("Error looking up user.")
+    };
+    mail::send_invite_confirmed(&user.email, &org.name).await
 }
 
 #[get("/organizations/<org_id>/users/mini-details", rank = 1)]
@@ -2685,6 +2785,11 @@ async fn put_policy(
     let current_policy = OrgPolicy::find_by_org_and_type(&org_id, pol_type_enum, &conn).await;
     let is_currently_enabled = current_policy.as_ref().is_some_and(|policy| policy.enabled);
 
+    // Checked on every save, as the policy may still be enabled from before the option was turned off
+    if pol_type_enum == OrgPolicyType::AutomaticUserConfirmation && data.enabled && !CONFIG.org_auto_confirm_enabled() {
+        err!("Automatic user confirmation is not enabled on this server.")
+    }
+
     // Fill Assist depends on Single Organization. Match Bitwarden's dependency checks by only checking when the
     // policy changes state.
     if pol_type_enum == OrgPolicyType::FillAssist && data.enabled && !is_currently_enabled {
@@ -2795,7 +2900,13 @@ async fn put_policy(
     let policy_becomes_enabled = data.enabled && !policy.enabled;
     policy.enabled = data.enabled;
     policy.data = serde_json::to_string(&policy_data)?;
-    policy.save(&conn).await?;
+    if pol_type_enum == OrgPolicyType::AutomaticUserConfirmation
+        || (pol_type_enum == OrgPolicyType::SingleOrg && !policy.enabled)
+    {
+        save_auto_confirm_policy(&mut policy, &headers.user.uuid, &conn).await?;
+    } else {
+        policy.save(&conn).await?;
+    }
 
     log_event(
         EventType::PolicyUpdated,
@@ -2861,6 +2972,47 @@ async fn enforce_single_org_policy_for_org(
             }
         }
     }
+    Ok(())
+}
+
+/// Saves the automatic user confirmation policy, or turns off the Single organization policy, which it requires. Like
+/// Bitwarden, refuses to enable it while a member is in another organization, even revoked, and removes the members'
+/// emergency access.
+async fn save_auto_confirm_policy(policy: &mut OrgPolicy, acting_user_id: &UserId, conn: &DbConn) -> EmptyResult {
+    // Nobody can join or change these policies meanwhile: the acting user is a member, so this locks the organization
+    let removed = Membership::locked_transaction(acting_user_id, conn, async || {
+        let auto_confirm_enabled =
+            OrgPolicy::is_enabled(&policy.org_uuid, OrgPolicyType::AutomaticUserConfirmation, conn).await?;
+        let mut removed = Vec::new();
+        if policy.atype == OrgPolicyType::SingleOrg as i32 {
+            if auto_confirm_enabled {
+                err!(
+                    "Turn off the Automatic user confirmation policy because it requires the Single organization policy."
+                )
+            }
+        } else if policy.enabled && !auto_confirm_enabled {
+            if !OrgPolicy::is_enabled(&policy.org_uuid, OrgPolicyType::SingleOrg, conn).await? {
+                err!(
+                    "Turn on the Single organization policy because it is required for the Automatic user confirmation policy."
+                )
+            }
+            let mut members = Membership::find_by_org(&policy.org_uuid, conn).await;
+            members.retain(Membership::has_accepted_invitation);
+            let user_ids: Vec<UserId> = members.into_iter().map(|m| m.user_uuid).collect();
+            for user_id in &user_ids {
+                if Membership::has_joined_another_org(user_id, &policy.org_uuid, conn).await? {
+                    err!(
+                        "All members must be compliant with the single organization membership policy before you can enable the automatically confirm invited users policy. Remove members who belong to multiple organization vaults."
+                    )
+                }
+            }
+            removed = EmergencyAccess::delete_all_by_users(&user_ids, conn).await?;
+        }
+        policy.save(conn).await?;
+        Ok(removed)
+    })
+    .await?;
+    emergency_access::notify_removed(removed, conn).await;
     Ok(())
 }
 
@@ -4360,7 +4512,7 @@ mod tests {
             );
             let rocket = rocket::build().manage(Arc::clone(&WS_USERS));
             let notify = rocket.state::<Arc<WebSocketUsers>>().unwrap();
-            confirm_invite_impl(&org.uuid, &target.uuid, "encrypted-key", None, &headers, &conn, &notify.into())
+            confirm_invite_impl(&org.uuid, &target.uuid, "encrypted-key", None, false, &headers, &conn, &notify.into())
                 .await
                 .unwrap();
             let after = Membership::find_by_uuid(&target.uuid, &conn).await.unwrap();

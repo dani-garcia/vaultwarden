@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::{EmptyResult, core::two_factor},
+    api::{ApiResult, EmptyResult, core::two_factor},
     db::{
         DbConn,
         schema::{org_policies, users_organizations},
@@ -15,7 +15,7 @@ use crate::{
     util::format_date,
 };
 
-use super::{Membership, MembershipId, MembershipStatus, MembershipType, OrganizationId, TwoFactor, UserId};
+use super::{Membership, MembershipId, MembershipStatus, MembershipType, OrganizationId, TwoFactor, User, UserId};
 
 mod send_controls;
 
@@ -52,7 +52,7 @@ pub enum OrgPolicyType {
     RestrictedItemTypes = 15,
     UriMatchDefaults = 16,
     AutotypeDefaultSetting = 17,
-    // AutoConfirm = 18, // Not supported (not implemented yet)
+    AutomaticUserConfirmation = 18,
     // BlockClaimedDomainAccountCreation = 19, // Not supported (Not AGPLv3 Licensed)
     OrganizationUserNotification = 20,
     SendControls = 21,
@@ -325,10 +325,57 @@ impl OrgPolicy {
         false
     }
 
+    /// Unlike with `find_by_org_and_type()`, a failed query is an error and doesn't look like a disabled policy
+    pub async fn is_enabled(org_uuid: &OrganizationId, policy_type: OrgPolicyType, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            org_policies::table
+                .filter(org_policies::org_uuid.eq(org_uuid))
+                .filter(org_policies::atype.eq(policy_type as i32))
+                .select(org_policies::enabled)
+                .first(conn)
+                .optional()
+                .map(Option::unwrap_or_default)
+                .map_res("Error loading org_policy")
+        })
+        .await
+    }
+
+    /// Whether the organization confirms its members automatically, which needs both the server option and the policy
+    pub async fn is_auto_confirm_enabled(org_uuid: &OrganizationId, conn: &DbConn) -> ApiResult<bool> {
+        Ok(CONFIG.org_auto_confirm_enabled()
+            && Self::is_enabled(org_uuid, OrgPolicyType::AutomaticUserConfirmation, conn).await?)
+    }
+
+    /// Automatic user confirmation allows no other membership, whatever the role, and counts the revoked ones.
+    /// https://github.com/bitwarden/server/blob/416c90ae0a4025ac4ce9b209c9d78beabebfe60c/src/Core/AdminConsole/OrganizationFeatures/Policies/Enforcement/AutoConfirm/AutomaticUserConfirmationPolicyEnforcementHandler.cs
+    async fn check_auto_confirm(m: &Membership, action: &str, conn: &DbConn) -> EmptyResult {
+        let restricted = Membership::find_by_user_with_auto_confirm(&m.user_uuid, conn).await?;
+        let reason = if restricted.iter().any(|r| r.org_uuid == m.org_uuid)
+            && Membership::has_joined_another_org(&m.user_uuid, &m.org_uuid, conn).await?
+        {
+            "until they leave all other organization vaults"
+        } else if restricted.iter().any(|r| r.org_uuid != m.org_uuid) {
+            "because they are a member of another organization which forbids it"
+        } else {
+            return Ok(());
+        };
+
+        let email = User::find_by_uuid(&m.user_uuid, conn).await.map_or_default(|u| u.email);
+        if action == "restore" {
+            err!(format!("{email} cannot be restored {reason}."))
+        }
+        err!(format!("Cannot confirm {email} {reason}."))
+    }
+
     pub async fn check_user_allowed(m: &Membership, action: &str, conn: &DbConn) -> EmptyResult {
         // Skip revoked users and invited users who haven't accepted yet
         if m.status <= (MembershipStatus::Invited as i32) {
             return Ok(());
+        }
+
+        // Bitwarden does not check a modification at all
+        if action != "modify" {
+            Self::check_auto_confirm(m, action, conn).await?;
         }
 
         // Check if the user is part of another Organization with SingleOrg activated

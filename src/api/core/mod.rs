@@ -23,11 +23,14 @@ use rocket::{Catcher, Route, serde::json::Json, serde::json::Value};
 
 use crate::{
     CONFIG,
-    api::{EmptyResult, JsonResult, Notify, UpdateType},
+    api::{ApiResult, EmptyResult, JsonResult, Notify, UpdateType},
     auth::Headers,
     db::{
         DbConn,
-        models::{Membership, MembershipStatus, OrgPolicy, Organization, User},
+        models::{
+            CustomPermission, EmergencyAccess, Membership, MembershipId, MembershipStatus, MembershipType, OrgPolicy,
+            Organization, User,
+        },
     },
     error::Error,
     http_client::make_http_request,
@@ -266,22 +269,79 @@ fn api_not_found() -> Json<Value> {
     }))
 }
 
+/// Accepts or confirms a membership by applying `change` to it as it is stored now, and returns it. If the organization
+/// uses automatic user confirmation, this removes the emergency access of the member.
+async fn join_organization(
+    member: &Membership,
+    action: &str,
+    change: impl AsyncFnOnce(&mut Membership) -> EmptyResult,
+    conn: &DbConn,
+) -> ApiResult<Membership> {
+    let (member, removed) = Membership::locked_transaction(&member.user_uuid, conn, async || {
+        let Some(mut member) = member.lock(conn).await? else {
+            err!("The specified user isn't a member of the organization")
+        };
+        change(&mut member).await?;
+        OrgPolicy::check_user_allowed(&member, action, conn).await?;
+        member.save(conn).await?;
+
+        // Somebody can become a member without having agreed. They keep what they have, at least until a mail tells them.
+        let agreed = member.invited_email.is_none() || (action == "confirm" && CONFIG.mail_enabled());
+        let removed = if agreed && EmergencyAccess::is_forbidden_for(&member.user_uuid, conn).await? {
+            EmergencyAccess::delete_all_by_users(std::slice::from_ref(&member.user_uuid), conn).await?
+        } else {
+            Vec::new()
+        };
+        Ok((member, removed))
+    })
+    .await?;
+    emergency_access::notify_removed(removed, conn).await;
+    Ok(member)
+}
+
+/// Asks everyone who manages the members to confirm one who just accepted. An unlocked browser extension of theirs does
+/// that in the background, since only the clients have the organization key.
+/// https://github.com/bitwarden/server/blob/416c90ae0a4025ac4ce9b209c9d78beabebfe60c/src/Core/AdminConsole/OrganizationFeatures/OrganizationUsers/NotifyAdminsOfAcceptedUserCommand.cs
+async fn notify_pending_auto_confirm(member_id: &MembershipId, conn: &DbConn, nt: &Notify<'_>) {
+    let Some(member) = Membership::find_by_uuid(member_id, conn).await else {
+        return;
+    };
+    if !member.can_be_auto_confirmed()
+        || !OrgPolicy::is_auto_confirm_enabled(&member.org_uuid, conn).await.unwrap_or_default()
+    {
+        return;
+    }
+    for manager in Membership::find_by_org(&member.org_uuid, conn).await {
+        if manager.has_status(MembershipStatus::Confirmed)
+            && (manager.atype >= MembershipType::Admin || manager.has_custom_permission(CustomPermission::ManageUsers))
+        {
+            nt.send_auto_confirm_member(&manager.user_uuid, &member);
+        }
+    }
+}
+
+/// `address_proven`: whether the user proved with this that they control the address of their account
 async fn accept_org_invite(
     user: &User,
-    mut member: Membership,
+    member: Membership,
     reset_password_key: Option<String>,
+    address_proven: bool,
     conn: &DbConn,
 ) -> EmptyResult {
-    if member.status != MembershipStatus::Invited as i32 {
-        err!("User already accepted the invitation");
-    }
-
-    member.status = MembershipStatus::Accepted as i32;
-    member.reset_password_key = reset_password_key;
-
-    OrgPolicy::check_user_allowed(&member, "join", conn).await?;
-
-    member.save(conn).await?;
+    let accept = async |stored: &mut Membership| {
+        if !stored.has_status(MembershipStatus::Invited) {
+            err!("User already accepted the invitation");
+        }
+        stored.status = MembershipStatus::Accepted as i32;
+        stored.reset_password_key = reset_password_key;
+        // Only from the invited account, and only while that still has the invited address
+        if address_proven && stored.user_uuid == user.uuid && stored.invited_email.as_deref() == Some(&user.email) {
+            stored.invited_email = None;
+        }
+        stored.invited_by_email.clone_from(&member.invited_by_email);
+        Ok(())
+    };
+    let member = join_organization(&member, "join", accept, conn).await?;
 
     if CONFIG.mail_enabled() {
         let Some(org) = Organization::find_by_uuid(&member.org_uuid, conn).await else {
