@@ -1594,6 +1594,7 @@ pub const SUPPORTED_FEATURE_FLAGS: &[&str] = &[
     "enable-account-encryption-v2-jit-password-registration", // Clients(2026.1.0-2026.11.1), Mobile(2026.5.0-)
     "pm-27278-v2-password-registration",      // Clients(2026.6.4-2026.11.1), Mobile(2026.5.0-)
     "p384-passkeys",                          // Clients(2026.11.1-), Mobile(2026.12.0-)
+    "post-quantum-e2e-crypto-m1",             // Clients(unreleased)
     // Mobile Team
     "pm-34171-card-scanner", // Mobile(2026.4.1-)
     // Platform Team

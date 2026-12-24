@@ -3915,7 +3915,7 @@ async fn post_v2_upgrades(
     if upgrades
         .iter()
         .filter_map(|upgrade| upgrade.account_recovery_key.as_deref())
-        .any(|key| !crate::util::is_valid_rsa_encrypted_string(key))
+        .any(|key| !crate::util::is_valid_unsigned_shared_key(key))
     {
         err!("The field AccountRecoveryKey is not a valid encrypted string.")
     }
