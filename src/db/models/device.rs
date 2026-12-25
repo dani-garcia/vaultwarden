@@ -1,11 +1,14 @@
 use chrono::{NaiveDateTime, Utc};
 use data_encoding::BASE64URL;
 use derive_more::{Display, From};
-use diesel::prelude::*;
+use diesel::{
+    prelude::*,
+    result::{DatabaseErrorKind, Error as DieselError},
+};
 use serde_json::Value;
 
 use crate::{
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     crypto,
     db::{DbConn, schema::devices},
     error::MapResult,
@@ -15,9 +18,9 @@ use macros::{IdFromParam, UuidFromParam};
 
 use super::{AuthRequest, UserId};
 
-#[derive(Identifiable, Queryable, Insertable, AsChangeset)]
+// No `AsChangeset`, so that a copy read earlier can't be written back as a whole, see `save`
+#[derive(Identifiable, Queryable, Insertable)]
 #[diesel(table_name = devices)]
-#[diesel(treat_none_as_null = true)]
 #[diesel(primary_key(uuid, user_uuid))]
 pub struct Device {
     pub uuid: DeviceId,
@@ -40,6 +43,9 @@ pub struct Device {
     pub encrypted_public_key: Option<String>,
     /// User symmetric key encrypted with the device public key.
     pub encrypted_user_key: Option<String>,
+
+    /// False once the user removed the device. Like upstream, it is only missing in the list of devices then.
+    pub active: bool,
 }
 
 /// Local methods
@@ -64,6 +70,8 @@ impl Device {
             encrypted_private_key: None,
             encrypted_public_key: None,
             encrypted_user_key: None,
+
+            active: true,
         }
     }
 
@@ -85,14 +93,6 @@ impl Device {
     /// Matches upstream `DeviceExtensions.IsTrusted` / device list responses.
     pub fn is_trusted(&self) -> bool {
         self.encrypted_user_key.is_some() && self.encrypted_public_key.is_some() && self.encrypted_private_key.is_some()
-    }
-
-    pub fn lost_trust(&mut self) -> bool {
-        let lost = self.is_trusted();
-        self.encrypted_private_key = None;
-        self.encrypted_public_key = None;
-        self.encrypted_user_key = None;
-        lost
     }
 
     pub fn to_json(&self) -> Value {
@@ -224,35 +224,139 @@ impl DeviceWithAuthRequest {
 
 /// Database methods
 impl Device {
-    pub async fn save(&mut self, update_time: bool, conn: &DbConn) -> EmptyResult {
-        if update_time {
-            self.updated_at = Utc::now().naive_utc();
-        }
+    /// Inserts a new device. Returns false if another login of the user inserted it meanwhile.
+    pub async fn create(&self, conn: &DbConn) -> ApiResult<bool> {
+        let tries = conn.max_tries(10);
+        conn.run(move |conn| {
+            crate::util::retry(
+                || match diesel::insert_into(devices::table).values(self).execute(conn) {
+                    Err(DieselError::DatabaseError(DatabaseErrorKind::UniqueViolation, _)) => Ok(false),
+                    inserted => inserted.map(|_| true),
+                },
+                tries,
+            )
+            .map_res("Error saving device")
+        })
+        .await
+    }
 
-        db_run! { conn:
-            mysql {
-                crate::util::retry(||
-                    diesel::insert_into(devices::table)
-                        .values(&*self)
-                        .on_conflict(diesel::dsl::DuplicatedKeys)
-                        .do_update()
-                        .set(&*self)
-                        .execute(conn),
-                    10,
-                ).map_res("Error saving device")
-            }
-            postgresql, sqlite {
-                crate::util::retry(||
-                    diesel::insert_into(devices::table)
-                        .values(&*self)
-                        .on_conflict((devices::uuid, devices::user_uuid))
-                        .do_update()
-                        .set(&*self)
-                        .execute(conn),
-                    10,
-                ).map_res("Error saving device")
-            }
+    /// Saves the last activity and the push registration, but only while the device still has the session this copy
+    /// was read with. A security stamp change replaces the refresh token, and writing back the whole copy would undo
+    /// that, restore the trust keys the device lost meanwhile, or list it again after it was removed.
+    pub async fn save(&mut self, conn: &DbConn) -> EmptyResult {
+        self.updated_at = Utc::now().naive_utc();
+
+        let device = &*self;
+        let tries = conn.max_tries(10);
+        let updated: usize = conn
+            .run(move |conn| {
+                crate::util::retry(
+                    || {
+                        diesel::update(devices::table)
+                            .filter(devices::uuid.eq(&device.uuid))
+                            .filter(devices::user_uuid.eq(&device.user_uuid))
+                            .filter(devices::refresh_token.eq(&device.refresh_token))
+                            .set((
+                                devices::updated_at.eq(device.updated_at),
+                                devices::push_uuid.eq(&device.push_uuid),
+                                devices::push_token.eq(&device.push_token),
+                            ))
+                            .execute(conn)
+                    },
+                    tries,
+                )
+                .map_res("Error saving device")
+            })
+            .await?;
+
+        if updated == 0 {
+            err!("The session of this device has ended", format!("Device {} has no such session", self.uuid))
         }
+        Ok(())
+    }
+
+    /// Saves the remembered 2FA token, which `save` leaves alone, under the same condition.
+    pub async fn save_twofactor_remember(&self, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::update(devices::table)
+                .filter(devices::uuid.eq(&self.uuid))
+                .filter(devices::user_uuid.eq(&self.user_uuid))
+                .filter(devices::refresh_token.eq(&self.refresh_token))
+                .set(devices::twofactor_remember.eq(&self.twofactor_remember))
+                .execute(conn)
+                .map_res("Error saving two factor remember token")
+        })
+        .await
+    }
+
+    /// Saves the trust keys. Returns false if the device was deleted meanwhile.
+    pub async fn save_trust_keys(&self, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            diesel::update(devices::table)
+                .filter(devices::uuid.eq(&self.uuid))
+                .filter(devices::user_uuid.eq(&self.user_uuid))
+                .set((
+                    devices::encrypted_private_key.eq(&self.encrypted_private_key),
+                    devices::encrypted_public_key.eq(&self.encrypted_public_key),
+                    devices::encrypted_user_key.eq(&self.encrypted_user_key),
+                ))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error saving device keys")
+        })
+        .await
+    }
+
+    /// Replaces the keys a rotation wrapped anew, unless the device lost its trust meanwhile.
+    pub async fn rotate_trust_keys(&self, user_key: &str, public_key: &str, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::update(devices::table)
+                .filter(devices::uuid.eq(&self.uuid))
+                .filter(devices::user_uuid.eq(&self.user_uuid))
+                .filter(devices::encrypted_user_key.is_not_null())
+                .set((devices::encrypted_user_key.eq(user_key), devices::encrypted_public_key.eq(public_key)))
+                .execute(conn)
+                .map_res("Error rotating device keys")
+        })
+        .await
+    }
+
+    /// Drops the trust keys of a device. Returns false if the user has no such device.
+    pub async fn untrust(uuid: &DeviceId, user_uuid: &UserId, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            diesel::update(devices::table)
+                .filter(devices::uuid.eq(uuid))
+                .filter(devices::user_uuid.eq(user_uuid))
+                .set((
+                    devices::encrypted_private_key.eq::<Option<String>>(None),
+                    devices::encrypted_public_key.eq::<Option<String>>(None),
+                    devices::encrypted_user_key.eq::<Option<String>>(None),
+                ))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error removing device keys")
+        })
+        .await
+    }
+
+    /// Takes the device out of the list and ends its trust. Without the push token it registers for push notifications
+    /// again when it reports the token the next time, as upstream always does then.
+    pub async fn deactivate(&self, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::update(devices::table)
+                .filter(devices::uuid.eq(&self.uuid))
+                .filter(devices::user_uuid.eq(&self.user_uuid))
+                .set((
+                    devices::active.eq(false),
+                    devices::push_token.eq::<Option<String>>(None),
+                    devices::encrypted_private_key.eq::<Option<String>>(None),
+                    devices::encrypted_public_key.eq::<Option<String>>(None),
+                    devices::encrypted_user_key.eq::<Option<String>>(None),
+                ))
+                .execute(conn)
+                .map_res("Error deactivating device")
+        })
+        .await
     }
 
     pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
@@ -362,12 +466,21 @@ impl Device {
         // Generate a new token per device.
         // We cannot do a single UPDATE with one value because each device needs a unique token.
         let devices = Self::find_by_user(user_uuid, conn).await;
-        for mut device in devices {
-            device.refresh_token = Self::generate_refresh_token();
-            device.twofactor_remember = None;
-            device.save(false, conn).await?;
-        }
-        Ok(())
+        conn.run(move |conn| {
+            for device in devices {
+                let _: () = diesel::update(devices::table)
+                    .filter(devices::uuid.eq(device.uuid))
+                    .filter(devices::user_uuid.eq(device.user_uuid))
+                    .set((
+                        devices::refresh_token.eq(Self::generate_refresh_token()),
+                        devices::twofactor_remember.eq::<Option<String>>(None),
+                    ))
+                    .execute(conn)
+                    .map_res("Error rotating refresh token")?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub async fn clear_twofactor_remember_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
@@ -483,3 +596,33 @@ pub struct DeviceId(String);
 
 #[derive(Clone, Debug, DieselNewType, Display, From, FromForm, Serialize, Deserialize, UuidFromParam)]
 pub struct PushId(pub String);
+
+#[cfg(all(test, sqlite))]
+mod tests {
+    use super::*;
+    use crate::db::{models::User, test_db};
+
+    #[test]
+    fn a_stale_copy_restores_neither_the_trust_nor_the_session() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            let mut user = User::new("user@example.com", None);
+            user.save(&conn).await.unwrap();
+            let mut stale = Device::new(DeviceId(get_uuid()), user.uuid.clone(), String::from("Device"), 9);
+            stale.encrypted_private_key = Some(String::from("private"));
+            stale.encrypted_public_key = Some(String::from("public"));
+            stale.encrypted_user_key = Some(String::from("user"));
+            assert!(stale.create(&conn).await.unwrap());
+            let id = stale.uuid.clone();
+            let stored = async || Device::find_by_uuid_and_user(&id, &user.uuid, &conn).await.unwrap();
+
+            assert!(Device::untrust(&id, &user.uuid, &conn).await.unwrap());
+            stale.save(&conn).await.unwrap();
+            assert!(!stored().await.is_trusted());
+
+            Device::rotate_refresh_tokens_by_user(&user.uuid, &conn).await.unwrap();
+            assert!(stale.save(&conn).await.is_err());
+            assert_ne!(stored().await.refresh_token, stale.refresh_token);
+        });
+    }
+}
