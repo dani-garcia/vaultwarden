@@ -96,6 +96,7 @@ fn vaultwarden_css() -> EtagCached<String> {
         "load_user_scss": true,
         "mail_2fa_enabled": CONFIG._enable_email_2fa(),
         "mail_enabled": CONFIG.mail_enabled(),
+        "new_device_verification_enabled": CONFIG.new_device_verification() && CONFIG.mail_enabled(),
         "sends_allowed": CONFIG.sends_allowed(),
         "remember_2fa_disabled": CONFIG.disable_2fa_remember(),
         "password_hints_allowed": CONFIG.password_hints_allowed(),
