@@ -558,9 +558,24 @@ fn get_icon_type(bytes: &[u8]) -> Option<&'static str> {
         [255, 216, 255, b, ..] if *b >= 0xC0 => Some("jpeg"),
         [71, 73, 70, 56, 55 | 57, 97, ..] => Some("gif"),
         [66, 77, _, _, _, _, 0, 0, 0, 0, ..] => Some("bmp"), // https://en.wikipedia.org/wiki/BMP_file_format
-        [60, 115, 118, 103, ..] => Some("svg+xml"),          // Normal svg
-        [60, 63, 120, 109, 108, ..] => check_svg_after_xml_declaration(bytes), // An svg starting with <?xml
-        _ => None,
+        _ => {
+            // SVG is text, so a UTF-8 byte order mark, whitespace and comments may come before the markup
+            const DOCTYPE_SVG: &[u8] = b"<!DOCTYPE svg";
+            let mut text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes).trim_ascii_start();
+            while let Some(comment) = text.strip_prefix(b"<!--") {
+                let end = comment.windows(3).position(|w| w == b"-->")?;
+                text = comment[end + 3..].trim_ascii_start();
+            }
+            match text {
+                [60, 115, 118, 103, ..] => Some("svg+xml"), // Normal svg
+                [60, 63, 120, 109, 108, ..] => check_svg_after_xml_declaration(text), // An svg starting with <?xml
+                // An svg starting with a <!DOCTYPE svg ...> declaration
+                _ if text.get(..DOCTYPE_SVG.len()).is_some_and(|t| t.eq_ignore_ascii_case(DOCTYPE_SVG)) => {
+                    Some("svg+xml")
+                }
+                _ => None,
+            }
+        }
     }
 }
 
@@ -827,7 +842,42 @@ impl Emitter for FaviconEmitter {
 
 #[cfg(test)]
 mod tests {
-    use super::get_icon_priority;
+    use super::{get_icon_priority, get_icon_type};
+
+    const SVG: &[u8] =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="8"/></svg>"#;
+
+    fn with_prefix(prefix: &[u8]) -> Vec<u8> {
+        [prefix, SVG].concat()
+    }
+
+    #[test]
+    fn svg_icon_type_allows_bom_whitespace_comment_and_doctype() {
+        assert_eq!(get_icon_type(SVG), Some("svg+xml"));
+        assert_eq!(get_icon_type(&with_prefix(b"\xEF\xBB\xBF")), Some("svg+xml"));
+        assert_eq!(get_icon_type(&with_prefix(b"\n")), Some("svg+xml"));
+        assert_eq!(get_icon_type(&with_prefix(b"\r\n  \t")), Some("svg+xml"));
+        assert_eq!(get_icon_type(&with_prefix(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")), Some("svg+xml"));
+        assert_eq!(
+            get_icon_type(&with_prefix(b"\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")),
+            Some("svg+xml")
+        );
+        assert_eq!(get_icon_type(&with_prefix(b"<!-- Generator: Adobe Illustrator 27.0.0 -->\n")), Some("svg+xml"));
+        assert_eq!(get_icon_type(&with_prefix(b"<!-- a -->\n<!-- b -->\n")), Some("svg+xml"));
+        assert_eq!(
+            get_icon_type(&with_prefix(
+                b"<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n"
+            )),
+            Some("svg+xml")
+        );
+
+        assert_eq!(get_icon_type(b"<!DOCTYPE html><html><head></head><body><svg></svg></body></html>"), None);
+        assert_eq!(get_icon_type(b"\n<html><body><svg></svg></body></html>"), None);
+        assert_eq!(get_icon_type(b"<!-- page -->\n<html><body><svg></svg></body></html>"), None);
+        assert_eq!(get_icon_type(b"<!-- not closed <svg></svg>"), None);
+        assert_eq!(get_icon_type(b"\xEF\xBB\xBF"), None);
+        assert_eq!(get_icon_type(b"   "), None);
+    }
 
     #[test]
     fn favicon_priority_uses_best_size_regardless_of_order() {
