@@ -97,7 +97,7 @@ fn smtp_transport() -> AsyncSmtpTransport<Tokio1Executor> {
 }
 
 // This will sanitize the string values by stripping all the html tags to prevent XSS and HTML Injections
-// Replace angle brackets with look-alikes, so that user supplied values can't open or close a tag.
+// Replace angle brackets with similar characters, so that user supplied values can't open or close a tag.
 // This also covers mail clients which render the plain text part as HTML.
 pub(crate) fn sanitize_data(data: &mut serde_json::Value) {
     match data {
