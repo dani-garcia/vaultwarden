@@ -671,6 +671,9 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
         user.name = name;
     }
 
+    // Like upstream, the account starts with the registration and not with an invitation, which already stored the user
+    user.created_at = Utc::now().naive_utc();
+
     account_keys.apply(&mut user)?;
     // Like upstream, only a v2 registration records the key id; v1 accounts report it through `user-key-id`
     if account_keys.is_v2() {
@@ -1999,7 +2002,7 @@ async fn post_sstamp(data: Json<PasswordOrOtpData>, headers: Headers, conn: DbCo
 
     nt.send_logout(&user, None, &conn).await;
 
-    Device::delete_all_by_user(&user.uuid, &conn).await?;
+    Device::deactivate_all_by_user(&user.uuid, &conn).await?;
 
     save_result
 }
@@ -2423,7 +2426,7 @@ async fn rotate_api_key(data: Json<PasswordOrOtpData>, headers: Headers, conn: D
 #[get("/devices/knowndevice")]
 async fn get_known_device(device: KnownDevice, conn: DbConn) -> JsonResult {
     let result = if let Some(user) = User::find_by_mail(&device.email, &conn).await {
-        Device::find_by_uuid_and_user(&device.uuid, &user.uuid, &conn).await.is_some()
+        Device::find_known_by_uuid_and_user(&device.uuid, &user.uuid, &conn).await.is_some()
     } else {
         false
     };
@@ -2685,7 +2688,7 @@ async fn post_auth_request(
     };
 
     // Validate device uuid and type
-    let device = match Device::find_by_uuid_and_user(&data.device_identifier, &user.uuid, &conn).await {
+    let device = match Device::find_known_by_uuid_and_user(&data.device_identifier, &user.uuid, &conn).await {
         Some(device) if device.atype == client_headers.device_type => device,
         _ => err!("AuthRequest doesn't exist", "Device verification failed"),
     };

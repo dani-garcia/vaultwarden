@@ -17,7 +17,8 @@ use crate::{
             accounts::{PreloginData, RegisterData, prelogin, register},
             log_user_event,
             two_factor::{
-                authenticator, duo_oidc, email, enforce_2fa_policy, is_twofactor_provider_usable, webauthn, yubikey,
+                authenticator, duo_oidc, email, enforce_2fa_policy, is_twofactor_provider_usable,
+                new_device_verification, webauthn, yubikey,
             },
             webauthn_login,
         },
@@ -149,6 +150,10 @@ async fn login(data: Form<ConnectData>, client_header: ClientHeaders, conn: DbCo
                 }
             }
         }
+    }
+
+    if login_result.as_ref().is_err_and(new_device_verification::is_device_error) {
+        new_device_verification::delay_failure(conn).await;
     }
 
     login_result
@@ -348,7 +353,7 @@ async fn sso_login(
             user.verified_at = Some(now);
             user.save(conn).await?;
 
-            let device = get_device(&data, conn, &user).await?;
+            let device = get_device(&data, conn, &user).await;
 
             (user, device, None, None)
         }
@@ -367,13 +372,17 @@ async fn sso_login(
             *user_id = Some(user.uuid.clone());
             check_client_version(&user, client_header)?;
 
-            let mut device = get_device(&data, conn, &user).await?;
+            let mut device = get_device(&data, conn, &user).await;
 
             let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
 
             if user.private_key.is_none() {
                 // User was invited a stub was created
                 user.verified_at = Some(now);
+                // Like upstream, the account starts with the first login and not with the invitation
+                if sso_user.is_none() {
+                    user.created_at = now;
+                }
                 if let Some(ref user_name) = user_infos.user_name {
                     user.name = user_name.clone();
                 }
@@ -497,7 +506,19 @@ async fn password_login(
         )
     }
 
-    let mut device = get_device(&data, conn, &user).await?;
+    // Runs before the device is stored, so a correct master password alone never makes it known.
+    new_device_verification::validate_new_device_login(
+        &mut user,
+        data.device_identifier.as_ref().unwrap(),
+        client_header.device_type,
+        data.new_device_otp.as_deref(),
+        data.auth_request.is_some(),
+        ip,
+        conn,
+    )
+    .await?;
+
+    let mut device = get_device(&data, conn, &user).await;
 
     let twofactor_token = twofactor_auth(&mut user, &data, &mut device, ip, conn).await?;
 
@@ -569,7 +590,7 @@ async fn passkey_login(
         )
     }
 
-    let mut device = get_device(&data, conn, &user).await?;
+    let mut device = get_device(&data, conn, &user).await;
 
     // The authenticator's user verification replaces two-step login, but an organization's two-step login policy still
     // applies, as for passwords
@@ -836,7 +857,7 @@ async fn user_api_key_login(
 
     check_client_version(&user, client_header)?;
 
-    let mut device = get_device(&data, conn, &user).await?;
+    let mut device = get_device(&data, conn, &user).await;
 
     if CONFIG.mail_enabled() && device.is_new() {
         let now = Utc::now().naive_utc();
@@ -911,8 +932,10 @@ async fn organization_api_key_login(data: ConnectData, conn: &DbConn, ip: &Clien
     })))
 }
 
-/// Retrieves an existing device or creates a new device from ConnectData and the User
-async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> ApiResult<Device> {
+/// Retrieves an existing device or creates a new device from ConnectData and the User.
+/// Like upstream, a new device is only stored once the login passed 2FA and every other check, which leaves the caller
+/// to save it. Else the master password alone would make it a known device.
+async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> Device {
     // On iOS, device_type sends "iOS", on others it sends a number
     // When unknown or unable to parse, return 14, which is 'Unknown Browser'
     let device_type = util::try_parse_string(data.device_type.as_ref()).unwrap_or(14);
@@ -921,12 +944,9 @@ async fn get_device(data: &ConnectData, conn: &DbConn, user: &User) -> ApiResult
 
     // Find device or create new
     if let Some(device) = Device::find_by_uuid_and_user(&device_id, &user.uuid, conn).await {
-        Ok(device)
+        device
     } else {
-        let mut device = Device::new(device_id, user.uuid.clone(), device_name, device_type);
-        // save device without updating `device.updated_at`
-        device.save(false, conn).await?;
-        Ok(device)
+        Device::new(device_id, user.uuid.clone(), device_name, device_type)
     }
 }
 
@@ -1130,6 +1150,7 @@ async fn json_err_twofactor(providers: &[i32], user: &User, data: &ConnectData, 
             | Some(
                 TwoFactorType::Authenticator
                 | TwoFactorType::EmailVerificationChallenge
+                | TwoFactorType::NewDeviceVerification
                 | TwoFactorType::OrganizationDuo
                 | TwoFactorType::ProtectedActions
                 | TwoFactorType::RecoveryCode
@@ -1312,6 +1333,11 @@ struct ConnectData {
     two_factor_remember: Option<i32>,
     #[field(name = uncased("authrequest"))]
     auth_request: Option<AuthRequestId>,
+
+    // Needed for new device verification, the clients send this as `newDeviceOtp`
+    #[field(name = uncased("new_device_otp"))]
+    #[field(name = uncased("newdeviceotp"))]
+    new_device_otp: Option<String>,
 
     // Needed for authorization code
     #[field(name = uncased("code"))]

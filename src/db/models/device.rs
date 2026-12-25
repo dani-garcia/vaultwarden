@@ -264,6 +264,24 @@ impl Device {
         .await
     }
 
+    /// Ends the trust and the push registration of all devices, for when every session of the user is ended.
+    /// Like upstream, they are kept: a user without any device counts as new and skips new device verification.
+    pub async fn deactivate_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::update(devices::table)
+                .filter(devices::user_uuid.eq(user_uuid))
+                .set((
+                    devices::push_token.eq::<Option<String>>(None),
+                    devices::encrypted_private_key.eq::<Option<String>>(None),
+                    devices::encrypted_public_key.eq::<Option<String>>(None),
+                    devices::encrypted_user_key.eq::<Option<String>>(None),
+                ))
+                .execute(conn)
+                .map_res("Error deactivating devices for user")
+        })
+        .await
+    }
+
     pub async fn find_by_uuid_and_user(uuid: &DeviceId, user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
         conn.run(move |conn| {
             devices::table
@@ -275,6 +293,12 @@ impl Device {
         .await
     }
 
+    /// Like upstream, a device is only known once a login passed every check. Older versions already stored it before the
+    /// 2FA prompt, so leave out those that never got any further.
+    pub async fn find_known_by_uuid_and_user(uuid: &DeviceId, user_uuid: &UserId, conn: &DbConn) -> Option<Self> {
+        Self::find_by_uuid_and_user(uuid, user_uuid, conn).await.filter(|device| !device.is_new())
+    }
+
     pub async fn find_with_auth_request_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<DeviceWithAuthRequest> {
         let devices = Self::find_by_user(user_uuid, conn).await;
         let mut result = Vec::new();
@@ -283,6 +307,20 @@ impl Device {
             result.push(DeviceWithAuthRequest::from(device, auth_request));
         }
         result
+    }
+
+    /// A lightweight existence check avoids loading every registered device on login.
+    pub async fn has_any_by_user(user_uuid: &UserId, conn: &DbConn) -> bool {
+        conn.run(move |conn| {
+            devices::table
+                .filter(devices::user_uuid.eq(user_uuid))
+                .select(devices::uuid)
+                .first::<DeviceId>(conn)
+                .optional()
+                .expect("Error checking whether user has devices")
+                .is_some()
+        })
+        .await
     }
 
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {

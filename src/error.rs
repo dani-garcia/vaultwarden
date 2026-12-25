@@ -181,6 +181,14 @@ impl Error {
         &self.event
     }
 
+    /// The `error` of a JSON response, by which the clients tell the errors of `/connect/token` apart
+    pub fn json_error(&self) -> Option<&str> {
+        match &self.kind {
+            ErrorKind::Json(body) => body["error"].as_str(),
+            _ => None,
+        }
+    }
+
     pub fn message(&self) -> &str {
         &self.message
     }
