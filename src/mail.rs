@@ -97,13 +97,11 @@ fn smtp_transport() -> AsyncSmtpTransport<Tokio1Executor> {
 }
 
 // This will sanitize the string values by stripping all the html tags to prevent XSS and HTML Injections
-fn sanitize_data(data: &mut serde_json::Value) {
-    use regex::Regex;
-    use std::sync::LazyLock;
-    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
-
+// Replace angle brackets with similar characters, so that user supplied values can't open or close a tag.
+// This also covers mail clients which render the plain text part as HTML.
+pub(crate) fn sanitize_data(data: &mut serde_json::Value) {
     match data {
-        serde_json::Value::String(s) => *s = RE.replace_all(s, "").to_string(),
+        serde_json::Value::String(s) => *s = s.replace('<', "\u{FF1C}").replace('>', "\u{FF1E}"),
         serde_json::Value::Object(obj) => {
             for d in obj.values_mut() {
                 sanitize_data(d);
