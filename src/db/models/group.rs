@@ -1,6 +1,9 @@
+use std::collections::HashSet;
+
 use chrono::{NaiveDateTime, Utc};
 use derive_more::{AsRef, Deref, Display, From};
 use diesel::prelude::*;
+use rocket::http::Status;
 use serde_json::Value;
 
 use crate::{
@@ -9,7 +12,7 @@ use crate::{
         DbConn,
         schema::{collections, collections_groups, groups, groups_users, users_organizations},
     },
-    error::MapResult,
+    error::{Error, MapResult},
 };
 use macros::UuidFromParam;
 
@@ -218,6 +221,21 @@ impl Group {
         .await
     }
 
+    /// Groups of any organization, the caller has to check it
+    pub async fn find_by_uuids(uuids: &[GroupId], conn: &DbConn) -> Vec<Self> {
+        let mut groups_found = Vec::with_capacity(uuids.len());
+        // In chunks, to stay below SQLite's parameter limit
+        for chunk in uuids.chunks(500) {
+            let found = conn
+                .run(move |conn| {
+                    groups::table.filter(groups::uuid.eq_any(chunk)).load::<Self>(conn).expect("Error loading groups")
+                })
+                .await;
+            groups_found.extend(found);
+        }
+        groups_found
+    }
+
     pub async fn find_by_external_id_and_org(
         external_id: &str,
         org_uuid: &OrganizationId,
@@ -232,6 +250,7 @@ impl Group {
         })
         .await
     }
+
     //Returns all organizations the user has full access to
     pub async fn get_orgs_by_user_with_full_access(user_uuid: &UserId, conn: &DbConn) -> Vec<OrganizationId> {
         conn.run(move |conn| {
@@ -295,6 +314,77 @@ impl Group {
         }
     }
 
+    /// Bumps the revision of groups, like upstream when their members or collections change. Fails if one of them isn't
+    /// in the organization, also when it was deleted since the request was validated, so call this before writing
+    /// anything that refers to them.
+    pub async fn update_revisions<'a>(
+        uuids: impl IntoIterator<Item = &'a GroupId>,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        let uuids: Vec<&GroupId> = uuids.into_iter().collect::<HashSet<_>>().into_iter().collect();
+        let revision_date = Utc::now().naive_utc();
+        let mut updated = 0;
+        // In chunks, to stay below SQLite's parameter limit
+        for chunk in uuids.chunks(500) {
+            updated += conn
+                .run(move |conn| -> Result<usize, Error> {
+                    diesel::update(groups::table)
+                        .filter(groups::organizations_uuid.eq(org_uuid))
+                        .filter(groups::uuid.eq_any(chunk.iter().copied()))
+                        .set(groups::revision_date.eq(revision_date))
+                        .execute(conn)
+                        .map_res("Error updating group revisions")
+                })
+                .await?;
+        }
+        if updated != uuids.len() {
+            err_code!("Resource not found.", "A group does not belong to the organization", Status::NotFound.code)
+        }
+        Ok(())
+    }
+
+    /// Bumps the account revision of the members of groups once, so that their clients sync the changed access.
+    pub async fn update_users_revision<'a>(
+        uuids: impl IntoIterator<Item = &'a GroupId>,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> EmptyResult {
+        let uuids: Vec<&GroupId> = uuids.into_iter().collect::<HashSet<_>>().into_iter().collect();
+        let mut users = HashSet::new();
+        for chunk in uuids.chunks(500) {
+            let members: Vec<UserId> = conn
+                .run(move |conn| {
+                    groups_users::table
+                        .inner_join(
+                            users_organizations::table
+                                .on(users_organizations::uuid.eq(groups_users::users_organizations_uuid)),
+                        )
+                        .filter(users_organizations::org_uuid.eq(org_uuid))
+                        .filter(groups_users::groups_uuid.eq_any(chunk.iter().copied()))
+                        .select(users_organizations::user_uuid)
+                        .distinct()
+                        .load::<UserId>(conn)
+                        .map_res("Error loading the members of groups")
+                })
+                .await?;
+            users.extend(members);
+        }
+        User::try_update_uuid_revisions(users.into_iter().collect(), conn).await
+    }
+
+    /// Bumps the account revision of every confirmed member of the organization, like upstream when the members or
+    /// collections of a group change.
+    pub async fn bump_org_user_revisions(org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
+        let users = Membership::find_by_org(org_uuid, conn)
+            .await
+            .into_iter()
+            .filter(|member| member.has_status(MembershipStatus::Confirmed))
+            .map(|member| member.user_uuid)
+            .collect();
+        User::try_update_uuid_revisions(users, conn).await
+    }
+
     async fn update_revision_impl(uuid: &GroupId, date: &NaiveDateTime, conn: &DbConn) -> EmptyResult {
         conn.run(move |conn| {
             crate::util::retry(
@@ -312,12 +402,8 @@ impl Group {
 }
 
 impl CollectionGroup {
-    pub async fn save(&self, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        let group_users = GroupUser::find_by_group(&self.groups_uuid, org_uuid, conn).await;
-        for group_user in group_users {
-            group_user.update_user_revision(conn).await;
-        }
-
+    /// The caller bumps the members of the group, once for all of its collections: see `Group::update_users_revision()`
+    pub async fn save(&self, conn: &DbConn) -> EmptyResult {
         let values = (
             collections_groups::collections_uuid.eq(&self.collections_uuid),
             collections_groups::groups_uuid.eq(&self.groups_uuid),
@@ -432,10 +518,7 @@ impl CollectionGroup {
     }
 
     pub async fn delete_all_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        let group_users = GroupUser::find_by_group(group_uuid, org_uuid, conn).await;
-        for group_user in group_users {
-            group_user.update_user_revision(conn).await;
-        }
+        Group::update_users_revision([group_uuid], org_uuid, conn).await?;
 
         conn.run(move |conn| {
             diesel::delete(collections_groups::table)
@@ -451,13 +534,8 @@ impl CollectionGroup {
         org_uuid: &OrganizationId,
         conn: &DbConn,
     ) -> EmptyResult {
-        let collection_assigned_to_groups = Self::find_by_collection(collection_uuid, conn).await;
-        for collection_assigned_to_group in collection_assigned_to_groups {
-            let group_users = GroupUser::find_by_group(&collection_assigned_to_group.groups_uuid, org_uuid, conn).await;
-            for group_user in group_users {
-                group_user.update_user_revision(conn).await;
-            }
-        }
+        let collection_groups = Self::find_by_collection(collection_uuid, conn).await;
+        Group::update_users_revision(collection_groups.iter().map(|entry| &entry.groups_uuid), org_uuid, conn).await?;
 
         conn.run(move |conn| {
             diesel::delete(collections_groups::table)
@@ -470,15 +548,34 @@ impl CollectionGroup {
 }
 
 impl GroupUser {
-    pub async fn save(&self, conn: &DbConn) -> EmptyResult {
-        self.update_user_revision(conn).await;
+    /// The caller bumps the revisions of the group and of the members
+    pub async fn delete_by_group_and_members(
+        group_uuid: &GroupId,
+        member_uuids: &[MembershipId],
+        conn: &DbConn,
+    ) -> EmptyResult {
+        // In chunks, to stay below SQLite's parameter limit
+        for chunk in member_uuids.chunks(500) {
+            conn.run(move |conn| {
+                diesel::delete(groups_users::table)
+                    .filter(groups_users::groups_uuid.eq(group_uuid))
+                    .filter(groups_users::users_organizations_uuid.eq_any(chunk))
+                    .execute(conn)
+                    .map(|_| ())
+                    .map_res("Error deleting group users")
+            })
+            .await?;
+        }
+        Ok(())
+    }
 
+    pub async fn save(&self, conn: &DbConn) -> EmptyResult {
         let values = (
             groups_users::users_organizations_uuid.eq(&self.users_organizations_uuid),
             groups_users::groups_uuid.eq(&self.groups_uuid),
         );
 
-        db_run! { conn:
+        let saved: EmptyResult = db_run! { conn:
             mysql {
                 diesel::insert_into(groups_users::table)
                     .values(values)
@@ -495,7 +592,10 @@ impl GroupUser {
                     .execute(conn)
                     .map_res("Error adding user to group")
             }
-        }
+        };
+        saved?;
+        self.update_user_revision(conn).await;
+        Ok(())
     }
 
     pub async fn find_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> Vec<Self> {
@@ -518,8 +618,18 @@ impl GroupUser {
 
     pub async fn find_by_member(member_uuid: &MembershipId, conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| {
+            // Joined with the groups: MySQL 8 doesn't enforce our foreign keys, so an entry can outlive its group
             groups_users::table
+                .inner_join(
+                    users_organizations::table.on(users_organizations::uuid.eq(groups_users::users_organizations_uuid)),
+                )
+                .inner_join(
+                    groups::table.on(groups::uuid
+                        .eq(groups_users::groups_uuid)
+                        .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
+                )
                 .filter(groups_users::users_organizations_uuid.eq(member_uuid))
+                .select(groups_users::all_columns)
                 .load::<Self>(conn)
                 .expect("Error loading groups for user")
         })
@@ -577,10 +687,7 @@ impl GroupUser {
     }
 
     pub async fn delete_all_by_group(group_uuid: &GroupId, org_uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        let group_users = Self::find_by_group(group_uuid, org_uuid, conn).await;
-        for group_user in group_users {
-            group_user.update_user_revision(conn).await;
-        }
+        Group::update_users_revision([group_uuid], org_uuid, conn).await?;
 
         conn.run(move |conn| {
             diesel::delete(groups_users::table)
