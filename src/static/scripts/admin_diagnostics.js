@@ -437,6 +437,22 @@ function init(dj) {
 
 // onLoad events
 document.addEventListener("DOMContentLoaded", (event) => {
+    const btnSmtp = document.getElementById("check-smtp");
+    if (btnSmtp) {
+        btnSmtp.addEventListener("click", async () => {
+            const result = document.getElementById("smtp-result");
+            btnSmtp.disabled = true;
+            result.textContent = "Checking connection…";
+            const connected = await fetch(`${BASE_URL}/admin/diagnostics/smtp`, {
+                method: "POST",
+                redirect: "error",
+                headers: { "Content-Type": "application/json" }
+            }).then(response => response.ok).catch(() => false);
+            result.textContent = connected ? "SMTP connection succeeded" : "SMTP connection failed";
+            btnSmtp.disabled = false;
+        });
+    }
+
     const diag_json = JSON.parse(document.getElementById("diagnostics_json").textContent);
     init(diag_json);
 

@@ -156,6 +156,13 @@
                         <span class="d-block" title="We have direct internet access, no outgoing proxy configured."><b>No</b></span>
                     {{/unless}}
                     </dd>
+                    {{#if page_data.smtp_enabled}}
+                    <dt class="col-sm-5">SMTP server</dt>
+                    <dd class="col-sm-7">
+                        <button type="button" class="btn btn-sm btn-primary" id="check-smtp">Check connection</button>
+                        <small class="text-body-secondary" role="status" id="smtp-result">No email will be sent.</small>
+                    </dd>
+                    {{/if}}
                     <dt class="col-sm-5">Websocket enabled
                         {{#if page_data.enable_websocket}}
                         <span class="badge bg-success d-none abbr-badge" id="websocket-success" title="Websocket connection is working.">Ok</span>

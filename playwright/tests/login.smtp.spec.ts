@@ -2,6 +2,7 @@ import { test, expect, type TestInfo } from '@playwright/test';
 import { MailDev } from 'maildev';
 
 const utils = require('../global-utils');
+import { login as loginAdmin } from './setups/admin';
 import { createAccount, logUser } from './setups/user';
 import { activateEmail, retrieveEmailCode, disableEmail } from './setups/2fa';
 
@@ -28,6 +29,18 @@ test.afterAll('Teardown', async ({}) => {
     if( mailserver ){
         await mailserver.close();
     }
+});
+
+test('Check the SMTP connection without sending mail', async ({ page }) => {
+    await loginAdmin(test, page);
+    await page.getByRole('link', { name: 'Diagnostics' }).click();
+
+    const messageCount = (await mailserver.getAllEmail()).length;
+    const response = page.waitForResponse('**/admin/diagnostics/smtp');
+    await page.getByRole('button', { name: 'Check connection' }).click();
+    expect((await response).ok()).toBeTruthy();
+    await expect(page.getByText('SMTP connection succeeded')).toBeVisible();
+    expect(await mailserver.getAllEmail()).toHaveLength(messageCount);
 });
 
 test('Account creation', async ({ page }) => {
