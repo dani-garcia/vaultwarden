@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::Hash,
+};
 
 use num_traits::FromPrimitive;
 use rocket::{Route, http::Status, serde::json::Json};
@@ -138,61 +141,89 @@ struct OrganizationUpdateData {
 struct FullCollectionData {
     // Optional on updates only: the clients send none for a former My Items collection, like upstream
     name: Option<String>,
-    groups: Vec<CollectionGroupData>,
-    users: Vec<CollectionMembershipData>,
+    // An update without them keeps the current ones, like upstream
+    groups: Option<Vec<CollectionGroupData>>,
+    users: Option<Vec<CollectionMembershipData>>,
     external_id: Option<String>,
 }
 
-impl FullCollectionData {
-    pub async fn validate(&self, org_id: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        if self.groups.iter().any(|g| g.manage && (g.read_only || g.hide_passwords))
-            || self.users.iter().any(|u| u.manage && (u.read_only || u.hide_passwords))
-        {
-            err!(
-                "The Manage property is mutually exclusive and cannot be true while the ReadOnly or HidePasswords properties are also true."
-            )
-        }
-        let org_groups = Group::find_by_organization(org_id, conn).await;
-        let org_group_ids: HashSet<&GroupId> = org_groups.iter().map(|c| &c.uuid).collect();
-        if let Some(e) = self.groups.iter().find(|g| !org_group_ids.contains(&g.id)) {
-            err!("Invalid group", format!("Group {} does not belong to organization {}!", e.id.escape_debug(), org_id))
-        }
+/// Validates the groups and members that are given access to collections, like upstream's `CollectionAccessValidator`.
+///
+/// Returns the users to store the access for, without those who have access to all collections anyway. They are ordered
+/// by their id: on MariaDB an entry locks the user it refers to, and this is the order in which other requests lock them
+/// to bump their revision.
+async fn validate_collection_access<'a>(
+    groups: &[CollectionGroupData],
+    users: &'a [CollectionMembershipData],
+    org_id: &OrganizationId,
+    conn: &DbConn,
+) -> ApiResult<Vec<(UserId, &'a CollectionMembershipData)>> {
+    check_manage_access(groups)?;
+    check_manage_access(users)?;
+    check_duplicate_access(groups, "group")?;
+    check_duplicate_access(users, "member")?;
 
-        let org_memberships = Membership::find_by_org(org_id, conn).await;
-        let org_membership_ids: HashSet<&MembershipId> = org_memberships.iter().map(|m| &m.uuid).collect();
-        if let Some(e) = self.users.iter().find(|m| !org_membership_ids.contains(&m.id)) {
+    let org_groups = Group::find_by_organization(org_id, conn).await;
+    let org_group_ids: HashSet<&GroupId> = org_groups.iter().map(|c| &c.uuid).collect();
+    if let Some(e) = groups.iter().find(|g| !org_group_ids.contains(&g.id)) {
+        err!("Invalid group", format!("Group {} does not belong to organization {}!", e.id.escape_debug(), org_id))
+    }
+
+    let org_memberships: HashMap<MembershipId, Membership> =
+        Membership::find_by_org(org_id, conn).await.into_iter().map(|m| (m.uuid.clone(), m)).collect();
+    let mut user_access = Vec::with_capacity(users.len());
+    for user in users {
+        let Some(member) = org_memberships.get(&user.id) else {
             err!(
                 "Invalid member",
-                format!("Member {} does not belong to organization {}!", e.id.escape_debug(), org_id)
+                format!("Member {} does not belong to organization {}!", user.id.escape_debug(), org_id)
             )
+        };
+        if !member.access_all {
+            user_access.push((member.user_uuid.clone(), user));
         }
-
-        Ok(())
     }
+    user_access.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+
+    Ok(user_access)
 }
 
+/// Access to a collection, like upstream's `SelectionReadOnlyRequestModel`. The `id` is that of the group or member it's
+/// given to, or of the collection.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CollectionGroupData {
-    #[serde(default)]
-    hide_passwords: bool,
-    id: GroupId,
+struct AccessSelection<T> {
+    id: T,
     #[serde(default)]
     read_only: bool,
+    #[serde(default)]
+    hide_passwords: bool,
     #[serde(default)]
     manage: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CollectionMembershipData {
-    #[serde(default)]
-    hide_passwords: bool,
-    id: MembershipId,
-    #[serde(default)]
-    read_only: bool,
-    #[serde(default)]
-    manage: bool,
+type CollectionData = AccessSelection<CollectionId>;
+type CollectionGroupData = AccessSelection<GroupId>;
+type CollectionMembershipData = AccessSelection<MembershipId>;
+
+/// As in Bitwarden, Manage can't be combined with the other two
+fn check_manage_access<T>(selections: &[AccessSelection<T>]) -> EmptyResult {
+    if selections.iter().any(|s| s.manage && (s.read_only || s.hide_passwords)) {
+        err!(
+            "The Manage property is mutually exclusive and cannot be true while the ReadOnly or HidePasswords properties are also true."
+        )
+    }
+    Ok(())
+}
+
+/// Bitwarden can't store the same id twice either. This also bounds what a request writes in its transaction, during
+/// which nothing else can write on SQLite.
+fn check_duplicate_access<T: Eq + Hash>(selections: &[AccessSelection<T>], name: &str) -> EmptyResult {
+    let mut seen = HashSet::with_capacity(selections.len());
+    if selections.iter().any(|s| !seen.insert(&s.id)) {
+        err!(format!("Duplicate {name}"))
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -561,7 +592,6 @@ async fn post_organization_collections(
         err!("Organization not found", "Organization id's do not match");
     }
     let data: FullCollectionData = data.into_inner();
-    data.validate(&org_id, &conn).await?;
 
     // Below Manager only the Custom permission creates collections, managing one doesn't
     if (headers.membership.atype == MembershipType::Manager && !headers.membership.access_all)
@@ -574,38 +604,42 @@ async fn post_organization_collections(
     let Some(name) = data.name else {
         err!("The Name field is required.")
     };
+    let groups = data.groups.unwrap_or_default();
+    let users = data.users.unwrap_or_default();
     let collection = Collection::new(org_id.clone(), name, data.external_id);
+
     conn.transaction(async || {
+        Organization::lock(&org_id, &conn).await?;
+        let user_access = validate_collection_access(&groups, &users, &org_id, &conn).await?;
+
         collection.save(&conn).await?;
-        for group in data.groups {
+
+        for group in &groups {
             CollectionGroup::new(
                 collection.uuid.clone(),
-                group.id,
+                group.id.clone(),
                 group.read_only,
                 group.hide_passwords,
                 group.manage,
             )
-            .save(&org_id, &conn)
+            .save(&conn)
             .await?;
         }
-        for user in data.users {
-            let Some(member) = Membership::find_by_uuid_and_org(&user.id, &org_id, &conn).await else {
-                err!("User is not part of organization")
-            };
-            if !member.access_all {
-                CollectionUser::save(
-                    &member.user_uuid,
-                    &collection.uuid,
-                    user.read_only,
-                    user.hide_passwords,
-                    user.manage,
-                    &conn,
-                )
-                .await?;
-            }
+
+        for (user_id, access) in user_access {
+            CollectionUser::save(
+                &user_id,
+                &collection.uuid,
+                access.read_only,
+                access.hide_passwords,
+                access.manage,
+                &conn,
+            )
+            .await?;
         }
-        Group::bump_org_user_revisions(&org_id, &conn).await?;
-        Ok(())
+
+        // Upstream has every member sync a new collection
+        Group::bump_org_user_revisions(&org_id, &conn).await
     })
     .await?;
 
@@ -627,8 +661,8 @@ async fn post_organization_collections(
 #[serde(rename_all = "camelCase")]
 struct BulkCollectionAccessData {
     collection_ids: Vec<CollectionId>,
-    groups: Vec<CollectionGroupData>,
-    users: Vec<CollectionMembershipData>,
+    groups: Option<Vec<CollectionGroupData>>,
+    users: Option<Vec<CollectionMembershipData>>,
 }
 
 #[post("/organizations/<org_id>/collections/bulk-access", data = "<data>", rank = 1)]
@@ -680,62 +714,40 @@ async fn post_bulk_access_collections(
         err!("You cannot add access to collections with the type as DefaultUserCollection.")
     }
 
-    if data.groups.iter().any(|g| g.manage && (g.read_only || g.hide_passwords))
-        || data.users.iter().any(|u| u.manage && (u.read_only || u.hide_passwords))
-    {
-        err!(
-            "The Manage property is mutually exclusive and cannot be true while the ReadOnly or HidePasswords properties are also true."
-        )
-    }
-
-    let org_groups = Group::find_by_organization(&org_id, &conn).await;
-    let org_group_ids: HashSet<&GroupId> = org_groups.iter().map(|g| &g.uuid).collect();
-    if let Some(g) = data.groups.iter().find(|g| !org_group_ids.contains(&g.id)) {
-        err!("Invalid group", format!("Group {} does not belong to organization {}!", g.id.escape_debug(), org_id))
-    }
-
-    let mut members = Vec::with_capacity(data.users.len());
-    for user in &data.users {
-        let Some(member) = Membership::find_by_uuid_and_org(&user.id, &org_id, &conn).await else {
-            err!("User is not part of organization")
-        };
-        members.push(member);
-    }
-
-    let affected_group_ids: HashSet<GroupId> = data.groups.iter().map(|group| group.id.clone()).collect();
+    let groups = data.groups.unwrap_or_default();
+    let users = data.users.unwrap_or_default();
 
     conn.transaction(async || {
-        // Keep collection updates first, then lock groups before changing CollectionGroup rows.
-        for collection in &collections {
-            collection.save(&conn).await?;
-        }
-        Group::try_update_revisions(&org_id, &affected_group_ids, &conn).await?;
+        Organization::lock(&org_id, &conn).await?;
+        let user_access = validate_collection_access(&groups, &users, &org_id, &conn).await?;
+
+        let group_ids = groups.iter().map(|group| &group.id);
+        Group::update_revisions(group_ids.clone(), &org_id, &conn).await?;
+        Group::update_users_revision(group_ids, &org_id, &conn).await?;
 
         for collection in &collections {
-            let col_id = collection.uuid.clone();
-            for group in &data.groups {
+            // Only the access changes. Saving the collection could undo a change made since it was loaded above.
+            collection.update_users_revision(&conn).await;
+
+            for group in &groups {
                 CollectionGroup::new(
-                    col_id.clone(),
+                    collection.uuid.clone(),
                     group.id.clone(),
                     group.read_only,
                     group.hide_passwords,
                     group.manage,
                 )
-                .save(&org_id, &conn)
+                .save(&conn)
                 .await?;
             }
 
-            for (user, member) in data.users.iter().zip(&members) {
-                if member.access_all {
-                    continue;
-                }
-
+            for (user_id, access) in &user_access {
                 CollectionUser::save(
-                    &member.user_uuid,
-                    &col_id,
-                    user.read_only,
-                    user.hide_passwords,
-                    user.manage,
+                    user_id,
+                    &collection.uuid,
+                    access.read_only,
+                    access.hide_passwords,
+                    access.manage,
                     &conn,
                 )
                 .await?;
@@ -773,7 +785,6 @@ async fn put_organization_collection_update(
         err!("Organization not found", "Organization id's do not match");
     }
     let data: FullCollectionData = data.into_inner();
-    data.validate(&org_id, &conn).await?;
 
     if Organization::find_by_uuid(&org_id, &conn).await.is_none() {
         err!("Can't find organization details")
@@ -795,41 +806,51 @@ async fn put_organization_collection_update(
     }
     collection.external_id = data.external_id.filter(|e| !e.trim().is_empty());
 
-    let requested_group_ids: HashSet<GroupId> = data.groups.iter().map(|group| group.id.clone()).collect();
-
     // In one transaction, since the access is removed and added again row by row: a failure must not leave it half
     // replaced. Like upstream, the update is only logged once it is stored.
     conn.transaction(async || {
-        collection.save(&conn).await?;
-        let affected_group_ids: HashSet<GroupId> = CollectionGroup::find_by_collection(&col_id, &conn)
-            .await
-            .into_iter()
-            .map(|entry| entry.groups_uuid)
-            .chain(requested_group_ids)
-            .collect();
-        // Bitwarden bumps old and new groups before replacing CollectionGroup rows.
-        Group::try_update_revisions(&org_id, &affected_group_ids, &conn).await?;
-        CollectionGroup::delete_all_by_collection(&col_id, &org_id, &conn).await?;
+        Organization::lock(&org_id, &conn).await?;
+        let user_access = validate_collection_access(
+            data.groups.as_deref().unwrap_or_default(),
+            data.users.as_deref().unwrap_or_default(),
+            &org_id,
+            &conn,
+        )
+        .await?;
 
-        for group in data.groups {
-            CollectionGroup::new(col_id.clone(), group.id, group.read_only, group.hide_passwords, group.manage)
-                .save(&org_id, &conn)
+        collection.save(&conn).await?;
+
+        // `save()` only bumps the members assigned directly, but the ones of its groups sync the collection too
+        let current_groups: Vec<GroupId> =
+            CollectionGroup::find_by_collection(&col_id, &conn).await.into_iter().map(|cg| cg.groups_uuid).collect();
+        let changed_groups = current_groups.iter().chain(data.groups.iter().flatten().map(|group| &group.id));
+        Group::update_users_revision(changed_groups.clone(), &org_id, &conn).await?;
+
+        if let Some(groups) = &data.groups {
+            // Upstream bumps the groups that lose the collection as well
+            Group::update_revisions(changed_groups, &org_id, &conn).await?;
+            CollectionGroup::delete_all_by_collection(&col_id, &org_id, &conn).await?;
+
+            for group in groups {
+                CollectionGroup::new(
+                    col_id.clone(),
+                    group.id.clone(),
+                    group.read_only,
+                    group.hide_passwords,
+                    group.manage,
+                )
+                .save(&conn)
                 .await?;
+            }
         }
 
-        CollectionUser::delete_all_by_collection(&col_id, &conn).await?;
+        if data.users.is_some() {
+            CollectionUser::delete_all_by_collection(&col_id, &conn).await?;
 
-        for user in data.users {
-            let Some(member) = Membership::find_by_uuid_and_org(&user.id, &org_id, &conn).await else {
-                err!("User is not part of organization")
-            };
-
-            if member.access_all {
-                continue;
+            for (user_id, access) in user_access {
+                CollectionUser::save(&user_id, &col_id, access.read_only, access.hide_passwords, access.manage, &conn)
+                    .await?;
             }
-
-            CollectionUser::save(&member.user_uuid, &col_id, user.read_only, user.hide_passwords, user.manage, &conn)
-                .await?;
         }
         Ok(())
     })
@@ -1233,8 +1254,7 @@ async fn post_org_keys(
 #[serde(rename_all = "camelCase")]
 struct InviteData {
     emails: Vec<String>,
-    #[serde(default)]
-    groups: Vec<GroupId>,
+    groups: Option<Vec<GroupId>>,
     r#type: NumberOrString,
     #[serde(default)]
     collections: Vec<CollectionData>,
@@ -1327,9 +1347,10 @@ async fn check_member_grants(
                     out.push(col);
                 }
             } else {
-                err!(
-                    "Invalid collection",
-                    format!("Collection {} does not belong to organization {}!", col.id.escape_debug(), org_id)
+                err_code!(
+                    "Resource not found.",
+                    format!("Collection {} does not belong to organization {}!", col.id.escape_debug(), org_id),
+                    Status::NotFound.code
                 );
             }
         }
@@ -1342,18 +1363,19 @@ async fn check_member_grants(
 
         for group_id in groups {
             if !org_groups.contains(group_id) {
-                err!(
-                    "Invalid group",
-                    format!("Group {} does not belong to organization {}!", group_id.escape_debug(), org_id)
+                err_code!(
+                    "Resource not found.",
+                    format!("Group {} does not belong to organization {}!", group_id.escape_debug(), org_id),
+                    Status::NotFound.code
                 )
             }
         }
     }
 
-    if posted_collections.iter().any(|c| c.manage && (c.read_only || c.hide_passwords)) {
-        err!(
-            "The Manage property is mutually exclusive and cannot be true while the ReadOnly or HidePasswords properties are also true."
-        )
+    check_duplicate_access(&posted_collections, "collection")?;
+    // Upstream doesn't check this when inviting
+    if !is_invite {
+        check_manage_access(&posted_collections)?;
     }
 
     Ok((new_type, access_all, custom_permissions, posted_collections))
@@ -1370,6 +1392,7 @@ async fn send_invite(
         err!("Organization not found", "Organization id's do not match");
     }
     let data: InviteData = data.into_inner();
+    let groups: HashSet<GroupId> = data.groups.unwrap_or_default().into_iter().collect();
 
     let (new_type, access_all, custom_permissions, posted_collections) = check_member_grants(
         &headers,
@@ -1377,7 +1400,7 @@ async fn send_invite(
         data.r#type.into_string(),
         data.permissions,
         data.collections,
-        data.groups.iter().collect(),
+        groups.iter().collect(),
         &conn,
     )
     .await?;
@@ -1432,6 +1455,9 @@ async fn send_invite(
         // The membership and the access it was invited with are saved together, before the invitation mail, like
         // upstream: a failure must not leave the member with part of their collections and groups
         conn.transaction(async || {
+            Organization::lock(&org_id, &conn).await?;
+            Group::update_revisions(&groups, &org_id, &conn).await?;
+
             new_member.save(&conn).await?;
             if !access_all {
                 for col in &posted_collections {
@@ -1439,7 +1465,7 @@ async fn send_invite(
                         .await?;
                 }
             }
-            for group_id in &data.groups {
+            for group_id in &groups {
                 GroupUser::new(group_id.clone(), new_member.uuid.clone()).save(&conn).await?;
             }
             Ok(())
@@ -1472,32 +1498,6 @@ async fn send_invite(
                 err!(format!("Error sending invite: {e:?} "));
             }
         }
-
-        let mut invited_groups: Vec<GroupId> =
-            data.groups.iter().cloned().collect::<HashSet<_>>().into_iter().collect();
-        invited_groups.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
-        conn.transaction(async || {
-            // Lock groups in the same order as group updates before writing memberships.
-            for group_id in &invited_groups {
-                if Group::find_by_uuid_and_org_for_update(group_id, &org_id, &conn).await?.is_none() {
-                    err_code!("Group not found", Status::NotFound.code)
-                }
-                Group::try_update_revision(group_id, &conn).await?;
-            }
-
-            if !access_all {
-                for col in &posted_collections {
-                    CollectionUser::save(&user.uuid, &col.id, col.read_only, col.hide_passwords, col.manage, &conn)
-                        .await?;
-                }
-            }
-
-            for group_id in &invited_groups {
-                GroupUser::new(group_id.clone(), new_member.uuid.clone()).save(&conn).await?;
-            }
-            Ok(())
-        })
-        .await?;
 
         log_event(
             EventType::OrganizationUserInvited,
@@ -1902,8 +1902,8 @@ struct EditUserData {
     r#type: NumberOrString,
     #[serde(default)]
     collections: Vec<CollectionData>,
-    #[serde(default)]
-    groups: Vec<GroupId>,
+    // Without them the member keeps their groups, like upstream
+    groups: Option<Vec<GroupId>>,
     #[serde(default)]
     permissions: HashMap<String, Value>,
     default_user_collection_name: Option<String>,
@@ -1930,13 +1930,14 @@ async fn edit_member(
     // The current role must be one the caller may manage
     check_role_manageable(headers.membership_type, member_to_edit.atype)?;
 
+    let groups: Option<HashSet<GroupId>> = data.groups.map(|groups| groups.into_iter().collect());
     let (new_type, access_all, custom_permissions, posted_collections) = check_member_grants(
         &headers,
         Some(&member_to_edit),
         data.r#type.into_string(),
         data.permissions,
         data.collections,
-        data.groups.iter().collect(),
+        groups.iter().flatten().collect(),
         &conn,
     )
     .await?;
@@ -1956,17 +1957,10 @@ async fn edit_member(
     // In one transaction, since the access is removed and added again row by row: a failure must not leave the member
     // half updated. Like upstream, the update is only logged once it is stored.
     conn.transaction(async || {
+        Organization::lock(&org_id, &conn).await?;
+
         // Delete all the odd collections, but keep the member's My Items
         CollectionUser::delete_all_but_my_items_by_user_and_org(&member_to_edit.user_uuid, &org_id, &conn).await?;
-
-        let affected_groups: HashSet<GroupId> = GroupUser::find_by_member(&member_to_edit.uuid, &conn)
-            .await
-            .into_iter()
-            .map(|entry| entry.groups_uuid)
-            .chain(data.groups.iter().cloned())
-            .collect();
-        // Match GroupUser_UpdateGroups: acquire the group rows before changing membership rows.
-        Group::try_update_revisions(&org_id, &affected_groups, &conn).await?;
 
         // If no accessAll, add the collections received
         if !member_to_edit.access_all {
@@ -1983,15 +1977,17 @@ async fn edit_member(
             }
         }
 
-        GroupUser::delete_all_by_member(&member_to_edit.uuid, &conn).await?;
+        if let Some(groups) = groups {
+            // Upstream bumps the groups the member leaves as well
+            let current_groups = GroupUser::find_by_member(&member_to_edit.uuid, &conn).await;
+            let current_groups = current_groups.iter().map(|entry| &entry.groups_uuid);
+            Group::update_revisions(current_groups.chain(&groups), &org_id, &conn).await?;
+            GroupUser::delete_all_by_member(&member_to_edit.uuid, &conn).await?;
 
-        let mut inserted_groups = HashSet::new();
-        for group_id in data.groups {
-            if !inserted_groups.insert(group_id.clone()) {
-                continue;
+            for group_id in groups {
+                let group_entry = GroupUser::new(group_id, member_to_edit.uuid.clone());
+                group_entry.save(&conn).await?;
             }
-            let group_entry = GroupUser::new(group_id, member_to_edit.uuid.clone());
-            group_entry.save(&conn).await?;
         }
 
         member_to_edit.save(&conn).await
@@ -3368,6 +3364,7 @@ struct GroupRequest {
     name: Option<String>,
     access_all: Option<bool>,
     external_id: Option<String>,
+    // An update without them keeps the current ones, like upstream
     collections: Option<Vec<CollectionData>>,
     users: Option<Vec<MembershipId>>,
 }
@@ -3393,21 +3390,29 @@ impl GroupRequest {
         group
     }
 
-    /// Validate if all the collections and members belong to the provided organization
-    pub async fn validate(&self, org_id: &OrganizationId, conn: &DbConn) -> EmptyResult {
-        if self.name.as_deref().is_none_or(|name| name.trim().is_empty()) {
+    /// Upstream refuses an invalid name before it looks at anything else
+    fn check_name(&self) -> EmptyResult {
+        let name = self.name.as_deref().unwrap_or_default();
+        if name.trim().is_empty() {
             err!("The Name field is required.")
         }
-        if self.name.as_ref().is_some_and(|name| name.encode_utf16().count() > 100) {
+        // Counted in UTF-16 code units, like upstream
+        if name.encode_utf16().count() > 100 {
             err!("The field Name must be a string with a maximum length of 100.")
         }
+        Ok(())
+    }
+
+    /// Validate if all the collections and members belong to the provided organization
+    pub async fn validate(&self, org_id: &OrganizationId, conn: &DbConn) -> EmptyResult {
         if let Some(collections) = &self.collections {
             let org_collections = Collection::find_by_organization(org_id, conn).await;
             let org_collection_ids: HashSet<&CollectionId> = org_collections.iter().map(|c| &c.uuid).collect();
             if let Some(e) = collections.iter().find(|c| !org_collection_ids.contains(&c.id)) {
-                err!(
-                    "Invalid collection",
-                    format!("Collection {} does not belong to organization {}!", e.id.escape_debug(), org_id)
+                err_code!(
+                    "Resource not found.",
+                    format!("Collection {} does not belong to organization {}!", e.id.escape_debug(), org_id),
+                    Status::NotFound.code
                 )
             }
             if org_collections
@@ -3416,43 +3421,24 @@ impl GroupRequest {
             {
                 err!("You cannot modify group access for collections with the type as DefaultUserCollection.")
             }
-
-            if collections.iter().any(|c| c.manage && (c.read_only || c.hide_passwords)) {
-                err!(
-                    "The Manage property is mutually exclusive and cannot be true while the ReadOnly or HidePasswords properties are also true."
-                )
-            }
-            let mut seen = HashSet::new();
-            if collections.iter().any(|collection| !seen.insert(&collection.id)) {
-                err!("Duplicate collection")
-            }
+            check_manage_access(collections)?;
+            check_duplicate_access(collections, "collection")?;
         }
 
         if let Some(users) = &self.users {
             let org_memberships = Membership::find_by_org(org_id, conn).await;
             let org_membership_ids: HashSet<&MembershipId> = org_memberships.iter().map(|m| &m.uuid).collect();
             if let Some(e) = users.iter().find(|m| !org_membership_ids.contains(m)) {
-                err!(
-                    "Invalid member",
-                    format!("Member {} does not belong to organization {}!", e.escape_debug(), org_id)
+                err_code!(
+                    "Resource not found.",
+                    format!("Member {} does not belong to organization {}!", e.escape_debug(), org_id),
+                    Status::NotFound.code
                 )
             }
         }
 
         Ok(())
     }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CollectionData {
-    id: CollectionId,
-    #[serde(default)]
-    read_only: bool,
-    #[serde(default)]
-    hide_passwords: bool,
-    #[serde(default)]
-    manage: bool,
 }
 
 impl CollectionData {
@@ -3513,64 +3499,68 @@ async fn add_update_group(
     headers: &ManageGroupsHeaders,
     conn: &DbConn,
 ) -> JsonResult {
+    group_request.check_name()?;
+
     // In one transaction, since the access is removed and added again row by row: a failure must not leave the group
     // half replaced. Like upstream, the changes are only logged once they are stored.
-    if group_id.is_none() {
-        group_request.validate(&org_id, conn).await?;
-    }
-    let is_update = group_id.is_some();
     let (group, changed_members) = conn
         .transaction(async || {
-            let (mut group, access_all_changed) = if let Some(group_id) = &group_id {
-                let Some(original) = Group::find_by_uuid_and_org_for_update(group_id, &org_id, conn).await? else {
-                    err_code!("Group not found", Status::NotFound.code)
+            Organization::lock(&org_id, conn).await?;
+
+            let mut access_changed = group_request.collections.is_some() || group_request.users.is_some();
+            let mut group = if let Some(group_id) = &group_id {
+                let Some(group) = Group::find_by_uuid_and_org(group_id, &org_id, conn).await else {
+                    err_code!(
+                        "Resource not found.",
+                        "Group uuid is invalid or does not belong to the organization",
+                        Status::NotFound.code
+                    )
                 };
-                group_request.validate(&org_id, conn).await?;
-                let old_access_all = original.access_all;
-                let group = group_request.update_group(original);
-                let changed = group.access_all != old_access_all;
-                (group, changed)
+                let access_all = group.access_all;
+                let group = group_request.update_group(group);
+                access_changed |= group.access_all != access_all;
+                group
             } else {
-                (group_request.to_group(&org_id), false)
+                group_request.to_group(&org_id)
             };
-            let requested_members: Option<HashSet<MembershipId>> =
-                group_request.users.map(|ids| ids.into_iter().collect());
-            let update_access =
-                group_request.collections.is_some() || requested_members.is_some() || access_all_changed;
+            group_request.validate(&org_id, conn).await?;
+
             group.save(conn).await?;
-            let (removed_members, added_members) = if let Some(requested_members) = &requested_members {
-                let original_members: HashSet<MembershipId> = GroupUser::find_by_group(&group.uuid, &org_id, conn)
-                    .await
-                    .into_iter()
-                    .map(|u| u.users_organizations_uuid)
-                    .collect();
-                (
-                    original_members.difference(requested_members).cloned().collect::<Vec<_>>(),
-                    requested_members.difference(&original_members).cloned().collect::<Vec<_>>(),
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
 
             if let Some(collections) = group_request.collections {
                 CollectionGroup::delete_all_by_group(&group.uuid, &org_id, conn).await?;
+
                 for col_selection in collections {
                     let collection_group = col_selection.to_collection_group(group.uuid.clone());
-                    collection_group.save(&org_id, conn).await?;
+                    collection_group.save(conn).await?;
                 }
             }
 
-            for assigned_member in &removed_members {
-                GroupUser::delete_without_group_revision(&group.uuid, assigned_member, conn).await?;
+            // Like upstream, only the members that are added or removed are written, and logged below
+            let mut changed_members = Vec::new();
+            if let Some(users) = group_request.users {
+                let requested: HashSet<MembershipId> = users.into_iter().collect();
+                let current: HashSet<MembershipId> = GroupUser::find_by_group(&group.uuid, &org_id, conn)
+                    .await
+                    .into_iter()
+                    .map(|entry| entry.users_organizations_uuid)
+                    .collect();
+
+                changed_members.extend(current.difference(&requested).cloned());
+                GroupUser::delete_by_group_and_members(&group.uuid, &changed_members, conn).await?;
+
+                for assigned_member in requested.difference(&current) {
+                    let user_entry = GroupUser::new(group.uuid.clone(), assigned_member.clone());
+                    user_entry.save(conn).await?;
+                    changed_members.push(assigned_member.clone());
+                }
             }
-            for assigned_member in &added_members {
-                let user_entry = GroupUser::new(group.uuid.clone(), assigned_member.clone());
-                user_entry.save(conn).await?;
-            }
-            if update_access {
+
+            // This covers the members of the group before and after
+            if access_changed {
                 Group::bump_org_user_revisions(&org_id, conn).await?;
             }
-            Ok((group, removed_members.into_iter().chain(added_members).collect::<Vec<_>>()))
+            Ok((group, changed_members))
         })
         .await?;
 
@@ -3588,7 +3578,7 @@ async fn add_update_group(
     }
 
     log_event(
-        if is_update {
+        if group_id.is_some() {
             EventType::GroupUpdated
         } else {
             EventType::GroupCreated
@@ -3626,7 +3616,11 @@ async fn get_group_details(
     }
 
     let Some(group) = Group::find_by_uuid_and_org(&group_id, &org_id, &conn).await else {
-        err!("Group not found", "Group uuid is invalid or does not belong to the organization")
+        err_code!(
+            "Resource not found.",
+            "Group uuid is invalid or does not belong to the organization",
+            Status::NotFound.code
+        )
     };
 
     Ok(Json(group.to_json_details(&conn).await))
@@ -3655,17 +3649,25 @@ async fn delete_group_impl(
         err!("Group support is disabled");
     }
 
-    conn.transaction(async || {
-        let Some(group) = Group::find_by_uuid_and_org_for_update(group_id, org_id, conn).await? else {
-            err_code!("Group not found", Status::NotFound.code)
-        };
-        group.delete(org_id, conn).await?;
-        Group::bump_org_user_revisions(org_id, conn).await
-    })
-    .await?;
+    let group = conn
+        .transaction(async || {
+            Organization::lock(org_id, conn).await?;
+            let Some(group) = Group::find_by_uuid_and_org(group_id, org_id, conn).await else {
+                err_code!(
+                    "Resource not found.",
+                    "Group uuid is invalid or does not belong to the organization",
+                    Status::NotFound.code
+                )
+            };
+            group.delete(org_id, conn).await?;
+            Group::bump_org_user_revisions(org_id, conn).await?;
+            Ok(group)
+        })
+        .await?;
+
     log_event(
         EventType::GroupDeleted,
-        group_id,
+        &group.uuid,
         org_id,
         &headers.user.uuid,
         headers.device.atype,
@@ -3696,33 +3698,32 @@ async fn bulk_delete_groups(
         err!("The Ids field is required.")
     };
 
-    let requested: Vec<GroupId> = ids.into_iter().collect::<HashSet<_>>().into_iter().collect();
-    let mut groups = Group::find_by_uuids(&requested, &conn).await;
-    if groups.iter().any(|group| group.organizations_uuid != org_id) {
-        err_code!("Group not found", Status::NotFound.code)
-    }
-    groups.sort_unstable_by(|a, b| a.uuid.cmp(&b.uuid));
+    let ids: Vec<GroupId> = ids.into_iter().collect::<HashSet<_>>().into_iter().collect();
 
     let deleted = conn
         .transaction(async || {
-            let mut deleted = Vec::new();
-            for group in &groups {
-                if let Some(group) = Group::find_by_uuid_and_org_for_update(&group.uuid, &org_id, &conn).await? {
-                    group.delete(&org_id, &conn).await?;
-                    deleted.push(group.uuid);
-                }
+            Organization::lock(&org_id, &conn).await?;
+
+            // Like upstream, unknown ids are ignored, but one of another organization refuses them all
+            let groups = Group::find_by_uuids(&ids, &conn).await;
+            if groups.iter().any(|group| group.organizations_uuid != org_id) {
+                err_code!("Resource not found.", "A group does not belong to the organization", Status::NotFound.code)
             }
-            if !deleted.is_empty() {
+
+            for group in &groups {
+                group.delete(&org_id, &conn).await?;
+            }
+            if !groups.is_empty() {
                 Group::bump_org_user_revisions(&org_id, &conn).await?;
             }
-            Ok(deleted)
+            Ok(groups)
         })
         .await?;
 
-    for group_id in deleted {
+    for group in deleted {
         log_event(
             EventType::GroupDeleted,
-            &group_id,
+            &group.uuid,
             &org_id,
             &headers.user.uuid,
             headers.device.atype,
@@ -3748,19 +3749,28 @@ async fn delete_group_user(
     if !CONFIG.org_groups_enabled() {
         err!("Group support is disabled");
     }
-    conn.transaction(async || {
-        let Some(group) = Group::find_by_uuid_and_org_for_update(&group_id, &org_id, &conn).await? else {
-            err_code!("Group not found", Status::NotFound.code)
-        };
-        if Membership::find_by_uuid_and_org(&member_id, &org_id, &conn).await.is_none() {
-            err_code!("Member not found", Status::NotFound.code)
-        }
-        GroupUser::delete(&group.uuid, &member_id, &conn).await
-    })
-    .await?;
+
+    // Like upstream, the group and the member are bumped, and the event logged, even if the member wasn't in the group
+    let member = conn
+        .transaction(async || {
+            Organization::lock(&org_id, &conn).await?;
+            let Some(member) = Membership::find_by_uuid_and_org(&member_id, &org_id, &conn).await else {
+                err_code!(
+                    "Resource not found.",
+                    "Member uuid is invalid or does not belong to the organization",
+                    Status::NotFound.code
+                )
+            };
+            Group::update_revisions([&group_id], &org_id, &conn).await?;
+            GroupUser::delete_by_group_and_members(&group_id, std::slice::from_ref(&member.uuid), &conn).await?;
+            User::try_update_uuid_revision(&member.user_uuid, &conn).await?;
+            Ok(member)
+        })
+        .await?;
+
     log_event(
         EventType::OrganizationUserUpdatedGroups,
-        &member_id,
+        &member.uuid,
         &org_id,
         &headers.user.uuid,
         headers.device.atype,
@@ -3768,6 +3778,7 @@ async fn delete_group_user(
         &conn,
     )
     .await;
+
     Ok(())
 }
 
@@ -3786,7 +3797,11 @@ async fn get_group(
     }
 
     let Some(group) = Group::find_by_uuid_and_org(&group_id, &org_id, &conn).await else {
-        err!("Group not found", "Group uuid is invalid or does not belong to the organization")
+        err_code!(
+            "Resource not found.",
+            "Group uuid is invalid or does not belong to the organization",
+            Status::NotFound.code
+        )
     };
 
     Ok(Json(group.to_json()))
@@ -3807,7 +3822,11 @@ async fn get_group_members(
     }
 
     if Group::find_by_uuid_and_org(&group_id, &org_id, &conn).await.is_none() {
-        err!("Group could not be found!", "Group uuid is invalid or does not belong to the organization")
+        err_code!(
+            "Resource not found.",
+            "Group uuid is invalid or does not belong to the organization",
+            Status::NotFound.code
+        )
     }
 
     let group_members: Vec<MembershipId> = GroupUser::find_by_group(&group_id, &org_id, &conn)

@@ -792,6 +792,28 @@ impl Organization {
         conn.run(move |conn| organizations::table.filter(organizations::uuid.eq(uuid)).first::<Self>(conn).ok()).await
     }
 
+    /// Lets only one transaction at a time change who can access what in an organization: this waits for the other ones
+    /// that called it for the same organization to end. Call it first in the transaction. The requests changing groups,
+    /// collections and members write the rows they share in different orders and would deadlock otherwise, and what one
+    /// of them reads after this, such as whether a group still exists, stays true until it ends.
+    pub async fn lock(uuid: &OrganizationId, conn: &DbConn) -> EmptyResult {
+        let organization = organizations::table.filter(organizations::uuid.eq(uuid)).select(organizations::uuid);
+        let locked = db_run! { conn:
+            mysql {
+                organization.for_update().first::<OrganizationId>(conn)
+            }
+            postgresql {
+                // Unlike `FOR UPDATE`, this doesn't block new rows that refer to the organization, such as ciphers
+                organization.for_no_key_update().first::<OrganizationId>(conn)
+            }
+            sqlite {
+                // No row locks: `DbConn::transaction()` holds the write lock of the whole database
+                organization.first::<OrganizationId>(conn)
+            }
+        };
+        locked.map(|_| ()).map_res("Error locking organization")
+    }
+
     /// Records the organization key id, only while none is recorded. Returns whether it did.
     pub async fn set_key_id_if_absent(uuid: &OrganizationId, key_id: &KeyId, conn: &DbConn) -> Result<bool, Error> {
         conn.run(move |conn| {
