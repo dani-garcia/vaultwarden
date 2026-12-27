@@ -83,6 +83,26 @@ impl Archive {
         .await
     }
 
+    // Delete all archive entries associated with the specified cipher.
+    pub async fn delete_all_by_cipher(cipher_uuid: &CipherId, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::delete(archives::table.filter(archives::cipher_uuid.eq(cipher_uuid)))
+                .execute(conn)
+                .map_res("Error removing archives by cipher")
+        })
+        .await
+    }
+
+    // Delete all archive entries associated with the specified user.
+    pub async fn delete_all_by_user(user_uuid: &UserId, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::delete(archives::table.filter(archives::user_uuid.eq(user_uuid)))
+                .execute(conn)
+                .map_res("Error removing archives by user")
+        })
+        .await
+    }
+
     /// Return a vec with (cipher_uuid, archived_at)
     /// This is used during a full sync so we only need one query for all archive matches
     pub async fn find_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<(CipherId, NaiveDateTime)> {

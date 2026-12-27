@@ -298,6 +298,8 @@ impl Send {
             operator.delete_with(&format!("{}/", self.uuid)).recursive(true).await.ok();
         }
 
+        SendOTP::delete_all_by_send(&self.uuid, conn).await?;
+
         conn.run(move |conn| {
             diesel::delete(sends::table.filter(sends::uuid.eq(&self.uuid))).execute(conn).map_res("Error deleting send")
         })
@@ -479,6 +481,15 @@ impl SendOTP {
         .await
     }
 
+    pub async fn delete_all_by_send(send_uuid: &SendId, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::delete(sends_otp::table.filter(sends_otp::send_uuid.eq(send_uuid)))
+                .execute(conn)
+                .map_res("Error deleting send_otp by send")
+        })
+        .await
+    }
+
     pub async fn find_with_send(uuid: &SendId, email: Option<&String>, conn: &DbConn) -> Option<(Send, Option<Self>)> {
         if let Some(mail) = email.map(|e| e.to_lowercase()) {
             conn.run(move |conn| {
@@ -507,5 +518,55 @@ impl SendOTP {
         } else {
             err!("Failed to get DB connection while purging expired sends_otp")
         }
+    }
+}
+
+#[cfg(all(test, sqlite))]
+mod tests {
+    use super::*;
+    use crate::db::test_db;
+    use diesel::connection::SimpleConnection;
+
+    #[test]
+    fn deleting_send_removes_send_otp_rows() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            // Bundled libsqlite3-sys compiles with SQLITE_DEFAULT_FOREIGN_KEYS=1, while system
+            // SQLite (`sqlite_system`) defaults to OFF; test without relying on ON DELETE CASCADE.
+            conn.run(|c| c.batch_execute("PRAGMA foreign_keys = OFF")).await.unwrap();
+
+            let mut user = User::new("send-otp@example.com", None);
+            user.save(&conn).await.unwrap();
+
+            let mut send = Send::new(
+                SendType::Text,
+                SendAuthType::Email,
+                user.uuid.clone(),
+                "2.name".into(),
+                None,
+                r#"{"text":"2.text"}"#.into(),
+                "2.key".into(),
+                None,
+                Some("recipient@example.com".into()),
+                None,
+                Utc::now().naive_utc() + TimeDelta::days(1),
+                false,
+                false,
+            );
+            send.save(&conn).await.unwrap();
+
+            let otp = SendOTP::new(send.uuid.clone(), "recipient@example.com", "123456".into());
+            otp.save(&conn).await.unwrap();
+
+            send.delete(&conn).await.unwrap();
+
+            let send_uuid = send.uuid.clone();
+            let remaining = conn
+                .run(move |conn| {
+                    sends_otp::table.filter(sends_otp::send_uuid.eq(&send_uuid)).count().first::<i64>(conn).unwrap()
+                })
+                .await;
+            assert_eq!(remaining, 0);
+        });
     }
 }
