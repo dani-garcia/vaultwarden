@@ -1301,10 +1301,7 @@ async fn update_collections_by_scope(
             };
             // Like upstream's `SaveCollectionsAsync`, on both routes: another member's personal cipher, one that is
             // only in their My Items collection, may not be shared, even by an admin
-            if CollectionCipher::find_my_items_owners_if_only(&cipher.uuid, &conn)
-                .await
-                .is_some_and(|owners| owners.iter().any(|owner| owner != &headers.user.uuid))
-            {
+            if cipher.is_personal_to_another_member(&headers.user.uuid, &conn).await {
                 err_code!("Resource not found", "Cannot share another member's My Items", Status::NotFound.code)
             }
             let posted = HashSet::<CollectionId>::from_iter(data.collection_ids);
@@ -2624,6 +2621,26 @@ struct CipherIdsData {
     ids: HashSet<CipherId>,
 }
 
+/// Like upstream, the administrative routes delete or restore all the ciphers or none
+async fn check_multiple_ciphers(
+    ids: &HashSet<CipherId>,
+    headers: &Headers,
+    scope: CipherAccessScope,
+    conn: &DbConn,
+) -> EmptyResult {
+    if scope == CipherAccessScope::OrganizationAdmin {
+        for id in ids {
+            let Some(cipher) = Cipher::find_by_uuid(id, conn).await else {
+                err!("Cipher doesn't exist")
+            };
+            if !cipher.is_deletable_by_user(&headers.user.uuid, scope, conn).await {
+                err!("Cipher can't be deleted or restored by user")
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn delete_multiple_ciphers(
     data: Json<CipherIdsData>,
     headers: Headers,
@@ -2633,6 +2650,7 @@ async fn delete_multiple_ciphers(
     nt: Notify<'_>,
 ) -> EmptyResult {
     let data = data.into_inner();
+    check_multiple_ciphers(&data.ids, &headers, scope, &conn).await?;
 
     for cipher_id in data.ids {
         if let error @ Err(_) = delete_cipher_by_uuid(&cipher_id, &headers, scope, &conn, &delete_options, &nt).await {
@@ -2701,6 +2719,7 @@ async fn restore_multiple_ciphers(
     nt: &Notify<'_>,
 ) -> JsonResult {
     let data = data.into_inner();
+    check_multiple_ciphers(&data.ids, headers, scope, conn).await?;
 
     let mut ciphers: Vec<Value> = Vec::new();
     for cipher_id in data.ids {

@@ -941,6 +941,7 @@ impl Cipher {
         self.get_access_grants(user_uuid, scope, None, conn)
             .await
             .is_some_and(|grants| grants.iter().any(|&(read_only, _, _)| !read_only))
+            && !self.is_personal_to_another_member(user_uuid, conn).await
     }
 
     /// Whether the user may delete or restore the cipher, like upstream's NormalCipherPermissions.CanDelete with Limit
@@ -949,6 +950,16 @@ impl Cipher {
         self.get_access_restrictions(user_uuid, scope, None, conn)
             .await
             .is_some_and(|(read_only, _hide_passwords, manage)| !read_only || manage)
+            && !self.is_personal_to_another_member(user_uuid, conn).await
+    }
+
+    /// Whether the cipher is only in another member's My Items, as in upstream's
+    /// `AnyCipherIsPersonalToAnotherMemberAsync`. The administrative routes read those too, but only their owner may
+    /// change, share, delete or restore them.
+    pub async fn is_personal_to_another_member(&self, user_uuid: &UserId, conn: &DbConn) -> bool {
+        CollectionCipher::find_my_items_owners_if_only(&self.uuid, conn)
+            .await
+            .is_some_and(|owners| owners.iter().any(|owner| owner != user_uuid))
     }
 
     // used for checking if collection can be edited (only if user has access to a collection they
