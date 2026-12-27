@@ -30,9 +30,9 @@ use crate::{
     db::{
         DbConn,
         models::{
-            AuthRequest, AuthRequestId, Device, DeviceId, DeviceType, EventType, Invitation, OIDCCodeResponseError,
-            OrganizationApiKey, OrganizationId, SendId, SsoAuth, SsoUser, TwoFactor, TwoFactorIncomplete,
-            TwoFactorType, User, UserId,
+            AuthRequest, AuthRequestId, Device, DeviceId, DeviceType, EmergencyAccess, EventType, Invitation,
+            Membership, OIDCCodeResponseError, OrganizationApiKey, OrganizationId, SendId, SsoAuth, SsoUser, TwoFactor,
+            TwoFactorIncomplete, TwoFactorType, User, UserId,
         },
     },
     error::MapResult,
@@ -256,6 +256,21 @@ async fn sso_login(
                 );
                 err_silent!(
                     "Missing invitation",
+                    ErrorEvent {
+                        event: EventType::UserFailedLogIn
+                    }
+                )
+            }
+            // The other accounts without keys were invited, but being staged in an organization is no invitation
+            Some((user, None))
+                if user.private_key.is_none()
+                    && !CONFIG.is_sso_signup_allowed(&user.email)
+                    && Membership::is_only_staged(&user.uuid, conn).await
+                    && Invitation::find_by_mail(&user.email, conn).await.is_none()
+                    && EmergencyAccess::find_invited_by_grantee_email(&user.email, conn).await.is_none() =>
+            {
+                err!(
+                    "Signups are disabled. You will need an invitation",
                     ErrorEvent {
                         event: EventType::UserFailedLogIn
                     }

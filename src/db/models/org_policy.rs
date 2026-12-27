@@ -326,8 +326,8 @@ impl OrgPolicy {
     }
 
     pub async fn check_user_allowed(m: &Membership, action: &str, conn: &DbConn) -> EmptyResult {
-        // Skip revoked users and invited users who haven't accepted yet
-        if m.status <= (MembershipStatus::Invited as i32) {
+        // Skip revoked and staged users, and invited users who haven't accepted yet
+        if m.status <= (MembershipStatus::Invited as i32) || m.has_status(MembershipStatus::Staged) {
             return Ok(());
         }
 

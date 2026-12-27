@@ -14,7 +14,7 @@ use crate::{
     db::{
         DbConn,
         models::{
-            Group, GroupUser, Invitation, Membership, MembershipStatus, MembershipType, OrgPolicy, Organization,
+            Event, EventType, Group, GroupUser, Invitation, Membership, MembershipStatus, MembershipType, Organization,
             OrganizationApiKey, OrganizationId, User,
         },
     },
@@ -47,41 +47,53 @@ struct OrgImportData {
     groups: Vec<OrgImportGroupData>,
     members: Vec<OrgImportUserData>,
     overwrite_existing: bool,
+    // New members are staged instead of invited when this is false. Older Directory Connectors don't send it.
+    invite_users_after_provisioning: Option<bool>,
     // largeImport: bool, // For now this will not be used, upstream uses this to prevent syncs of more then 2000 users or groups without the flag set.
+}
+
+/// The import has no acting user. Like upstream, its events name the public API instead, see `Event::to_json()`.
+async fn log_import_event(event_type: EventType, member: &Membership, conn: &DbConn) {
+    if CONFIG.org_events_enabled() {
+        let mut event = Event::new(event_type as i32, None);
+        event.org_uuid = Some(member.org_uuid.clone());
+        event.org_user_uuid = Some(member.uuid.clone());
+        event.save(conn).await.unwrap_or(());
+    }
 }
 
 #[post("/public/organization/import", data = "<data>")]
 async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn) -> EmptyResult {
     // Most of the logic for this function can be found here
-    // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Core/AdminConsole/Services/Implementations/OrganizationService.cs#L1203
+    // https://github.com/bitwarden/server/blob/5b1d1c0b525148636da443e514928ce1cbb47e48/src/Core/AdminConsole/OrganizationFeatures/Import/ImportOrganizationUsersAndGroupsCommand.cs
 
     let org_id = token.0;
     let data = data.into_inner();
+    let invite = data.invite_users_after_provisioning.unwrap_or(true);
+    let imported_ids: HashSet<&str> =
+        data.members.iter().filter(|m| !m.deleted).map(|m| m.external_id.as_str()).collect();
 
-    // Like upstream, the import never removes Owners, so it doesn't revoke or restore them either.
-    for user_data in &data.members {
+    // Like upstream, the members deleted in the directory go first, found by their external id only. The import never
+    // removes Owners.
+    for user_data in data.members.iter().filter(|m| m.deleted && !imported_ids.contains(m.external_id.as_str())) {
+        if let Some(member) = Membership::find_by_external_id_and_org(&user_data.external_id, &org_id, &conn).await
+            && member.atype != MembershipType::Owner
+        {
+            log_import_event(EventType::OrganizationUserRemoved, &member, &conn).await;
+            member.delete(&conn).await?;
+        }
+    }
+
+    for user_data in data.members.iter().filter(|m| !m.deleted) {
         let mut user_created: bool = false;
-        if user_data.deleted {
-            // If user is marked for deletion and it exists, revoke it
-            if let Some(mut member) = Membership::find_by_email_and_org(&user_data.email, &org_id, &conn).await {
-                let revoked = member.atype != MembershipType::Owner && member.revoke();
-                let ext_modified = member.set_external_id(Some(user_data.external_id.clone()));
-                if revoked || ext_modified {
-                    member.save(&conn).await?;
-                }
-            }
-        // If user is part of the organization, restore it
-        } else if let Some(mut member) = Membership::find_by_email_and_org(&user_data.email, &org_id, &conn).await {
-            let mut restored = member.atype != MembershipType::Owner && member.restore();
-            let ext_modified = member.set_external_id(Some(user_data.external_id.clone()));
-            // Enforce org policies as every other restore path does.
-            // If the user is not allowed, we revoke again and continue so the external_id is still updated.
-            if restored && let Err(e) = OrgPolicy::check_user_allowed(&member, "restore", &conn).await {
-                warn!("Not restoring {}: {e:?}", user_data.email);
-                member.revoke();
-                restored = false;
-            }
-            if restored || ext_modified {
+        // The external id comes first, since the email address may have changed in the directory
+        let member = match Membership::find_by_external_id_and_org(&user_data.external_id, &org_id, &conn).await {
+            None => Membership::find_by_email_and_org(&user_data.email, &org_id, &conn).await,
+            member => member,
+        };
+        if let Some(mut member) = member {
+            // Like upstream, existing members only get their external id, and revoked ones stay revoked
+            if member.set_external_id(Some(user_data.external_id.clone())) {
                 member.save(&conn).await?;
             }
         } else {
@@ -93,13 +105,15 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
                 let mut new_user = User::new(&user_data.email, None);
                 new_user.save(&conn).await?;
 
-                if !CONFIG.mail_enabled() {
+                if invite && !CONFIG.mail_enabled() {
                     Invitation::new(&new_user.email).save(&conn).await?;
                 }
                 user_created = true;
                 new_user
             };
-            let member_status = if CONFIG.mail_enabled() || user.password_hash.is_empty() {
+            let member_status = if !invite {
+                MembershipStatus::Staged as i32
+            } else if CONFIG.mail_enabled() || user.password_hash.is_empty() {
                 MembershipStatus::Invited as i32
             } else {
                 MembershipStatus::Accepted as i32 // Automatically mark user as accepted if no email invites
@@ -111,7 +125,7 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
                 err!("Error looking up organization")
             };
 
-            let mut new_member = Membership::new(user.uuid.clone(), org_id.clone(), Some(org_email.clone()));
+            let mut new_member = Membership::new(user.uuid.clone(), org_id.clone(), invite.then(|| org_email.clone()));
             new_member.set_external_id(Some(user_data.external_id.clone()));
             new_member.access_all = false;
             new_member.atype = MembershipType::User as i32;
@@ -119,7 +133,8 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
 
             new_member.save(&conn).await?;
 
-            if CONFIG.mail_enabled()
+            if invite
+                && CONFIG.mail_enabled()
                 && let Err(e) =
                     mail::send_invite(&user, org_id.clone(), new_member.uuid.clone(), &org_name, Some(org_email)).await
             {
@@ -132,6 +147,13 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
 
                 err!(format!("Error sending invite: {e:?} "));
             }
+
+            let event_type = if invite {
+                EventType::OrganizationUserInvited
+            } else {
+                EventType::OrganizationUserStaged
+            };
+            log_import_event(event_type, &new_member, &conn).await;
         }
     }
 
@@ -167,13 +189,12 @@ async fn ldap_import(data: Json<OrgImportData>, token: PublicToken, conn: DbConn
 
     // If this flag is enabled, any user that isn't provided in the Users list will be removed (by default they will be kept unless they have Deleted == true)
     if data.overwrite_existing {
-        // Generate a HashSet to quickly verify if a member is listed or not.
-        let sync_members: HashSet<String> = data.members.into_iter().map(|m| m.external_id).collect();
         for member in Membership::find_by_org(&org_id, &conn).await {
             if let Some(ref user_external_id) = member.external_id
-                && !sync_members.contains(user_external_id)
+                && !imported_ids.contains(user_external_id.as_str())
                 && member.atype != MembershipType::Owner
             {
+                log_import_event(EventType::OrganizationUserRemoved, &member, &conn).await;
                 member.delete(&conn).await?;
             }
         }

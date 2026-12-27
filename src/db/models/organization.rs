@@ -122,6 +122,8 @@ pub enum MembershipStatus {
     Invited = 0,
     Accepted = 1,
     Confirmed = 2,
+    /// Provisioned by a directory, but not invited yet: despite the number, less than all the others
+    Staged = 3,
 }
 
 impl MembershipStatus {
@@ -130,7 +132,7 @@ impl MembershipStatus {
             0 => Some(Self::Invited),
             1 => Some(Self::Accepted),
             2 => Some(Self::Confirmed),
-            // NOTE: we don't care about revoked members where this is used
+            // NOTE: we don't care about revoked and staged members where this is used
             // if this ever changes also adapt the OrgHeaders check.
             _ => None,
         }
@@ -695,6 +697,11 @@ impl Membership {
         self.status
     }
 
+    /// Revoked members count too. Upstream doesn't link staged members to an account, so nothing about it may be shown.
+    fn is_staged(&self) -> bool {
+        self.get_unrevoked_status() == MembershipStatus::Staged as i32
+    }
+
     /// Revoked members count too.
     pub fn has_accepted_invitation(&self) -> bool {
         ACCEPTED_INVITATION_STATUSES.contains(&self.status)
@@ -969,21 +976,23 @@ impl Membership {
             self.custom_permissions_json()
         };
 
+        let staged = self.is_staged();
+
         json!({
             "id": self.uuid,
-            "userId": self.user_uuid,
-            "name": (self.get_unrevoked_status() >= MembershipStatus::Accepted as i32).then_some(user.name),
+            "userId": (!staged).then_some(&self.user_uuid),
+            "name": self.has_accepted_invitation().then_some(user.name),
             "email": user.email,
             "externalId": self.external_id,
-            "avatarColor": user.avatar_color,
+            "avatarColor": user.avatar_color.filter(|_| !staged),
             "groups": groups,
             "collections": collections,
 
             "status": status,
             "type": membership_type,
-            "twoFactorEnabled": twofactor_enabled,
+            "twoFactorEnabled": !staged && twofactor_enabled,
             "resetPasswordEnrolled": self.reset_password_key.is_some(),
-            "hasMasterPassword": !user.password_hash.is_empty(),
+            "hasMasterPassword": !staged && !user.password_hash.is_empty(),
 
             "permissions": permissions,
 
@@ -1034,7 +1043,7 @@ impl Membership {
 
         json!({
             "id": self.uuid,
-            "userId": self.user_uuid,
+            "userId": (!self.is_staged()).then_some(&self.user_uuid),
 
             "status": status,
             "type": self.atype,
@@ -1057,10 +1066,10 @@ impl Membership {
 
         json!({
             "id": self.uuid,
-            "userId": self.user_uuid,
+            "userId": (!self.is_staged()).then_some(&self.user_uuid),
             "type": self.type_manager_as_custom(), // HACK: Convert the manager type to a custom type
             "status": status,
-            "name": user.name,
+            "name": (!self.is_staged()).then_some(user.name),
             "email": user.email,
             "object": "organizationUserUserMiniDetails",
         })
@@ -1099,6 +1108,7 @@ impl Membership {
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {
         User::update_uuid_revision(&self.user_uuid, conn).await;
+        let staged_user = self.is_staged().then(|| self.user_uuid.clone());
 
         // Offboarding, like upstream's `OrganizationUser_DeleteById`: the member's My Items collection and its items
         // stay in the organization as a shared collection, named by the former member's email address. Converted in
@@ -1152,6 +1162,9 @@ impl Membership {
         // The members that now reach the former My Items collection sync it
         for collection_uuid in &converted {
             CollectionCipher::update_users_revision(collection_uuid, conn).await;
+        }
+        if let Some(user_uuid) = staged_user {
+            User::delete_uninvited(user_uuid, conn).await?;
         }
         Ok(())
     }
@@ -1653,11 +1666,20 @@ impl Membership {
         .await
     }
 
+    /// Whether staged memberships are all the user has
+    pub async fn is_only_staged(user_uuid: &UserId, conn: &DbConn) -> bool {
+        let members = Self::find_any_state_by_user(user_uuid, conn).await;
+        !members.is_empty() && members.iter().all(Self::is_staged)
+    }
+
     pub async fn find_main_user_org(user_uuid: &str, conn: &DbConn) -> Option<Self> {
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::user_uuid.eq(user_uuid))
-                .filter(users_organizations::status.ge(MembershipStatus::Invited as i32))
+                .filter(
+                    users_organizations::status
+                        .between(MembershipStatus::Invited as i32, MembershipStatus::Confirmed as i32),
+                )
                 .order(users_organizations::atype.asc())
                 .first::<Self>(conn)
                 .ok()
