@@ -89,7 +89,7 @@ pub async fn register_push_device(device: &mut Device, conn: &DbConn) -> EmptyRe
         return Ok(());
     }
 
-    if device.push_token.is_none() {
+    if device.push_token.as_deref().is_none_or(str::is_empty) {
         warn!("Skipping the registration of the device {:?} because the push_token field is empty.", device.uuid);
         warn!("To get rid of this message you need to logout, clear the app data and login again on the device.");
         return Ok(());
