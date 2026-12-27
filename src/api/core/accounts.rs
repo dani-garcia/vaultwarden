@@ -24,8 +24,8 @@ use crate::{
         models::{
             AuthRequest, AuthRequestId, Cipher, CipherId, Device, DeviceId, DeviceType, DeviceWithAuthRequest,
             EmergencyAccess, EmergencyAccessId, EventType, Folder, FolderId, Invitation, KeyId, Membership,
-            MembershipId, OrgPolicy, OrgPolicyType, Organization, OrganizationId, Send, SendId, SignatureAlgorithm,
-            SsoUser, User, UserId, UserKdfType, UserSignatureKeyPair, WebauthnCredential,
+            MembershipId, MembershipStatus, OrgPolicy, OrgPolicyType, Organization, OrganizationId, Send, SendId,
+            SignatureAlgorithm, SsoUser, User, UserId, UserKdfType, UserSignatureKeyPair, WebauthnCredential,
         },
     },
     mail,
@@ -827,7 +827,9 @@ async fn set_initial_password(
         }
     }
 
-    // Accepts without the invitation token, so only the ids `SSO_ONLY` invitation links carry (`mail::send_invite`)
+    // Accepts without the invitation token, so only the ids `SSO_ONLY` invitation links carry (`mail::send_invite`), and
+    // the default organization
+    let mut invited_to = Vec::new();
     if accept_invitation
         && let Some(identifier) = data.org_identifier
         && CONFIG.sso_enabled()
@@ -839,11 +841,14 @@ async fn set_initial_password(
             err!("Failed to retrieve the associated organization")
         };
 
-        let Some(membership) = Membership::find_by_user_and_org(&user.uuid, &org.uuid, conn).await else {
+        if Membership::find_by_user_and_org(&user.uuid, &org.uuid, conn).await.is_none() {
             err!("Failed to retrieve the invitation")
-        };
-
-        accept_org_invite(&user, membership, None, conn).await?;
+        }
+        invited_to.push(org.uuid);
+    }
+    if accept_invitation && let Some(org_id) = CONFIG.sso_default_organization_uuid() {
+        invited_to.push(org_id.into());
+        invited_to.dedup();
     }
 
     if CONFIG.mail_enabled() {
@@ -858,7 +863,18 @@ async fn set_initial_password(
     if let Some(account_keys) = account_keys {
         account_keys.save_signature_key_pair(&user.uuid, conn).await?;
     }
-    user.save(conn).await
+    user.save(conn).await?;
+
+    // Only now, as in Bitwarden: if a policy refuses it, e.g. without 2FA, the user keeps a working account
+    let mut result = Ok(());
+    for org_id in invited_to {
+        if let Some(member) = Membership::find_by_user_and_org(&user.uuid, &org_id, conn).await
+            && member.has_status(MembershipStatus::Invited)
+        {
+            result = result.and(accept_org_invite(&user, member, None, conn).await);
+        }
+    }
+    result
 }
 
 #[get("/accounts/profile")]

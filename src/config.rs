@@ -345,6 +345,11 @@ macro_rules! make_config {
 
                 config.signups_domains_whitelist = config.signups_domains_whitelist.trim().to_lowercase();
                 config.org_creation_users = config.org_creation_users.trim().to_lowercase();
+                // As stored in the database, where it is compared as a string
+                config.sso_default_organization_uuid = config
+                    .sso_default_organization_uuid
+                    .filter(|id| !id.trim().is_empty())
+                    .map(|id| uuid::Uuid::parse_str(id.trim()).map_or(id, |uuid| uuid.to_string()));
 
 
                 // Copy the values from the deprecated flags to the new ones
@@ -902,6 +907,8 @@ make_config! {
         sso_signups_match_email:        bool,   true,   def,    true;
         /// Allow unknown email verification status |> Allowing this with `SSO_SIGNUPS_MATCH_EMAIL=true` open potential account takeover.
         sso_allow_unknown_email_verification: bool, true, def, false;
+        /// Default organization UUID |> New users join this organization with their first SSO login. An administrator still has to confirm them. Existing accounts are not added.
+        sso_default_organization_uuid:  String, true,   option;
         /// Client ID
         sso_client_id:                  String, true,   def,    String::new();
         /// Client Key
@@ -1236,6 +1243,10 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
         validate_internal_sso_issuer_url(&cfg.sso_authority)?;
         validate_internal_sso_redirect_url(&cfg.sso_callback_path)?;
         validate_sso_master_password_policy(cfg.sso_master_password_policy.as_ref())?;
+    }
+
+    if cfg.sso_default_organization_uuid.as_ref().is_some_and(|id| uuid::Uuid::parse_str(id).is_err()) {
+        err!("`SSO_DEFAULT_ORGANIZATION_UUID` must be a valid UUID")
     }
 
     if cfg._enable_yubico {
