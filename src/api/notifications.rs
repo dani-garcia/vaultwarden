@@ -19,13 +19,16 @@ use crate::{
     auth::{ClientIp, WsAccessTokenHeader},
     db::{
         DbConn,
-        models::{AuthRequestId, Cipher, CollectionId, Device, DeviceId, Folder, PushId, Send as DbSend, User, UserId},
+        models::{
+            AuthRequestId, Cipher, CollectionId, Device, DeviceId, Folder, OrgPolicy, PushId, Send as DbSend, User,
+            UserId,
+        },
     },
 };
 
 use super::{
-    push::push_auth_request, push::push_auth_response, push_cipher_update, push_folder_update, push_logout,
-    push_send_update, push_user_update,
+    push::push_auth_request, push::push_auth_response, push::push_policy_update, push_cipher_update,
+    push_folder_update, push_logout, push_send_update, push_user_update,
 };
 
 pub static WS_USERS: LazyLock<Arc<WebSocketUsers>> = LazyLock::new(|| {
@@ -529,6 +532,44 @@ impl WebSocketUsers {
         }
     }
 
+    /// Like upstream, this doesn't leave out the device that changed the policy.
+    ///
+    /// Ref: <https://github.com/bitwarden/server/blob/5b1d1c0b525148636da443e514928ce1cbb47e48/src/Core/AdminConsole/OrganizationFeatures/Policies/Implementations/SavePolicyCommand.cs#L208-L219>
+    pub async fn send_policy_update(&self, policy: &OrgPolicy, user_ids: Vec<UserId>, conn: &DbConn) {
+        // Skip any processing if both WebSockets and Push are not active
+        if *NOTIFICATIONS_DISABLED {
+            return;
+        }
+        let data = create_update(
+            vec![
+                ("OrganizationId".into(), policy.org_uuid.to_string().into()),
+                (
+                    "Policy".into(),
+                    Value::Map(vec![
+                        ("Id".into(), policy.uuid.as_ref().as_str().into()),
+                        ("OrganizationId".into(), policy.org_uuid.to_string().into()),
+                        ("Type".into(), policy.atype.into()),
+                        ("Data".into(), convert_option(policy.data_or_none())),
+                        ("Enabled".into(), policy.enabled.into()),
+                        ("RevisionDate".into(), serialize_date(policy.revision_date)),
+                    ]),
+                ),
+            ],
+            UpdateType::SyncPolicy,
+            None,
+        );
+
+        if CONFIG.enable_websocket() {
+            for user_id in &user_ids {
+                self.send_update(user_id, &data);
+            }
+        }
+
+        if CONFIG.push_enabled() {
+            push_policy_update(policy, user_ids, conn).await;
+        }
+    }
+
     pub async fn send_auth_request(&self, user_id: &UserId, auth_request_uuid: &str, device: &Device, conn: &DbConn) {
         // Skip any processing if both WebSockets and Push are not active
         if *NOTIFICATIONS_DISABLED {
@@ -725,6 +766,10 @@ pub enum UpdateType {
     // NotificationStatus = 21, // Not supported
 
     // RefreshSecurityTasks = 22, // Not supported
+
+    // `PolicyChanged` on upstream
+    SyncPolicy = 25,
+
     None = 100,
 }
 
