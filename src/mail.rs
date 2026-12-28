@@ -277,6 +277,8 @@ pub async fn send_invite(
     org_name: &str,
     invited_by_email: Option<String>,
 ) -> EmptyResult {
+    // Instance-level invitations do not have an organization inviter.
+    let is_org_invite = invited_by_email.is_some();
     let claims = generate_invite_claims(
         user.uuid.clone(),
         user.email.clone(),
@@ -295,8 +297,12 @@ pub async fn send_invite(
             .append_pair("organizationUserId", &member_id)
             .append_pair("token", &invite_token);
 
-        if CONFIG.sso_enabled() && CONFIG.sso_only() {
-            query_params.append_pair("orgSsoIdentifier", &org_id);
+        if CONFIG.sso_enabled() {
+            if CONFIG.sso_only() {
+                query_params.append_pair("orgSsoIdentifier", &org_id);
+            } else if CONFIG.sso_prefer_for_org_invites() && is_org_invite {
+                query_params.append_pair("preferSso", "true");
+            }
         }
 
         // The web vault requires both of these parameters to be present.
