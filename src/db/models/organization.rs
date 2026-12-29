@@ -473,6 +473,16 @@ const ACCEPTED_INVITATION_STATUSES: [i32; 4] = [
     MembershipStatus::Confirmed as i32 - ACTIVATE_REVOKE_DIFF,
 ];
 
+/// The statuses of an active membership that count for the policies. Without mail the server accepts the invitation of
+/// an existing user by itself, so there a membership only counts once it is confirmed.
+pub fn joined_statuses() -> &'static [i32] {
+    if CONFIG.mail_enabled() {
+        &[MembershipStatus::Accepted as i32, MembershipStatus::Confirmed as i32]
+    } else {
+        &[MembershipStatus::Confirmed as i32]
+    }
+}
+
 impl Membership {
     pub fn new(user_uuid: UserId, org_uuid: OrganizationId, invited_by_email: Option<String>) -> Self {
         Self {
@@ -1318,11 +1328,7 @@ impl Membership {
             users_organizations::table
                 .filter(users_organizations::user_uuid.eq(user_uuid))
                 .filter(users_organizations::org_uuid.ne(excluded_org))
-                .filter(
-                    users_organizations::status
-                        .eq(MembershipStatus::Accepted as i32)
-                        .or(users_organizations::status.eq(MembershipStatus::Confirmed as i32)),
-                )
+                .filter(users_organizations::status.eq_any(joined_statuses()))
                 .count()
                 .first::<i64>(conn)
                 .unwrap_or(0)
@@ -1332,16 +1338,18 @@ impl Membership {
 
     /// Counts the user's accepted and confirmed memberships in other organizations, revoked ones included, which is
     /// what Bitwarden's Single organization policy counts, both when it is enabled and when a member joins.
+    /// See `joined_statuses` for when an accepted one counts.
     pub async fn count_accepted_confirmed_or_revoked_by_user(
         user_uuid: &UserId,
         excluded_org: &OrganizationId,
         conn: &DbConn,
     ) -> i64 {
+        let statuses: Vec<i32> = joined_statuses().iter().flat_map(|s| [*s, *s - ACTIVATE_REVOKE_DIFF]).collect();
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::user_uuid.eq(user_uuid))
                 .filter(users_organizations::org_uuid.ne(excluded_org))
-                .filter(users_organizations::status.eq_any(ACCEPTED_INVITATION_STATUSES))
+                .filter(users_organizations::status.eq_any(statuses))
                 .count()
                 .first::<i64>(conn)
                 .unwrap_or(0)

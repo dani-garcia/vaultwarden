@@ -24,7 +24,7 @@ use crate::{
             CollectionUser, CustomPermission, Device, EventType, FillAssistPolicyData, Group, GroupId, GroupUser,
             Invitation, KeyId, MasterPasswordPolicyData, Membership, MembershipId, MembershipStatus, MembershipType,
             OrgPolicy, OrgPolicyType, Organization, OrganizationApiKey, OrganizationId, ResetPasswordDataModel,
-            SendOptionsPolicyData, TwoFactor, TwoFactorType, User, UserId, custom_roles_enabled,
+            SendOptionsPolicyData, TwoFactor, TwoFactorType, User, UserId, custom_roles_enabled, joined_statuses,
         },
     },
     mail,
@@ -2855,11 +2855,12 @@ async fn enforce_single_org_policy_for_org(
     conn: &DbConn,
 ) -> EmptyResult {
     for mut member in Membership::find_by_org(org_id, conn).await {
-        // Enforcement at activation excludes the actor, Owners, Admins, invited and revoked members.
+        // Enforcement at activation excludes the actor, Owners, Admins, invited and revoked members, and without mail
+        // also the ones that are not confirmed yet, see `joined_statuses`.
         // Later membership activation still checks the enabled policy independently.
         if member.atype < MembershipType::Admin
             && member.user_uuid != *acting_user_id
-            && (member.has_status(MembershipStatus::Accepted) || member.has_status(MembershipStatus::Confirmed))
+            && joined_statuses().contains(&member.status)
             && Membership::count_accepted_confirmed_or_revoked_by_user(&member.user_uuid, &member.org_uuid, conn).await
                 > 0
         {
@@ -4489,6 +4490,45 @@ mod tests {
             }
         });
     }
+
+    #[cfg(sqlite)]
+    async fn check_single_org_enforcement(db: &test_db::TestDb, accepted: bool) {
+        let conn = db.conn();
+        let (org, foreign) = (test_db::organization(&conn).await, test_db::organization(&conn).await);
+        let (actor, _) = test_db::member(&conn, &org.uuid, MembershipType::Owner, &[]).await;
+        for (status, revoked) in [
+            (MembershipStatus::Invited, false),
+            (MembershipStatus::Accepted, accepted),
+            (MembershipStatus::Confirmed, true),
+        ] {
+            let status = status as i32;
+            let (user, mut member) = test_db::member(&conn, &org.uuid, MembershipType::User, &[]).await;
+            member.status = status;
+            member.save(&conn).await.unwrap();
+            let mut other = Membership::new(user.uuid, foreign.uuid.clone(), None);
+            other.status = MembershipStatus::Confirmed as i32;
+            other.save(&conn).await.unwrap();
+
+            let ip = "127.0.0.1".parse().unwrap();
+            enforce_single_org_policy_for_org(&org.uuid, &actor.uuid, 1, &ip, &conn).await.unwrap();
+            let after = Membership::find_by_uuid(&member.uuid, &conn).await.unwrap();
+            assert_eq!(after.status != status, revoked, "{status}");
+        }
+    }
+
+    #[cfg(sqlite)]
+    #[test]
+    fn without_mail_single_org_policy_revokes_confirmed_members() {
+        test_db::run(async |db| check_single_org_enforcement(db, false).await);
+    }
+
+    #[cfg(sqlite)]
+    #[test]
+    fn with_mail_single_org_policy_revokes_accepted_members() {
+        let smtp = [("SMTP_HOST", "localhost"), ("SMTP_FROM", "vaultwarden@example.com")];
+        test_db::run_with_env(&smtp, async |db| check_single_org_enforcement(db, true).await);
+    }
+
     #[cfg(sqlite)]
     async fn directory_headers(member: &Membership, conn: &DbConn) -> ManagerHeadersLoose {
         let headers = users_headers(member, conn).await;

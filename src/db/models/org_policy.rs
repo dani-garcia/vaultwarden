@@ -15,7 +15,9 @@ use crate::{
     util::format_date,
 };
 
-use super::{Membership, MembershipId, MembershipStatus, MembershipType, OrganizationId, TwoFactor, UserId};
+use super::{
+    Membership, MembershipId, MembershipStatus, MembershipType, OrganizationId, TwoFactor, UserId, joined_statuses,
+};
 
 mod send_controls;
 
@@ -242,11 +244,7 @@ impl OrgPolicy {
                         .eq(org_policies::org_uuid)
                         .and(users_organizations::user_uuid.eq(user_uuid))),
                 )
-                .filter(
-                    users_organizations::status
-                        .eq(MembershipStatus::Accepted as i32)
-                        .or(users_organizations::status.eq(MembershipStatus::Confirmed as i32)),
-                )
+                .filter(users_organizations::status.eq_any(joined_statuses()))
                 .select(org_policies::all_columns)
                 .load::<Self>(conn)
                 .expect("Error loading org_policy")
@@ -290,8 +288,7 @@ impl OrgPolicy {
                         .eq(org_policies::org_uuid)
                         .and(users_organizations::user_uuid.eq(user_uuid))),
                 )
-                .filter(users_organizations::status.eq(MembershipStatus::Accepted as i32))
-                .or_filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
+                .filter(users_organizations::status.eq_any(joined_statuses()))
                 .filter(org_policies::atype.eq(policy_type as i32))
                 .filter(org_policies::enabled.eq(true))
                 .select(org_policies::all_columns)
@@ -414,3 +411,80 @@ impl OrgPolicy {
 
 #[derive(Clone, Debug, AsRef, DieselNewType, From, FromForm, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct OrgPolicyId(String);
+
+#[cfg(all(test, sqlite))]
+mod tests {
+    use super::*;
+    use crate::db::{
+        models::{Send, SendAuthType, SendType},
+        test_db::{self, TestDb},
+    };
+
+    /// Checks when a membership in another organization counts for the Send and Single organization policies.
+    async fn check_other_membership(db: &TestDb, accepted: bool) {
+        let conn = db.conn();
+        let (org, other) = (test_db::organization(&conn).await, test_db::organization(&conn).await);
+        OrgPolicy::new(org.uuid.clone(), OrgPolicyType::SingleOrg, true, "null".into()).save(&conn).await.unwrap();
+        for policy in [OrgPolicyType::DisableSend, OrgPolicyType::MasterPassword] {
+            OrgPolicy::new(other.uuid.clone(), policy, true, "null".into()).save(&conn).await.unwrap();
+        }
+        let (user, member) = test_db::member(&conn, &org.uuid, MembershipType::User, &[]).await;
+        let mut other_member = Membership::new(user.uuid.clone(), other.uuid.clone(), None);
+        let send = Send::new(
+            SendType::Text,
+            SendAuthType::None,
+            user.uuid.clone(),
+            "2.name".into(),
+            None,
+            "{}".into(),
+            "2.key".into(),
+            None,
+            None,
+            None,
+            Utc::now().naive_utc(),
+            false,
+            false,
+        );
+
+        // Revoked memberships only count for joining, confirming and restoring
+        for (status, active, active_or_revoked) in [
+            (MembershipStatus::Invited as i32, false, false),
+            (MembershipStatus::Accepted as i32, accepted, accepted),
+            (MembershipStatus::Confirmed as i32, true, true),
+            (-128, false, false),
+            (-127, false, accepted),
+            (-126, false, true),
+        ] {
+            other_member.status = status;
+            other_member.save(&conn).await.unwrap();
+
+            assert_eq!(OrgPolicy::check_send(&user.uuid, &send, &conn).await.is_err(), active, "{status}");
+            let synced = OrgPolicy::find_accepted_and_confirmed_by_user(&user.uuid, &conn).await;
+            assert_eq!(synced.iter().any(|p| p.org_uuid == other.uuid), active, "{status}");
+            let master_password = OrgPolicy::find_accepted_and_confirmed_by_user_and_active_policy(
+                &user.uuid,
+                OrgPolicyType::MasterPassword,
+                &conn,
+            );
+            assert_eq!(!master_password.await.is_empty(), active, "{status}");
+
+            for (action, forbidden) in
+                [("modify", active), ("confirm", active_or_revoked), ("restore", active_or_revoked)]
+            {
+                let result = OrgPolicy::check_user_allowed(&member, action, &conn).await;
+                assert_eq!(result.is_err(), forbidden, "{action} {status}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_mail_other_memberships_count_once_confirmed() {
+        test_db::run(async |db| check_other_membership(db, false).await);
+    }
+
+    #[test]
+    fn with_mail_other_memberships_count_once_accepted() {
+        let smtp = [("SMTP_HOST", "localhost"), ("SMTP_FROM", "vaultwarden@example.com")];
+        test_db::run_with_env(&smtp, async |db| check_other_membership(db, true).await);
+    }
+}

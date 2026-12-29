@@ -41,7 +41,7 @@ pub use self::org_policy::{
 pub(crate) use self::organization::test_flag;
 pub use self::organization::{
     CustomPermission, Membership, MembershipId, MembershipStatus, MembershipType, OrgApiKeyId, Organization,
-    OrganizationApiKey, OrganizationId, custom_roles_enabled,
+    OrganizationApiKey, OrganizationId, custom_roles_enabled, joined_statuses,
 };
 pub use self::send::{Send, SendAuthType, SendFileId, SendId, SendOTP, SendType};
 pub use self::sso_auth::{OIDCAuthenticatedUser, OIDCCodeResponseError, SsoAuth};

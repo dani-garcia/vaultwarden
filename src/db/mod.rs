@@ -671,6 +671,10 @@ pub mod test_db {
 
     // CONFIG must initialize in a child process: the DNS bootstrap test needs it uninitialized.
     pub fn run(test: impl AsyncFnOnce(&TestDb)) {
+        run_with_env(&[], test);
+    }
+
+    pub fn run_with_env(env: &[(&str, &str)], test: impl AsyncFnOnce(&TestDb)) {
         if std::env::var_os("VAULTWARDEN_ISOLATED_CONFIG_TEST").is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
@@ -685,6 +689,7 @@ pub mod test_db {
                         "/dev/null"
                     },
                 )
+                .envs(env.iter().copied())
                 .output()
                 .unwrap();
             assert!(

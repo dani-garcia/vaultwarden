@@ -18,7 +18,7 @@ use crate::{
     api::{ApiResult, EmptyResult},
     db::{
         DbConn,
-        models::{MembershipStatus, MembershipType, OrganizationId, Send, SendType, UserId},
+        models::{MembershipType, OrganizationId, Send, SendType, UserId, joined_statuses},
         schema::{org_policies, users_organizations},
     },
     http_client::get_valid_host,
@@ -332,17 +332,14 @@ impl OrgPolicy {
     }
 
     /// Enforces the Send policies of every organization in which the user is an accepted or confirmed
-    /// member other than an Owner or Admin. Deleting a Send stays possible.
+    /// member (see `joined_statuses`) other than an Owner or Admin. Deleting a Send stays possible.
     pub async fn check_send(user_id: &UserId, send: &Send, conn: &DbConn) -> EmptyResult {
         let policies = conn
             .run(move |conn| {
                 org_policies::table
                     .inner_join(users_organizations::table.on(users_organizations::org_uuid.eq(org_policies::org_uuid)))
                     .filter(users_organizations::user_uuid.eq(user_id))
-                    .filter(
-                        users_organizations::status
-                            .eq_any([MembershipStatus::Accepted as i32, MembershipStatus::Confirmed as i32]),
-                    )
+                    .filter(users_organizations::status.eq_any(joined_statuses()))
                     // Owners and admins are exempt. The numbers of MembershipType are not its order.
                     .filter(users_organizations::atype.ne(MembershipType::Owner as i32))
                     .filter(users_organizations::atype.ne(MembershipType::Admin as i32))
