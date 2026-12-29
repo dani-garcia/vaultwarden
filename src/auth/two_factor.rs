@@ -109,6 +109,13 @@ pub struct EmailClaims {
     pub email: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SsoEmailClaims {
+    #[serde(rename = "sso_email")]
+    pub email: String,
+}
+
 fn token<T: Serialize>(user_id: UserId, enabled: bool, claims: T) -> String {
     let time_now = Utc::now();
     let claims = TwoFactorClaims {
@@ -193,6 +200,25 @@ pub fn validate_email(token: &str, user_id: &UserId, email: String, enabled: boo
     Ok(())
 }
 
+/// Lets a client that passed the first login step ask for an email 2FA code without a password hash
+pub fn sso_email_token(user_id: UserId, email: String) -> String {
+    token(
+        user_id,
+        true,
+        SsoEmailClaims {
+            email,
+        },
+    )
+}
+
+pub fn validate_sso_email(token: &str, user_id: &UserId, email: &str) -> EmptyResult {
+    let claims = validate::<SsoEmailClaims>(token, user_id, true)?;
+    if claims.email != email {
+        err!("Invalid verification token: Invalid email");
+    }
+    Ok(())
+}
+
 pub fn webauthn_token(user_id: UserId, keys: Vec<i32>, enabled: bool) -> String {
     token(
         user_id,
@@ -264,6 +290,9 @@ mod tests {
             token(EmailClaims {
                 email: None,
             }),
+            token(SsoEmailClaims {
+                email: String::from("user@example.com"),
+            }),
         ];
         for (issued, token) in tokens.iter().enumerate() {
             let parsed = [
@@ -272,6 +301,7 @@ mod tests {
                 from_value::<TwoFactorClaims<WebauthnClaims>>(token.clone()).is_ok(),
                 from_value::<TwoFactorClaims<YubikeyClaims>>(token.clone()).is_ok(),
                 from_value::<TwoFactorClaims<EmailClaims>>(token.clone()).is_ok(),
+                from_value::<TwoFactorClaims<SsoEmailClaims>>(token.clone()).is_ok(),
             ];
             for (checked, ok) in parsed.into_iter().enumerate() {
                 assert_eq!(ok, issued == checked, "token {issued} parsed as {checked}");
