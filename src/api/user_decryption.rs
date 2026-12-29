@@ -45,6 +45,7 @@ pub async fn build_token_user_decryption_options(
     let mut out = json!({
         "hasMasterPassword": has_master_password,
         "masterPasswordUnlock": master_password_unlock,
+        "MasterPasswordUnlock": master_password_unlock,
         "object": "userDecryptionOptions",
     });
     // Upstream omits these when unset rather than sending null
