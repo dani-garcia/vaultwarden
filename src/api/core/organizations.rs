@@ -12,10 +12,9 @@ use crate::{
         core::{CipherSyncData, CipherSyncType, accept_org_invite, log_event, two_factor},
     },
     auth::{
-        AccessImportExportHeaders, AdminHeaders, CollectionAction, CollectionDeleteHeaders, CollectionReadHeaders,
-        CollectionUsersReadHeaders, Headers, ManageGroupsHeaders, ManagePoliciesHeaders, ManageResetPasswordHeaders,
-        ManageUsersHeaders, ManagerHeaders, ManagerHeadersLoose, OrgMemberHeaders, OwnerHeaders, decode_invite,
-        member_may,
+        AdminHeaders, CollectionAction, CollectionDeleteHeaders, CollectionReadHeaders, CollectionUsersReadHeaders,
+        Headers, ManageGroupsHeaders, ManagePoliciesHeaders, ManageResetPasswordHeaders, ManageUsersHeaders,
+        ManagerHeaders, ManagerHeadersLoose, OrgMemberHeaders, OwnerHeaders, decode_invite, member_may,
     },
     crypto::{rsa_private_key, rsa_spki_der},
     db::{
@@ -606,7 +605,7 @@ async fn post_organization_collections(
         .await?;
     }
 
-    Ok(Json(collection.to_json_details(&headers.membership.user_uuid, None, &conn).await))
+    saved_collection_json(collection, org_id, headers.into(), conn).await
 }
 
 #[derive(Deserialize)]
@@ -791,7 +790,31 @@ async fn put_organization_collection_update(
     )
     .await;
 
-    Ok(Json(collection.to_json_details(&headers.user.uuid, None, &conn).await))
+    saved_collection_json(collection, org_id, headers.into(), conn).await
+}
+
+/// Like upstream, a saved collection is answered with who has access to it, if the member may read that
+async fn saved_collection_json(
+    collection: Collection,
+    org_id: OrganizationId,
+    headers: Headers,
+    conn: DbConn,
+) -> JsonResult {
+    if let Some(member) = Membership::find_confirmed_by_user_and_org(&headers.user.uuid, &org_id, &conn).await
+        && member_may(CollectionAction::Read, &member, &collection.uuid, &conn).await
+    {
+        let headers = CollectionReadHeaders {
+            host: headers.host,
+            device: headers.device,
+            user: headers.user,
+            ip: headers.ip,
+            org_id: org_id.clone(),
+        };
+        return get_org_collection_detail(org_id, collection.uuid, headers, conn).await;
+    }
+    let mut json_object = collection.to_json();
+    json_object["object"] = json!("collectionAccessDetails");
+    Ok(Json(json_object))
 }
 
 async fn delete_organization_collection_impl(
@@ -996,7 +1019,7 @@ async fn get_org_details(data: OrgDetailsData, headers: ManagerHeadersLoose, con
     }
 
     Ok(Json(json!({
-        "data": get_org_details_impl(&data.organization_id, &headers.host, &headers.user.uuid, data.include_member_items, &conn).await?,
+        "data": get_org_details_impl(&data.organization_id, &headers.host, &headers.user.uuid, data.include_member_items, None, &conn).await?,
         "object": "list",
         "continuationToken": null,
     })))
@@ -1007,6 +1030,7 @@ async fn get_org_details_impl(
     host: &str,
     user_id: &UserId,
     include_member_items: bool,
+    only_in: Option<&HashSet<CollectionId>>,
     conn: &DbConn,
 ) -> Result<Value, crate::Error> {
     let mut ciphers = Cipher::find_by_org(org_id, conn).await;
@@ -1021,6 +1045,14 @@ async fn get_org_details_impl(
     // sorted out below.
     for (cipher_id, collection_id) in Cipher::get_collections_with_cipher_by_organization(org_id, conn).await {
         cipher_sync_data.cipher_collections.entry(cipher_id).or_default().push(collection_id);
+    }
+    if let Some(only_in) = only_in {
+        ciphers.retain(|c| {
+            cipher_sync_data
+                .cipher_collections
+                .get(&c.uuid)
+                .is_some_and(|ids| ids.iter().any(|id| only_in.contains(id)))
+        });
     }
 
     let mut ciphers_json = Vec::with_capacity(ciphers.len());
@@ -1762,17 +1794,10 @@ async fn confirm_invite_impl(
 }
 
 #[get("/organizations/<org_id>/users/mini-details", rank = 1)]
-async fn get_org_user_mini_details(org_id: OrganizationId, headers: ManagerHeadersLoose, conn: DbConn) -> JsonResult {
-    if org_id != headers.membership.org_uuid {
-        err!("Organization not found", "Organization id's do not match");
-    }
-    // A Custom member may also need basic member details for event logs or reports.
-    if headers.membership.has_type(MembershipType::Custom)
-        && !headers.membership.has_custom_permission(CustomPermission::AccessEventLogs)
-        && !headers.membership.has_custom_permission(CustomPermission::AccessReports)
-        && !may_assign_collection_access(&headers.membership, &conn).await
-    {
-        err_code!("Resource not found.", "User does not have access", Status::NotFound.code);
+async fn get_org_user_mini_details(org_id: OrganizationId, headers: Headers, conn: DbConn) -> JsonResult {
+    // As in Bitwarden, open to every confirmed member: the clients look up members in many places
+    if Membership::find_confirmed_by_user_and_org(&headers.user.uuid, &org_id, &conn).await.is_none() {
+        err_code!("Resource not found.", "User is not a confirmed member of the organization", Status::NotFound.code);
     }
     let mut members_json = Vec::new();
     for m in Membership::find_by_org(&org_id, &conn).await {
@@ -2125,6 +2150,10 @@ async fn validate_org_import_collections(
     import_export: bool,
     conn: &DbConn,
 ) -> ApiResult<HashMap<CollectionId, Collection>> {
+    // Like upstream, importing without a collection needs Access import/export, Edit any collection isn't enough
+    if imported.is_empty() && membership.atype < MembershipType::Manager && !import_export {
+        err!(Compact, "Not enough privileges to import into this organization.")
+    }
     let existing: HashMap<CollectionId, Collection> =
         Collection::find_by_organization(org_id, conn).await.into_iter().map(|c| (c.uuid.clone(), c)).collect();
     let manageable = if membership.atype < MembershipType::Admin
@@ -2444,11 +2473,7 @@ async fn post_bulk_collections(data: Json<BulkCollectionsData>, headers: Headers
         }
         // Upstream rejects sharing an item held only in somebody else's My Items,
         // even when all destination collections are ordinary shared collections.
-        if !data.remove_collections
-            && CollectionCipher::find_my_items_owners_if_only(&cipher.uuid, &conn)
-                .await
-                .is_some_and(|owners| owners.iter().any(|owner| owner != &headers.user.uuid))
-        {
+        if !data.remove_collections && cipher.is_personal_to_another_member(&headers.user.uuid, &conn).await {
             err_code!("Resource not found", "Cannot share another member's My Items", 404)
         }
         ciphers.push(cipher);
@@ -3734,9 +3759,6 @@ async fn recover_account(
     if member.reset_password_key.is_none() {
         err!("Password reset not or not correctly enrolled");
     }
-    if member.status != (MembershipStatus::Confirmed as i32) {
-        err!("Organization user must be confirmed for password reset functionality");
-    }
 
     let fallback_2fa_email = req.reset_two_factor
         && CONFIG.mail_enabled()
@@ -4173,17 +4195,33 @@ async fn put_reset_password_enrollment(
 //       We need to convert all keys so they have the first character to be a lowercase.
 //       Else the export will be just an empty JSON file.
 // Exports the whole vault of the organization, for an Owner, an Admin or a Custom member with Access import/export.
-// Vaultwarden does not yet support exporting only managed collections!
+// Every other member gets the collections they manage, with the items in them, which only the CLI asks for.
 // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/Tools/Controllers/OrganizationExportController.cs#L52
 #[get("/organizations/<org_id>/export")]
-async fn get_org_export(org_id: OrganizationId, headers: AccessImportExportHeaders, conn: DbConn) -> JsonResult {
-    if org_id != headers.org_id {
-        err!("Organization not found", "Organization id's do not match");
-    }
+async fn get_org_export(org_id: OrganizationId, headers: Headers, conn: DbConn) -> JsonResult {
+    let user_id = &headers.user.uuid;
+    let Some(member) = Membership::find_confirmed_by_user_and_org(user_id, &org_id, &conn).await else {
+        err_code!("Resource not found.", "User is not a confirmed member of the organization", Status::NotFound.code);
+    };
+
+    let (collections, ciphers) = if member.atype >= MembershipType::Admin
+        || member.has_custom_permission(CustomPermission::AccessImportExport)
+    {
+        let ciphers = get_org_details_impl(&org_id, &headers.host, user_id, false, None, &conn).await?;
+        (get_org_collections_impl(&org_id, &conn).await, ciphers)
+    } else {
+        // Like upstream, everyone also manages their own My Items collection
+        let manageable = Collection::find_explicitly_manageable_by_user(&org_id, user_id, &conn).await;
+        let mut managed = Collection::find_by_organization(&org_id, &conn).await;
+        managed.retain(|c| manageable.contains(&c.uuid) || c.default_user_uuid.as_ref() == Some(user_id));
+        let ids = managed.iter().map(|c| c.uuid.clone()).collect();
+        let ciphers = get_org_details_impl(&org_id, &headers.host, user_id, true, Some(&ids), &conn).await?;
+        (managed.iter().map(Collection::to_json).collect(), ciphers)
+    };
 
     Ok(Json(json!({
-        "collections": convert_json_key_lcase_first(get_org_collections_impl(&org_id, &conn).await),
-        "ciphers": convert_json_key_lcase_first(get_org_details_impl(&org_id, &headers.host, &headers.user.uuid, false, &conn).await?),
+        "collections": convert_json_key_lcase_first(collections),
+        "ciphers": convert_json_key_lcase_first(ciphers),
     })))
 }
 
@@ -4491,11 +4529,12 @@ mod tests {
                     get_groups(org_id.clone(), directory_headers(&member, &conn).await, db.conn()).await.is_ok(),
                     allowed
                 );
-                let users =
-                    get_org_user_mini_details(org_id.clone(), directory_headers(&member, &conn).await, db.conn()).await;
-                assert_eq!(users.is_ok(), allowed);
-                if allowed {
-                    assert_eq!(users.unwrap().0["data"].as_array().unwrap().len(), 1);
+                // Every confirmed member may list the basic member details
+                let headers = directory_headers(&member, &conn).await.into();
+                let users = get_org_user_mini_details(org_id.clone(), headers, db.conn()).await;
+                assert_eq!(users.is_ok(), status == 2 && org_id == &org.uuid);
+                if let Ok(users) = users {
+                    assert_eq!(users.0["data"].as_array().unwrap().len(), 1);
                 }
                 assert!(
                     get_groups_details(org_id.clone(), directory_headers(&member, &conn).await, db.conn())
