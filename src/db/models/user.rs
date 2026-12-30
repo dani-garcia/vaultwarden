@@ -21,8 +21,8 @@ use crate::{
 use macros::UuidFromParam;
 
 use super::{
-    AuthRequest, Cipher, Collection, Device, EmergencyAccess, Favorite, Folder, Membership, MembershipType, TwoFactor,
-    TwoFactorIncomplete, UserSignatureKeyPair, WebauthnCredential,
+    Archive, AuthRequest, Cipher, Collection, Device, EmergencyAccess, Favorite, Folder, Membership, MembershipType,
+    TwoFactor, TwoFactorIncomplete, UserSignatureKeyPair, WebauthnCredential,
 };
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset, Selectable)]
@@ -522,6 +522,7 @@ impl User {
         Collection::release_all_by_user(&self.uuid, &self.email, conn).await?;
         Cipher::delete_all_by_user(&self.uuid, conn).await?;
         Favorite::delete_all_by_user(&self.uuid, conn).await?;
+        Archive::delete_all_by_user(&self.uuid, conn).await?;
         Folder::delete_all_by_user(&self.uuid, conn).await?;
         AuthRequest::delete_all_by_user(&self.uuid, conn).await?;
         Device::delete_all_by_user(&self.uuid, conn).await?;
@@ -529,6 +530,7 @@ impl User {
         TwoFactorIncomplete::delete_all_by_user(&self.uuid, conn).await?;
         UserSignatureKeyPair::delete_all_by_user(&self.uuid, conn).await?;
         WebauthnCredential::delete_all_by_user(&self.uuid, conn).await?;
+        SsoUser::delete(&self.uuid, conn).await?;
         Invitation::take(&self.email, conn).await; // Delete invitation if any
 
         conn.run(move |conn| {
@@ -878,5 +880,51 @@ mod tests {
         assert!(!user(Some("2.iv|data|mac"), Some(2)).has_v2_encryption());
         assert!(!user(Some("7"), Some(2)).has_v2_encryption());
         assert!(!user(None, Some(2)).has_v2_encryption());
+    }
+
+    #[cfg(sqlite)]
+    #[test]
+    fn deleting_user_removes_sso_link_and_archives() {
+        use crate::db::test_db;
+        use diesel::connection::SimpleConnection;
+
+        test_db::run(async |db| {
+            let conn = db.conn();
+            // Bundled libsqlite3-sys compiles with SQLITE_DEFAULT_FOREIGN_KEYS=1, while system
+            // SQLite (`sqlite_system`) defaults to OFF; test without relying on ON DELETE CASCADE.
+            conn.run(|c| c.batch_execute("PRAGMA foreign_keys = OFF")).await.unwrap();
+
+            let org = test_db::organization(&conn).await;
+            let mut org_cipher = Cipher::new(2);
+            org_cipher.name = "Org cipher".into();
+            org_cipher.organization_uuid = Some(org.uuid);
+            org_cipher.save(&conn).await.unwrap();
+
+            let mut user = User::new("sso-user@example.com", None);
+            user.save(&conn).await.unwrap();
+
+            let identifier = OIDCIdentifier::from("https://idp.example.com/sub-1");
+            let sso_user = SsoUser {
+                user_uuid: user.uuid.clone(),
+                identifier: identifier.clone(),
+            };
+            sso_user.save(&conn).await.unwrap();
+            Archive::save(&user.uuid, &org_cipher.uuid, Utc::now().naive_utc(), &conn).await.unwrap();
+
+            user.delete(&conn).await.unwrap();
+
+            assert!(SsoUser::find_by_user(&user.uuid, &conn).await.is_none());
+            assert_eq!(Archive::find_by_user(&user.uuid, &conn).await, Vec::new());
+
+            // Re-registering the same SSO identifier for a new user must succeed.
+            let mut recreated = User::new("sso-user@example.com", None);
+            recreated.save(&conn).await.unwrap();
+            let relinked = SsoUser {
+                user_uuid: recreated.uuid.clone(),
+                identifier,
+            };
+            relinked.save(&conn).await.unwrap();
+            assert!(SsoUser::find_by_user(&recreated.uuid, &conn).await.is_some());
+        });
     }
 }

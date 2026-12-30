@@ -3024,6 +3024,7 @@ async fn revoke_member_impl(
                 err!("You can only manage Users and Custom members")
             }
             if member.atype == MembershipType::Owner
+                && member.has_status(MembershipStatus::Confirmed)
                 && Membership::count_confirmed_by_org_and_type(org_id, MembershipType::Owner, conn).await <= 1
             {
                 err!("Organization must have at least one confirmed owner")

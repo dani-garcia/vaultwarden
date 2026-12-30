@@ -18,7 +18,7 @@ repos:
 
   # When this version is updated, do not forget to update this in `.github/workflows/typos.yaml` too
   - repo: https://github.com/crate-ci/typos
-    rev: 276087d9a4f06398b3e04825487805e2d7375888 # v1.52.2
+    rev: 530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
     hooks:
       - id: typos
         always_run: true

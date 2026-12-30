@@ -609,6 +609,7 @@ impl Cipher {
         CollectionCipher::delete_all_by_cipher(&self.uuid, conn).await?;
         Attachment::delete_all_by_cipher(&self.uuid, conn).await?;
         Favorite::delete_all_by_cipher(&self.uuid, conn).await?;
+        Archive::delete_all_by_cipher(&self.uuid, conn).await?;
 
         conn.run(move |conn| {
             diesel::delete(ciphers::table.filter(ciphers::uuid.eq(&self.uuid)))
@@ -1547,3 +1548,35 @@ impl Cipher {
     UuidFromParam,
 )]
 pub struct CipherId(String);
+
+#[cfg(all(test, sqlite))]
+mod tests {
+    use super::*;
+    use crate::db::test_db;
+    use diesel::connection::SimpleConnection;
+
+    #[test]
+    fn deleting_cipher_removes_archives() {
+        test_db::run(async |db| {
+            let conn = db.conn();
+            // Bundled libsqlite3-sys compiles with SQLITE_DEFAULT_FOREIGN_KEYS=1, while system
+            // SQLite (`sqlite_system`) defaults to OFF; test without relying on ON DELETE CASCADE.
+            conn.run(|c| c.batch_execute("PRAGMA foreign_keys = OFF")).await.unwrap();
+
+            let mut user = User::new("archive-cipher@example.com", None);
+            user.save(&conn).await.unwrap();
+
+            let mut cipher = Cipher::new(2);
+            cipher.name = "Archived".into();
+            cipher.user_uuid = Some(user.uuid.clone());
+            cipher.save(&conn).await.unwrap();
+            cipher.set_archived_at(Utc::now().naive_utc(), &user.uuid, &conn).await.unwrap();
+
+            assert_eq!(Archive::find_by_user(&user.uuid, &conn).await.len(), 1);
+
+            cipher.delete(&conn).await.unwrap();
+
+            assert_eq!(Archive::find_by_user(&user.uuid, &conn).await, Vec::new());
+        });
+    }
+}

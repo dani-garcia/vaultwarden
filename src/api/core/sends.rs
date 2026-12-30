@@ -294,6 +294,11 @@ fn create_send(data: SendData, user_id: UserId) -> ApiResult<Send> {
         err!("Email are disabled, cannot send verification code");
     }
 
+    // Like on an edit, saving it without a password would open the Send to everyone
+    if data.auth_type == SendAuthType::Password && data.password.is_none() {
+        err!("A password is required")
+    }
+
     let max_access_count = match data.max_access_count {
         Some(m) => Some(m.into_i32()?),
         _ => None,
@@ -953,6 +958,21 @@ mod tests {
             assert!(!send.is_item_available(&conn).await);
             let deleted = Send::find_by_deleted_item(&conn).await;
             assert!(deleted.len() == 1 && deleted[0].uuid == send.uuid);
+        });
+    }
+
+    #[test]
+    fn password_protected_sends_need_a_password() {
+        test_db::run(async |_| {
+            let create = |password: Option<&str>| {
+                let data = json!({
+                    "type": 0, "authType": 1, "key": "2.key", "name": "2.name", "text": {"text": "2.text"},
+                    "password": password, "disabled": false, "deletionDate": Utc::now() + TimeDelta::days(1),
+                });
+                create_send(serde_json::from_value(data).unwrap(), "user".to_owned().into())
+            };
+            assert!(create(None).is_err());
+            assert!(create(Some("hash")).is_ok_and(|send| send.password_hash.is_some()));
         });
     }
 }

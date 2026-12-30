@@ -234,8 +234,7 @@ mod s3 {
         let mut builder = config.into_builder();
 
         if use_aws_sdk_credentials {
-            builder =
-                builder.credential_provider_chain(ProvideCredentialChain::new().push(OpenDALS3CredentialProvider));
+            builder = builder.credential_provider(ProvideCredentialChain::new().push(OpenDALS3CredentialProvider));
         }
 
         let http_transport = opendal::HttpTransporter::new(ReqwestTransport::new(HTTP_CLIENT.clone()));
@@ -274,6 +273,26 @@ mod tests {
 #[cfg(all(test, s3))]
 mod s3_tests {
     use super::*;
+
+    #[test]
+    fn supports_recursive_s3_deletion() {
+        crate::crypto::install_rustls_crypto_provider();
+
+        let path = "s3://bucket/base?region=us-west-2&access_key_id=test-key&secret_access_key=test-secret";
+        let operator = operator_for_path(path).expect("S3 operator");
+        assert!(operator.info().capability().delete_with_recursive());
+    }
+
+    #[tokio::test]
+    async fn signs_s3_requests_with_explicit_credentials() {
+        crate::crypto::install_rustls_crypto_provider();
+
+        let path = "s3://bucket/base?region=us-west-2&access_key_id=test-key&secret_access_key=test-secret";
+        let operator = operator_for_path(path).expect("S3 operator");
+        let request = operator.presign_stat("test", std::time::Duration::from_secs(60)).await.expect("signed request");
+
+        assert!(request.uri().query().expect("signed query").contains("X-Amz-Signature="));
+    }
 
     #[test]
     fn joins_s3_path_before_query_string() {
