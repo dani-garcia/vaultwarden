@@ -13,6 +13,7 @@ use crate::{
     CONFIG,
     api::EmptyResult,
     config::PathType,
+    crypto::{self, PasswordHash},
     db::{
         DbConn, DbPool,
         schema::{sends, sends_otp},
@@ -40,6 +41,7 @@ pub struct Send {
     pub data: String,
     pub akey: String,
     pub password_hash: Option<Vec<u8>>,
+    // Only used for legacy hashes
     password_salt: Option<Vec<u8>>,
     password_iter: Option<i32>,
 
@@ -121,28 +123,20 @@ impl Send {
     }
 
     pub fn set_password(&mut self, password: Option<&str>) {
-        const PASSWORD_ITER: i32 = 100_000;
+        const PASSWORD_ITER: u32 = 100_000;
 
-        if let Some(password) = password {
-            self.password_iter = Some(PASSWORD_ITER);
-            let salt = crate::crypto::get_random_bytes::<64>().to_vec();
-            let hash = crate::crypto::hash_password(password.as_bytes(), &salt, PASSWORD_ITER as u32);
-            self.password_salt = Some(salt);
-            self.password_hash = Some(hash);
-        } else {
-            self.password_iter = None;
-            self.password_salt = None;
-            self.password_hash = None;
-        }
+        self.password_hash = password.map(|p| crypto::hash_password(p.as_bytes(), PASSWORD_ITER));
+        self.password_salt = None;
+        self.password_iter = None;
     }
 
     pub fn check_password(&self, password: &str) -> bool {
-        match (&self.password_hash, &self.password_salt, self.password_iter) {
-            (Some(hash), Some(salt), Some(iter)) => {
-                crate::crypto::verify_password_hash(password.as_bytes(), salt, hash, iter.cast_unsigned())
-            }
-            _ => false,
-        }
+        self.password_hash.as_ref().is_some_and(|hash| {
+            let salt = self.password_salt.as_deref().unwrap_or_default();
+            let iterations = self.password_iter.unwrap_or_default();
+            PasswordHash::from_columns(hash, salt, iterations)
+                .is_ok_and(|hash| hash.verify(password.as_bytes()).is_ok())
+        })
     }
 
     pub async fn creator_identifier(&self, conn: &DbConn) -> Option<String> {

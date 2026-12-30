@@ -250,8 +250,9 @@ mimalloc = { version = "3.7.3", optional = true, default-features = false, featu
 
 which = "8.0.7"
 
-# Argon2 library with support for the PHC format
+# Argon2 and PBKDF2 libraries with support for the PHC format
 argon2 = "0.6.0"
+pbkdf2 = { version = "0.13.0", features = ["phc"] }
 
 # Reading a password from the cli for generating the Argon2id ADMIN_TOKEN
 rpassword = "7.5.5"
@@ -320,9 +321,15 @@ debug-assertions = false
 strip = "symbols"
 panic = "abort"
 
-# Always build argon2 using opt-level 3
+# Always build argon2 and pbkdf2 (which uses sha2) using opt-level 3
 # This is a huge speed improvement during testing
 [profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.pbkdf2]
+opt-level = 3
+
+[profile.dev.package.sha2]
 opt-level = 3
 
 # Linting config

@@ -1,16 +1,21 @@
 //
 // PBKDF2 derivation
 //
-use std::num::NonZeroU32;
-
-use aws_lc_rs::{digest, hmac, pbkdf2};
+use argon2::{
+    Argon2,
+    password_hash::{self, PasswordHasher, PasswordVerifier, phc},
+};
+use aws_lc_rs::{digest, hmac};
 use data_encoding::{Encoding, HEXLOWER};
+use pbkdf2::{Algorithm, Params, Pbkdf2};
 use rsa::PrivateKey;
 
 use crate::error::Error;
 
-const DIGEST_ALG: pbkdf2::Algorithm = pbkdf2::PBKDF2_HMAC_SHA256;
-const OUTPUT_LEN: usize = digest::SHA256_OUTPUT_LEN;
+/// The algorithm of new password hashes. Master passwords which use another one are re-hashed on the next login.
+const DEFAULT_PASSWORD_ALGORITHM: Algorithm = Algorithm::Pbkdf2Sha512;
+const LEGACY_DIGEST_ALG: Algorithm = Algorithm::Pbkdf2Sha256;
+const LEGACY_OUTPUT_LEN: usize = digest::SHA256_OUTPUT_LEN;
 
 pub fn install_rustls_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
@@ -55,18 +60,82 @@ pub fn rsa_spki_der(private_key: &PrivateKey) -> Result<rsa::pkcs8::Document, Er
     private_key.as_public_key().to_public_key_der().map_err(Into::into)
 }
 
-pub fn hash_password(secret: &[u8], salt: &[u8], iterations: u32) -> Vec<u8> {
-    let mut out = vec![0u8; OUTPUT_LEN]; // Initialize array with zeros
-
-    let iterations = NonZeroU32::new(iterations).expect("Iterations can't be zero");
-    pbkdf2::derive(DIGEST_ALG, iterations, salt, secret, &mut out);
-
-    out
+/// Returns a PHC string: `$<algorithm>$i=<iterations>,l=<length>$<salt>$<hash>`
+pub fn hash_password(secret: &[u8], iterations: u32) -> Vec<u8> {
+    let params = Params::new(iterations).expect("Iterations can't be below 1000");
+    let hash =
+        Pbkdf2::new(DEFAULT_PASSWORD_ALGORITHM, params).hash_password_with_salt(secret, &get_random_bytes::<16>());
+    hash.expect("Error hashing password").to_string().into_bytes()
 }
 
-pub fn verify_password_hash(secret: &[u8], salt: &[u8], previous: &[u8], iterations: u32) -> bool {
-    let iterations = NonZeroU32::new(iterations).expect("Iterations can't be zero");
-    pbkdf2::verify(DIGEST_ALG, iterations, salt, secret, previous).is_ok()
+/// A stored password hash as a PHC value. Only the salt of a legacy hash is separate, it is too long for that.
+pub struct PasswordHash {
+    phc: phc::PasswordHash,
+    legacy_salt: Option<Vec<u8>>,
+}
+
+impl PasswordHash {
+    pub fn from_phc(phc: &str) -> password_hash::Result<Self> {
+        Ok(Self {
+            phc: phc::PasswordHash::new(phc)?,
+            legacy_salt: None,
+        })
+    }
+
+    /// Legacy hashes are plain bytes, always shorter than a PHC string. Only they use the other two columns.
+    pub fn from_columns(hash: &[u8], legacy_salt: &[u8], legacy_iterations: i32) -> password_hash::Result<Self> {
+        if hash.len() != LEGACY_OUTPUT_LEN {
+            return Self::from_phc(str::from_utf8(hash).map_err(|_| password_hash::Error::EncodingInvalid)?);
+        }
+        Ok(Self {
+            phc: phc::PasswordHash {
+                algorithm: LEGACY_DIGEST_ALG.into(),
+                version: None,
+                params: Params::new(legacy_iterations.cast_unsigned())?.try_into()?,
+                salt: None,
+                hash: Some(phc::Output::new(hash)?),
+            },
+            legacy_salt: Some(legacy_salt.to_vec()),
+        })
+    }
+
+    fn algorithm(&self) -> &str {
+        self.phc.algorithm.as_str()
+    }
+
+    /// `None` if the algorithm has no such parameter
+    pub fn iterations(&self) -> Option<u32> {
+        self.phc.params.get_decimal("i")
+    }
+
+    /// True if the hash uses another algorithm than the default or fewer iterations than required
+    pub fn needs_rehash(&self, min_iterations: u32) -> bool {
+        self.algorithm() != DEFAULT_PASSWORD_ALGORITHM.to_str()
+            || self.iterations().is_some_and(|iterations| iterations < min_iterations)
+    }
+
+    pub fn verify(&self, secret: &[u8]) -> password_hash::Result<()> {
+        if let Some(legacy_salt) = &self.legacy_salt {
+            return self.verify_legacy(secret, legacy_salt);
+        }
+        match self.algorithm() {
+            "argon2d" | "argon2i" | "argon2id" => Argon2::default().verify_password(secret, &self.phc),
+            "pbkdf2-sha256" | "pbkdf2-sha512" => Pbkdf2::default().verify_password(secret, &self.phc),
+            _ => Err(password_hash::Error::Algorithm),
+        }
+    }
+
+    fn verify_legacy(&self, secret: &[u8], legacy_salt: &[u8]) -> password_hash::Result<()> {
+        let mut computed = [0u8; LEGACY_OUTPUT_LEN];
+        let pbkdf2 = Pbkdf2::new(LEGACY_DIGEST_ALG, Params::try_from(&self.phc)?);
+        pbkdf2.hash_password_into(secret, legacy_salt, &mut computed);
+        // The comparison takes constant time
+        if self.phc.hash == Some(phc::Output::new(&computed)?) {
+            Ok(())
+        } else {
+            Err(password_hash::Error::PasswordInvalid)
+        }
+    }
 }
 
 //
@@ -165,4 +234,46 @@ pub fn ct_eq<T: AsRef<[u8]>, U: AsRef<[u8]>>(a: T, b: U) -> bool {
 //
 pub fn sha256_hex(data: &[u8]) -> String {
     HEXLOWER.encode(digest::digest(&digest::SHA256, data).as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use data_encoding::BASE64;
+
+    use super::*;
+
+    #[test]
+    fn password_hashes() {
+        let secret = b"r5CFRR+n9NQI8a525FY+0BPR0HGOjVJX0cR1KEMnIOo=";
+        let legacy_salt = BASE64
+            .decode(b"Hm5QIGbnBZVhUTOKb2yaTbUyYk9cPbXuGhVJg5cfYCSAEw4gE19rH1dHR/DWBMu/W5PiSd+L6+U8pKsTaFN1YA==")
+            .unwrap();
+        let legacy_hash = BASE64.decode(b"dLjLK8MbYd6fHdquS6F94bkgUu/HrkktN02tHuiLfj4=").unwrap();
+        // From Bitwarden's own tests, as a PHC string
+        let bitwarden_hash =
+            b"$pbkdf2-sha512$i=100000,l=32$eRIe0Rv29QQbJ6p4RZ+9qA$vJNqzVcW+Oh9SeG8HP2tXy5FeAeJbig97ckI5Tae7k8";
+        let new_hash = hash_password(secret, 600_000);
+        let admin_token = Argon2::default().hash_password_with_salt(secret, b"saltsalt").unwrap().to_string();
+
+        for (hash, algorithm, iterations, needs_rehash) in [
+            (PasswordHash::from_columns(&legacy_hash, &legacy_salt, 600_000), "pbkdf2-sha256", Some(600_000), true),
+            (PasswordHash::from_columns(&new_hash, b"", 0), DEFAULT_PASSWORD_ALGORITHM.to_str(), Some(600_000), false),
+            (PasswordHash::from_columns(bitwarden_hash, b"", 0), "pbkdf2-sha512", Some(100_000), true),
+            (PasswordHash::from_phc(&admin_token), "argon2id", None, true),
+        ] {
+            let hash = hash.unwrap();
+            assert_eq!((hash.algorithm(), hash.iterations()), (algorithm, iterations));
+            assert_eq!(hash.needs_rehash(600_000), needs_rehash);
+            assert!(hash.verify(secret).is_ok());
+            assert!(matches!(hash.verify(b"wrong"), Err(password_hash::Error::PasswordInvalid)));
+        }
+
+        // An invited user has no password yet
+        assert!(PasswordHash::from_columns(b"", &legacy_salt, 600_000).is_err());
+        // Damaged: the end of the hash is missing
+        let damaged = PasswordHash::from_columns(&bitwarden_hash[..80], b"", 0);
+        assert!(damaged.and_then(|hash| hash.verify(secret)).is_err());
+        let unknown = PasswordHash::from_columns(b"$unknown$i=600000$c2FsdHNhbHQ$aGFzaGhhc2hoYXNo", b"", 0).unwrap();
+        assert!(matches!(unknown.verify(secret), Err(password_hash::Error::Algorithm)));
+    }
 }

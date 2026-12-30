@@ -2,13 +2,12 @@ use chrono::{NaiveDateTime, TimeDelta, Utc};
 use derive_more::{AsRef, Deref, Display, From};
 use diesel::prelude::*;
 use serde_json::Value;
-use std::cmp;
 
 use crate::{
     CONFIG,
     api::EmptyResult,
     auth::DEFAULT_ACCESS_VALIDITY,
-    crypto,
+    crypto::{self, PasswordHash},
     db::{
         DbConn,
         models::DeviceId,
@@ -44,6 +43,7 @@ pub struct User {
     pub name: String,
 
     pub password_hash: Vec<u8>,
+    // Only used for legacy hashes, empty and 0 otherwise
     pub salt: Vec<u8>,
     pub password_iterations: i32,
     pub password_hint: Option<String>,
@@ -208,12 +208,11 @@ impl User {
     }
 
     pub fn check_valid_password(&self, password: &str) -> bool {
-        crypto::verify_password_hash(
-            password.as_bytes(),
-            &self.salt,
-            &self.password_hash,
-            self.password_iterations.cast_unsigned(),
-        )
+        self.stored_password_hash().is_some_and(|hash| hash.verify(password.as_bytes()).is_ok())
+    }
+
+    fn stored_password_hash(&self) -> Option<PasswordHash> {
+        PasswordHash::from_columns(&self.password_hash, &self.salt, self.password_iterations).ok()
     }
 
     /// Upstream's `GetMasterPasswordSalt`: there is no separate salt, so the normalized email
@@ -248,9 +247,18 @@ impl User {
         allow_next_route: Option<Vec<String>>,
         conn: &DbConn,
     ) -> EmptyResult {
-        self.password_iterations = cmp::max(self.password_iterations, CONFIG.password_iterations());
-        self.password_hash =
-            crypto::hash_password(password.as_bytes(), &self.salt, self.password_iterations.cast_unsigned());
+        let configured_iterations = CONFIG.password_iterations().cast_unsigned();
+        // Never lower the iterations, unless the algorithm changes
+        let iterations = self.stored_password_hash().map_or(configured_iterations, |hash| {
+            if hash.needs_rehash(configured_iterations) {
+                configured_iterations
+            } else {
+                hash.iterations().unwrap_or(configured_iterations)
+            }
+        });
+        self.password_hash = crypto::hash_password(password.as_bytes(), iterations);
+        self.salt = Vec::new();
+        self.password_iterations = 0;
 
         if let Some(route) = allow_next_route {
             self.set_stamp_exception(route);
@@ -479,23 +487,21 @@ impl User {
     }
 
     pub async fn check_persist_kdf_upgrade(&mut self, pwd_hash: &str, conn: &DbConn) -> EmptyResult {
-        if self.password_iterations < CONFIG.password_iterations() {
-            let old_iteration = self.password_iterations;
+        let min_iterations = CONFIG.password_iterations().cast_unsigned();
+        if self.stored_password_hash().is_some_and(|hash| hash.needs_rehash(min_iterations)) {
             let old_hash = self.password_hash.clone();
 
             self.set_password(pwd_hash, None, false, None, conn).await?;
 
             conn.run(move |conn| {
                 diesel::update(
-                    users::table
-                        .filter(users::uuid.eq(&self.uuid))
-                        .filter(users::password_iterations.eq(old_iteration))
-                        .filter(users::password_hash.eq(old_hash)),
+                    users::table.filter(users::uuid.eq(&self.uuid)).filter(users::password_hash.eq(old_hash)),
                 )
                 .set((
                     users::updated_at.eq(Utc::now().naive_utc()),
-                    users::password_iterations.eq(&self.password_iterations),
                     users::password_hash.eq(&self.password_hash),
+                    users::salt.eq(&self.salt),
+                    users::password_iterations.eq(self.password_iterations),
                 ))
                 .execute(conn)
                 .map_res("Error updating user KDF iterations")

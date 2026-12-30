@@ -3743,6 +3743,8 @@ checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
 dependencies = [
  "digest 0.11.3",
  "hmac",
+ "password-hash",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -6145,6 +6147,7 @@ dependencies = [
  "opendal-http-transport-reqwest",
  "openidconnect",
  "pastey",
+ "pbkdf2",
  "percent-encoding",
  "pico-args",
  "rand 0.10.5",
