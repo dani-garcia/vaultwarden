@@ -26,6 +26,8 @@ pub fn rsa_private_key() -> Result<PrivateKey, Error> {
 
 pub fn rsa_from_pem(pem: &str) -> Result<PrivateKey, Error> {
     use rsa::{pkcs1::DecodeRsaPrivateKey, pkcs8::DecodePrivateKey};
+    // Unlike OpenSSL, the PEM parser rejects whitespace after the END line
+    let pem = pem.trim();
     PrivateKey::from_pkcs1_pem(pem).or_else(|_e| PrivateKey::from_pkcs8_pem(pem).map_err(Into::into))
 }
 
@@ -165,4 +167,24 @@ pub fn ct_eq<T: AsRef<[u8]>, U: AsRef<[u8]>>(a: T, b: U) -> bool {
 //
 pub fn sha256_hex(data: &[u8]) -> String {
     HEXLOWER.encode(digest::digest(&digest::SHA256, data).as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rsa_pem_with_trailing_whitespace_is_accepted() {
+        use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+
+        let key = rsa_private_key().unwrap();
+        let pkcs1 = rsa_priv_pem(&key).unwrap();
+        let pkcs8 = key.to_pkcs8_pem(LineEnding::LF).unwrap();
+
+        for pem in [pkcs1.as_str(), pkcs8.as_str()] {
+            for trailing in ["", "\n", "\r\n", " \n\n"] {
+                assert!(rsa_from_pem(&format!("{pem}{trailing}")).unwrap() == key, "trailing {trailing:?}");
+            }
+        }
+    }
 }
