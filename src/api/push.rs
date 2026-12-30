@@ -172,7 +172,7 @@ pub async fn push_cipher_update(ut: UpdateType, cipher: &Cipher, device: &Device
     };
 
     if Device::check_user_has_push_device(user_id, conn).await {
-        send_to_push_relay(json!({
+        tokio::task::spawn(send_to_push_relay(json!({
             "userId": user_id,
             "organizationId": null,
             "deviceId": device.push_uuid, // Should be the records unique uuid of the acting device (unique uuid per user/device)
@@ -187,8 +187,7 @@ pub async fn push_cipher_update(ut: UpdateType, cipher: &Cipher, device: &Device
             },
             "clientType": null,
             "installationId": null
-        }))
-        .await;
+        })));
     }
 }
 
@@ -341,5 +340,44 @@ pub async fn push_auth_response(user_id: &UserId, auth_request_id: &AuthRequestI
             "clientType": null,
             "installationId": null
         })));
+    }
+}
+
+#[cfg(all(test, sqlite))]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+    use crate::{crypto, db::test_db};
+
+    #[test]
+    fn cipher_update_does_not_wait_for_the_push_relay() {
+        // Accepts connections but never answers, like a relay that hangs
+        let relay = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_uri = format!("https://{}", relay.local_addr().unwrap());
+        let env = [
+            ("PUSH_ENABLED", "true"),
+            ("PUSH_INSTALLATION_ID", "id"),
+            ("PUSH_INSTALLATION_KEY", "key"),
+            ("PUSH_RELAY_URI", &relay_uri),
+            ("PUSH_IDENTITY_URI", &relay_uri),
+            ("HTTP_REQUEST_BLOCK_NON_GLOBAL_IPS", "false"),
+        ];
+        test_db::run_with_env(env, async |db| {
+            // main() installs this at startup
+            crypto::install_rustls_crypto_provider();
+            let conn = db.conn();
+            let mut user = User::new("push@example.com", None);
+            user.save(&conn).await.unwrap();
+            let mut device = Device::new("device".to_owned().into(), user.uuid.clone(), "phone".to_owned(), 0);
+            device.push_token = Some("token".to_owned());
+            device.save(true, &conn).await.unwrap();
+            let mut cipher = Cipher::new(1);
+            cipher.user_uuid = Some(user.uuid);
+
+            // The request to the relay only gives up after 10 seconds
+            let update = push_cipher_update(UpdateType::SyncCipherUpdate, &cipher, &device, &conn);
+            tokio::time::timeout(Duration::from_secs(5), update).await.expect("waited for the push relay");
+        });
     }
 }
