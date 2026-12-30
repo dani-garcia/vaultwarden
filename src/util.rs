@@ -415,8 +415,11 @@ pub fn get_display_size(size: i64) -> String {
 
     let mut unit_counter = 0;
 
+    // Move up a unit once the value, rounded to the two decimals it is shown
+    // with, reaches 1024, so 1024 bytes reads "1.00 KB" and 1048575 bytes
+    // reads "1.00 MB" rather than "1024.00 bytes" and "1024.00 KB".
     loop {
-        if size > 1024. && unit_counter < UNITS.len() - 1 {
+        if (size * 100.).round() >= 102_400. && unit_counter < UNITS.len() - 1 {
             size /= 1024.;
             unit_counter += 1;
         } else {
@@ -1132,5 +1135,20 @@ mod http_date_tests {
 
         let day_two = chrono::Utc.with_ymd_and_hms(2026, 12, 17, 23, 5, 9).unwrap().with_timezone(&Local);
         assert_eq!(format_datetime_http(&day_two), "Thu, 17 Dec 2026 23:05:09 GMT");
+    }
+}
+
+#[cfg(test)]
+mod display_size_tests {
+    use super::get_display_size;
+
+    #[test]
+    fn display_size_moves_up_a_unit_at_1024() {
+        assert_eq!(get_display_size(1023), "1023.00 bytes");
+        assert_eq!(get_display_size(1024), "1.00 KB");
+        assert_eq!(get_display_size(1536), "1.50 KB");
+        assert_eq!(get_display_size(1024 * 1024 - 6), "1023.99 KB");
+        assert_eq!(get_display_size(1024 * 1024 - 1), "1.00 MB");
+        assert_eq!(get_display_size(1024 * 1024 * 1024 - 1), "1.00 GB");
     }
 }
