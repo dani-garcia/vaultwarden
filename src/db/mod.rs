@@ -342,17 +342,23 @@ impl DbConnType {
     }
 }
 
-/// The statement that starts a transaction on this connection.
+/// The statements that start a transaction on this connection.
 ///
 /// SQLite takes the write lock up front: with a deferred `BEGIN`, a transaction that reads
 /// before it writes fixes a read snapshot, and upgrading it after another connection has
 /// committed fails immediately with "database is locked" instead of waiting out
 /// `busy_timeout`. `BEGIN IMMEDIATE` acquires the lock before the first read, so contention
-/// waits. MySQL and PostgreSQL have no such snapshot-upgrade failure and keep plain `BEGIN`.
+/// waits.
+///
+/// MySQL and MariaDB would keep reading what was committed at the first read of the transaction.
+/// Since 11.6.2, MariaDB then refuses to write or lock a row that changed after it ("Record has
+/// changed since last read"), such as a user whose revision another request bumped while this one
+/// gives them access. Every statement reads what is committed by then instead, which PostgreSQL
+/// does by default.
 fn begin_transaction_stmt(conn: &DbConnInner) -> &'static str {
     match conn {
         #[cfg(mysql)]
-        DbConnInner::Mysql(_) => "BEGIN",
+        DbConnInner::Mysql(_) => "SET TRANSACTION ISOLATION LEVEL READ COMMITTED; BEGIN",
         #[cfg(postgresql)]
         DbConnInner::Postgresql(_) => "BEGIN",
         #[cfg(sqlite)]
