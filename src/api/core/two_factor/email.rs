@@ -38,6 +38,8 @@ struct SendEmailLoginData {
     master_password_hash: Option<String>,
     auth_request_id: Option<AuthRequestId>,
     auth_request_access_code: Option<String>,
+    #[serde(rename = "ssoEmail2FaSessionToken", alias = "SsoEmail2FaSessionToken")]
+    sso_email_2fa_session_token: Option<String>,
 }
 
 /// User is trying to login and wants to use email 2FA.
@@ -57,6 +59,7 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
     let email = data.email.as_ref().filter(|e| !e.is_empty());
     let master_password_hash = data.master_password_hash.as_ref().filter(|h| !h.is_empty());
     let auth_request_id = data.auth_request_id.as_ref().filter(|a| !a.is_empty());
+    let sso_token = data.sso_email_2fa_session_token.as_ref().filter(|t| !t.is_empty());
 
     let user = if let Some(email) = email {
         let Some(user) = User::find_by_mail(email, &conn).await else {
@@ -94,6 +97,14 @@ async fn send_email_login(data: Json<SendEmailLoginData>, client_headers: Client
                 err!(
                     "AuthRequest doesn't exist",
                     "Auth request not approved, already used or expired, or invalid device, IP or code"
+                )
+            }
+        } else if let Some(sso_token) = sso_token {
+            // Issued with the "Two factor required" response, so the first login step has passed
+            if two_factor::validate_sso_email(sso_token, &user.uuid, &user.email).is_err() {
+                err!(
+                    "Username or password is incorrect. Try again",
+                    format!("IP: {}. Username: {}.", client_headers.ip.ip, email.escape_debug())
                 )
             }
         } else if let Some(device_identifier) = &data.device_identifier {
@@ -413,6 +424,19 @@ pub async fn find_and_activate_email_2fa(user_id: &UserId, conn: &DbConn) -> Emp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_send_email_login_sso_token() {
+        // As sent by the iOS and Android apps
+        for body in [
+            r#"{"email":"user@example.com","ssoEmail2FaSessionToken":"token"}"#,
+            r#"{"Email":"user@example.com","MasterPasswordHash":null,"SsoEmail2FaSessionToken":"token"}"#,
+        ] {
+            let data: SendEmailLoginData = serde_json::from_str(body).unwrap();
+            assert_eq!(data.email.as_deref(), Some("user@example.com"));
+            assert_eq!(data.sso_email_2fa_session_token.as_deref(), Some("token"));
+        }
+    }
 
     #[test]
     fn test_obscure_email_long() {

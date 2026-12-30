@@ -1124,6 +1124,9 @@ async fn json_err_twofactor(providers: &[i32], user: &User, data: &ConnectData, 
                 result["TwoFactorProviders2"][provider.to_string()] = json!({
                     "Email": email::obscure_email(&email_data.email),
                 });
+                // The mobile apps send this back to `/two-factor/send-email-login` after an SSO login
+                result["SsoEmail2faSessionToken"] =
+                    Value::String(auth::two_factor::sso_email_token(user_id.clone(), user.email.clone()));
             }
 
             None
