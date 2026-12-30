@@ -29,6 +29,11 @@ export async function policies(test, page: Page, name: string) {
     });
 }
 
+// The switch's thumb covers its input
+export async function enablePolicy(page: Page) {
+    await page.getByRole('switch', { name: 'Enable policy' }).check({ force: true });
+}
+
 export async function members(test, page: Page, name: string) {
     await test.step(`Navigate to ${name} members`, async () => {
         await page.locator('a').filter({ hasText: 'Admin Console' }).first().click();
@@ -46,13 +51,13 @@ export async function invite(test, page: Page, name: string, email: string) {
         await expect(page.getByRole('heading', { name: 'Members' })).toBeVisible();
         await page.getByRole('button', { name: 'Invite member' }).click();
         await page.getByRole('textbox', { name: 'Email * (required)', exact: true }).fill(email);
-        await page.getByRole('tab', { name: 'Collections' }).click();
-        await page.getByRole('combobox', { name: 'Permission' }).click();
+        await page.getByRole('button', { name: 'More settings' }).click();
+        await page.getByTestId('permission').getByRole('combobox').click();
         await page.getByText('Edit items', { exact: true }).click();
-        await page.getByRole('combobox', { name: 'Select collections' }).click();
+        await page.getByRole('combobox', { name: /^Collections/ }).click();
         await page.getByLabel('Options List').getByText('Default collection').click();
         await page.getByRole('columnheader', { name: 'Collection', exact: true }).click();
-        await page.getByRole('button', { name: 'Save' }).click();
+        await page.getByRole('button', { name: 'Invite', exact: true }).click();
         await utils.checkNotification(page, 'User(s) invited');
     });
 }

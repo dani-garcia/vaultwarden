@@ -18,7 +18,7 @@ repos:
 
   # When this version is updated, do not forget to update this in `.github/workflows/typos.yaml` too
   - repo: https://github.com/crate-ci/typos
-    rev: 4d9c206a77c041268485162b8e2579ad7a5cb9a3 # v1.50.0
+    rev: 530a344fe896d73d3051f14d9985d10463c95fba # v1.53.0
     hooks:
       - id: typos
         always_run: true
@@ -38,7 +38,7 @@ repos:
         description: Test the package for errors.
         entry: cargo test
         language: system
-        args: [ "--features", "sqlite,mysql,postgresql", "--" ]
+        args: [ "--features", "sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode", "--" ]
         types_or: [ rust, toml ] # Cargo.lock matches toml type which is intended
         pass_filenames: false
       - id: cargo-clippy
@@ -46,7 +46,7 @@ repos:
         description: Lint Rust sources
         entry: cargo clippy
         language: system
-        args: [ "--features", "sqlite,mysql,postgresql", "--", "-D", "warnings" ]
+        args: [ "--workspace", "--all-targets", "--features", "sqlite,mysql,postgresql,enable_mimalloc,s3,unsafe_test_mode", "--", "-D", "warnings" ]
         types_or: [ rust, toml ] # Cargo.lock matches toml type which is intended
         pass_filenames: false
       - id: check-docker-templates

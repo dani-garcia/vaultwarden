@@ -77,9 +77,17 @@ pub(crate) fn operator_for_path(path: &str) -> Result<opendal::Operator, crate::
 
 #[cfg(s3)]
 mod s3 {
+    use std::sync::LazyLock;
+
+    use opendal_http_transport_reqwest::ReqwestTransport;
     use reqwest::Url;
 
     use crate::error::Error;
+
+    static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+        // Storage endpoints are administrator-configured and may be private.
+        crate::http_client::get_reqwest_client_builder(false).build().expect("Failed to build OpenDAL HTTP client")
+    });
 
     pub(super) fn is_uri(path: &str) -> bool {
         path.starts_with("s3://")
@@ -139,8 +147,7 @@ mod s3 {
 
     fn path_segments(url: &Url) -> Vec<String> {
         url.path_segments()
-            .map(|segments| segments.filter(|segment| !segment.is_empty()).map(str::to_owned).collect())
-            .unwrap_or_default()
+            .map_or_default(|segments| segments.filter(|segment| !segment.is_empty()).map(str::to_owned).collect())
     }
 
     fn set_path_segments(url: &mut Url, segments: &[String]) {
@@ -177,12 +184,7 @@ mod s3 {
 
                 let chain = DEFAULT_CREDENTIAL_CHAIN
                     .get_or_init(|| {
-                        let reqwest_client = reqwest::Client::builder().build().unwrap();
-                        let connector = AwsReqwestConnector {
-                            client: reqwest_client,
-                        };
-
-                        let conf = ProviderConfig::default().with_http_client(connector);
+                        let conf = ProviderConfig::default().with_http_client(AwsReqwestConnector::new());
 
                         DefaultCredentialsChain::builder().configure(conf).build()
                     })
@@ -232,11 +234,12 @@ mod s3 {
         let mut builder = config.into_builder();
 
         if use_aws_sdk_credentials {
-            builder =
-                builder.credential_provider_chain(ProvideCredentialChain::new().push(OpenDALS3CredentialProvider));
+            builder = builder.credential_provider(ProvideCredentialChain::new().push(OpenDALS3CredentialProvider));
         }
 
-        Ok(opendal::Operator::new(builder)?)
+        let http_transport = opendal::HttpTransporter::new(ReqwestTransport::new(HTTP_CLIENT.clone()));
+        let context = opendal::OperationContext::new().with_http_transport(http_transport);
+        Ok(opendal::Operator::new(builder)?.with_context(context))
     }
 
     fn uri_has_option(uri: &opendal::OperatorUri, names: &[&str]) -> bool {
@@ -270,6 +273,26 @@ mod tests {
 #[cfg(all(test, s3))]
 mod s3_tests {
     use super::*;
+
+    #[test]
+    fn supports_recursive_s3_deletion() {
+        crate::crypto::install_rustls_crypto_provider();
+
+        let path = "s3://bucket/base?region=us-west-2&access_key_id=test-key&secret_access_key=test-secret";
+        let operator = operator_for_path(path).expect("S3 operator");
+        assert!(operator.info().capability().delete_with_recursive());
+    }
+
+    #[tokio::test]
+    async fn signs_s3_requests_with_explicit_credentials() {
+        crate::crypto::install_rustls_crypto_provider();
+
+        let path = "s3://bucket/base?region=us-west-2&access_key_id=test-key&secret_access_key=test-secret";
+        let operator = operator_for_path(path).expect("S3 operator");
+        let request = operator.presign_stat("test", std::time::Duration::from_secs(60)).await.expect("signed request");
+
+        assert!(request.uri().query().expect("signed query").contains("X-Amz-Signature="));
+    }
 
     #[test]
     fn joins_s3_path_before_query_string() {
