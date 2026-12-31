@@ -228,7 +228,7 @@ async fn assert_credential(
 /// The user key is wrapped by an RSA key, the other keys by a symmetric one.
 fn validate_prf_key(value: &str, field: &str, user_key: bool) -> EmptyResult {
     let valid_form = if user_key {
-        crate::util::is_valid_rsa_encrypted_string(value)
+        crate::util::is_valid_unsigned_shared_key(value)
     } else {
         crate::util::is_valid_symmetric_encrypted_string(value)
     };

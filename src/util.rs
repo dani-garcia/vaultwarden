@@ -987,20 +987,36 @@ pub async fn save_temp_file(
     Ok(())
 }
 
-/// Whether `value` has the form of an RSA-encrypted string (types 3 to 6), the form of the account recovery key: the
-/// type and its number of `|` pieces like the clients' `UnsignedSharedKey` parser, and each piece canonical, padded
-/// base64, which is what the clients send.
+/// Whether `value` has the form of a key wrapped by a public key, the clients' `UnsignedSharedKey`: an RSA type (3 to 6)
+/// and its number of `|` pieces, or for a post-quantum key a tagged COSE_Encrypt message without a type. Each piece is
+/// canonical, padded base64, which is what the clients send.
 ///
-/// Ref: <https://github.com/bitwarden/sdk-internal/blob/6238472451e4fa7b5c592b4b24a84e950a258957/crates/bitwarden-crypto/src/enc_string/asymmetric.rs#L85-L119>
-pub fn is_valid_rsa_encrypted_string(value: &str) -> bool {
+/// Ref: <https://github.com/bitwarden/server/blob/9fc7739a2229d7d696b4b4a0abeaefcc00eaf4be/src/Core/Utilities/UnsignedSharedKeyAttribute.cs#L13-L91>
+pub fn is_valid_unsigned_shared_key(value: &str) -> bool {
+    const MAX_LENGTH: usize = 10_000;
+    /// CBOR tag 96, then an array of 4 items
+    const COSE_ENCRYPT_HEADER: &[u8] = &[0xD8, 0x60, 0x84];
+
+    // The decoder also accepts padding between two blocks
+    let decode = |piece: &str| {
+        data_encoding::BASE64.decode(piece.as_bytes()).ok().filter(|_| !piece.trim_end_matches('=').contains('='))
+    };
+
+    if value.len() > MAX_LENGTH {
+        return false;
+    }
     let (pieces, rest) = match value.split_once('.') {
         Some(("3" | "4", rest)) => (1, rest),
         Some(("5" | "6", rest)) => (2, rest),
-        _ => return false,
+        Some(_) => return false,
+        None => {
+            return decode(value).is_some_and(|bytes| {
+                bytes.len() > COSE_ENCRYPT_HEADER.len() && bytes.starts_with(COSE_ENCRYPT_HEADER)
+            });
+        }
     };
     let parts: Vec<&str> = rest.split('|').collect();
-    parts.len() == pieces
-        && parts.iter().all(|part| !part.is_empty() && data_encoding::BASE64.decode(part.as_bytes()).is_ok())
+    parts.len() == pieces && parts.iter().all(|part| decode(part).is_some_and(|bytes| !bytes.is_empty()))
 }
 
 /// Whether `value` has the form of a key wrapped by a symmetric key: AES-CBC-HMAC (type 2, a 16-byte IV, the
@@ -1103,12 +1119,13 @@ mod query_log_tests {
 
 #[cfg(test)]
 mod encrypted_string_tests {
-    use super::is_valid_rsa_encrypted_string as valid;
+    use super::is_valid_unsigned_shared_key as valid;
 
     #[test]
-    fn rsa_encrypted_strings_are_validated() {
+    fn rsa_wrapped_keys_are_validated() {
         assert!(valid("3.YWJjZA=="));
         assert!(valid("4.YWJjZA=="));
+        assert!(valid("5.YWJjZA==|YWJjZA=="));
         assert!(valid("6.YWJjZA==|YWJjZA=="));
         assert!(!valid("2.YWJjZA==|YWJjZA==|YWJjZA=="), "symmetric type");
         assert!(!valid("YWJjZA=="), "no type");
@@ -1116,8 +1133,31 @@ mod encrypted_string_tests {
         assert!(!valid("4.YWJjZA==|YWJjZA=="), "one piece too many");
         assert!(!valid("5.YWJjZA=="), "one piece too few");
         assert!(!valid("4.YWJjZB=="), "padding bits set");
+        assert!(!valid("4.YWJjZA==YWJj"), "padding in the middle");
         assert!(!valid("4."), "empty piece");
         assert!(!valid(""));
+        assert!(!valid(&format!("4.{}", "A".repeat(10_000))), "too long");
+    }
+
+    /// The account recovery key of the post-quantum organization test vector
+    ///
+    /// Ref: <https://github.com/bitwarden/sdk-internal/blob/e5d44db24d3a9f49ada86a60b374036a38903b76/test-vectors/organizations/pq-members-org.json>
+    const COSE_WRAPPED_KEY: &str = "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";
+
+    #[test]
+    fn cose_wrapped_keys_are_validated() {
+        assert!(valid(COSE_WRAPPED_KEY));
+        assert!(valid(&format!("2GCE{}", "A".repeat(9_996))), "longest");
+        assert!(!valid(&format!("2GCE{}", "A".repeat(10_000))), "too long");
+        assert!(!valid(&format!("4.{COSE_WRAPPED_KEY}|YWJjZA==")), "one piece too many");
+        assert!(!valid(&format!("7.{COSE_WRAPPED_KEY}")), "symmetric type");
+        assert!(!valid(&format!("{COSE_WRAPPED_KEY}|YWJjZA==")), "piece separator");
+        assert!(!valid(&COSE_WRAPPED_KEY[..COSE_WRAPPED_KEY.len() - 1]), "missing padding");
+        assert!(!valid("2GCE"), "only the header");
+        assert!(!valid("2GCEAB=="), "padding bits set");
+        assert!(!valid("2GCEAA==AAAA"), "padding in the middle");
+        assert!(!valid("2GBEAAECAw=="), "tag 96 without an array of 4");
+        assert!(!valid("2GGEAAECAw=="), "tag 97");
     }
 }
 
