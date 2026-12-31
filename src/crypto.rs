@@ -26,6 +26,8 @@ pub fn rsa_private_key() -> Result<PrivateKey, Error> {
 
 pub fn rsa_from_pem(pem: &str) -> Result<PrivateKey, Error> {
     use rsa::{pkcs1::DecodeRsaPrivateKey, pkcs8::DecodePrivateKey};
+    // Unlike OpenSSL, the PEM parser rejects whitespace after the END line
+    let pem = pem.trim();
     PrivateKey::from_pkcs1_pem(pem).or_else(|_e| PrivateKey::from_pkcs8_pem(pem).map_err(Into::into))
 }
 
