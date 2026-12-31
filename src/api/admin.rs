@@ -21,6 +21,7 @@ use crate::{
     },
     auth::{ClientIp, Secure, decode_admin, encode_jwt, generate_admin_claims},
     config::ConfigBuilder,
+    crypto::PasswordHash,
     db::{
         ACTIVE_DB_TYPE, DbConn, DbConnType, backup_sqlite, get_sql_server_version,
         models::{
@@ -233,12 +234,9 @@ fn validate_token(token: &str) -> bool {
     match CONFIG.admin_token().as_ref() {
         None => false,
         Some(t) if t.starts_with("$argon2") => {
-            use argon2::password_hash::PasswordVerifier;
-            match argon2::password_hash::phc::PasswordHash::new(t) {
-                Ok(h) => {
-                    // NOTE: hash params from `ADMIN_TOKEN` are used instead of what is configured in the `Argon2` instance.
-                    argon2::Argon2::default().verify_password(token.trim().as_ref(), &h).is_ok()
-                }
+            match PasswordHash::from_phc(t).and_then(|hash| hash.verify(token.trim().as_ref())) {
+                Ok(()) => true,
+                Err(argon2::password_hash::Error::PasswordInvalid) => false,
                 Err(e) => {
                     error!("The configured Argon2 PHC in `ADMIN_TOKEN` is invalid: {e}");
                     false
