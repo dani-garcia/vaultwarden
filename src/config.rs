@@ -2046,3 +2046,69 @@ handlebars::handlebars_helper!(webver: | web_vault_version: String |
 handlebars::handlebars_helper!(vwver: | vw_version: String |
     semver::VersionReq::parse(&vw_version).expect("Invalid Vaultwarden version compare string").matches(&VW_VERSION)
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mail_templates_only_escape_html_bodies() {
+        let hb = load_templates("");
+        let data = json!({
+            "org_name": "Smith & Sons",
+            "user_name": "Zoë O'Brien",
+            "hint": "my dog's name",
+            "url": "https://vault.example.com",
+            "img_src": "",
+            "reset_password": true,
+            "reset_2fa": true,
+            "fallback_2fa_email": false,
+        });
+
+        // Plain text parts
+        let text = hb.render("email/send_org_invite", &data).unwrap();
+        assert!(text.contains("join the *Smith & Sons* organization"));
+        let text = hb.render("email/pw_hint_some", &data).unwrap();
+        assert!(text.contains("Your hint is: *my dog's name*"));
+        let text = hb.render("email/admin_account_recovery", &data).unwrap();
+        assert!(text.contains("The master password for Zoë O'Brien has been changed."));
+
+        // The subject is the first line of the HTML template and is not HTML either, but the body is
+        let html = hb.render("email/admin_account_recovery.html", &data).unwrap();
+        let (subject, body) = html.split_once("<!---------------->").unwrap();
+        assert_eq!(subject.trim(), "Admin account recovery from Smith & Sons organization");
+        assert!(body.contains("O&#x27;Brien"));
+    }
+
+    #[test]
+    fn mail_templates_do_not_allow_html_injection() {
+        let hb = load_templates("");
+        for value in ["<h1>My Name</h1>", "><h1>My Name</h1><", "/>My Injection Here<", "--><h1>My Name", "<h1"] {
+            let mut data = json!({
+                "org_name": value,
+                "user_name": value,
+                "hint": value,
+                "url": "https://vault.example.com",
+                "img_src": "",
+                "reset_password": true,
+                "reset_2fa": true,
+                "fallback_2fa_email": false,
+            });
+            crate::mail::sanitize_data(&mut data);
+            let shown = value.replace('<', "\u{FF1C}").replace('>', "\u{FF1E}");
+
+            for template in ["email/send_org_invite", "email/pw_hint_some", "email/admin_account_recovery"] {
+                // Some clients render the plain text part as HTML
+                let text = hb.render(template, &data).unwrap();
+                let (_, body) = text.split_once("<!---------------->").unwrap();
+                assert!(body.contains(&shown), "{template}: {value}");
+                assert!(!body.contains(['<', '>']), "{template}: {value}");
+
+                let html = hb.render(&format!("{template}.html"), &data).unwrap();
+                assert!(!html.contains(value), "{template}: {value}");
+                assert!(!html.contains("<h1>My Name"), "{template}: {value}");
+            }
+        }
+    }
+}
