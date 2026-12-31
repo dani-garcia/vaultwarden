@@ -410,7 +410,7 @@ pub async fn log_send_event(event_type: EventType, send: &Send, device_type: i32
     // Whoever accesses a Send is not known, so the organizations don't get an acting user for it, unlike for the
     // owner's own changes. Upstream does credit the owner on the event without an organization.
     let org_act_user = match event_type {
-        EventType::SendAccessedText | EventType::SendAccessedFile => None,
+        EventType::SendAccessedText | EventType::SendAccessedFile | EventType::SendAccessedItem => None,
         _ => Some(owner.clone()),
     };
     let new_event = |org_uuid: Option<OrganizationId>, act_user_uuid: Option<UserId>| {
