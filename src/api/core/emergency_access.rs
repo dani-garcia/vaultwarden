@@ -745,6 +745,8 @@ async fn password_emergency_access(
 
     // change grantor_user password
     grantor_user.set_password(&new_master_password_hash, Some(new_key), true, None, &conn).await?;
+    // Disable New Device Verification since it will otherwise block logins
+    grantor_user.verify_devices = false;
     grantor_user.save(&conn).await?;
 
     // Disable TwoFactor providers since they will otherwise block logins

@@ -24,6 +24,7 @@ pub mod authenticator;
 pub mod duo;
 pub mod duo_oidc;
 pub mod email;
+pub mod new_device_verification;
 pub mod protected_actions;
 pub mod webauthn;
 pub mod yubikey;
@@ -60,6 +61,7 @@ pub fn is_twofactor_provider_usable(provider_type: &TwoFactorType, provider_data
         | TwoFactorType::EmailVerificationChallenge
         | TwoFactorType::WebauthnRegisterChallenge
         | TwoFactorType::WebauthnLoginChallenge
+        | TwoFactorType::NewDeviceVerification
         | TwoFactorType::ProtectedActions => false,
     }
 }
@@ -73,6 +75,7 @@ pub fn routes() -> Vec<Route> {
     routes.append(&mut webauthn::routes());
     routes.append(&mut yubikey::routes());
     routes.append(&mut protected_actions::routes());
+    routes.append(&mut new_device_verification::routes());
 
     routes
 }

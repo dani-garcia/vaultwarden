@@ -129,10 +129,6 @@ bit-nav-logo bit-nav-item a:before {
 bit-nav-logo bit-nav-item .bwi-shield {
   @extend %vw-hide;
 }
-/* Hide Device Login Protection button on user settings page */
-app-user-layout app-danger-zone button:nth-child(1) {
-  @extend %vw-hide;
-}
 
 /* Hide unsupported Forwarding email alias options */
 ng-dropdown-panel div.ng-dropdown-panel-items div:has(> [title="Firefox Relay"]) {
@@ -179,6 +175,13 @@ app-two-factor-auth > form > bit-form-control {
 {{#unless webauthn_2fa_supported}}
 /* Hide `Passkey` 2FA if it is not supported */
 .providers-2fa-7 {
+  @extend %vw-hide;
+}
+{{/unless}}
+
+{{#unless new_device_verification_enabled}}
+/* Hide Device Login Protection button on user settings page if it is not enabled */
+app-user-layout app-danger-zone button:nth-child(1) {
   @extend %vw-hide;
 }
 {{/unless}}

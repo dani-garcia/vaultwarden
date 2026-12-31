@@ -5,7 +5,7 @@ use webauthn_rs_core::proto::CredentialV3;
 use webauthn_rs_proto::{AttestationFormat, RegisteredExtensions};
 
 use crate::{
-    api::{EmptyResult, core::two_factor::webauthn::WebauthnRegistration},
+    api::{ApiResult, EmptyResult, core::two_factor::webauthn::WebauthnRegistration},
     db::{DbConn, schema::twofactor},
     error::MapResult,
 };
@@ -45,6 +45,8 @@ pub enum TwoFactorType {
 
     // Special type for Protected Actions verification via email
     ProtectedActions = 2000,
+    // Special type for New Device Verification via email
+    NewDeviceVerification = 2001,
 }
 
 /// Local methods
@@ -115,6 +117,19 @@ impl TwoFactor {
                     .map_res("Error saving twofactor")
             }
         }
+    }
+
+    /// Atomically replaces the data, unless another request changed or replaced the record since it was loaded.
+    /// Returns whether it did.
+    pub async fn replace_data(self, new_data: String, conn: &DbConn) -> ApiResult<bool> {
+        conn.run(move |conn| {
+            diesel::update(twofactor::table.filter(twofactor::uuid.eq(self.uuid)).filter(twofactor::data.eq(self.data)))
+                .set(twofactor::data.eq(new_data))
+                .execute(conn)
+                .map(|updated| updated == 1)
+                .map_res("Error updating twofactor")
+        })
+        .await
     }
 
     pub async fn delete(self, conn: &DbConn) -> EmptyResult {

@@ -515,7 +515,7 @@ async fn deauth_user(user_id: UserId, _token: AdminToken, conn: DbConn, nt: Noti
         }
     }
 
-    Device::delete_all_by_user(&user.uuid, &conn).await?;
+    Device::deactivate_all_by_user(&user.uuid, &conn).await?;
     user.reset_security_stamp(&conn).await?;
 
     user.save(&conn).await
@@ -531,7 +531,7 @@ async fn disable_user(user_id: UserId, _token: AdminToken, conn: DbConn, nt: Not
 
     nt.send_logout(&user, None, &conn).await;
 
-    Device::delete_all_by_user(&user.uuid, &conn).await?;
+    Device::deactivate_all_by_user(&user.uuid, &conn).await?;
 
     save_result
 }
