@@ -2690,6 +2690,7 @@ async fn put_policy(
     data: Json<PutPolicy>,
     headers: ManagePoliciesHeaders,
     conn: DbConn,
+    nt: Notify<'_>,
 ) -> JsonResult {
     if org_id != headers.org_id {
         err!("Organization not found", "Organization id's do not match");
@@ -2788,6 +2789,14 @@ async fn put_policy(
         }
     }
 
+    // Before members are revoked below: as in Bitwarden, they are still notified, and so notice that they lost access
+    let user_ids: Vec<UserId> = Membership::find_by_org(&org_id, &conn)
+        .await
+        .into_iter()
+        .filter(|member| member.has_status(MembershipStatus::Confirmed))
+        .map(|member| member.user_uuid)
+        .collect();
+
     // Bitwarden enforces these policies when they first become enabled, not on every update to an enabled policy.
     let newly_enabled = data.enabled && !is_currently_enabled;
 
@@ -2833,7 +2842,8 @@ async fn put_policy(
     )
     .await;
 
-    OrgPolicy::sync_send_policies(&policy, &conn).await?;
+    // The policy is saved by now, so the members are also notified when one of the following steps fails
+    let mut result = OrgPolicy::sync_send_policies(&policy, &conn).await;
 
     // Like upstream, provision on first enable or re-enable, after the policy has been saved.
     // A subsequent ordinary policy update must not create new My Items collections.
@@ -2841,8 +2851,13 @@ async fn put_policy(
         let collection_name = metadata.as_ref().and_then(|m| m.default_user_collection_name.as_deref());
         // `create_default_user_collections()` only provisions the confirmed members the policy applies to
         let members = Membership::find_by_org(&org_id, &conn).await;
-        Collection::create_default_user_collections(&members, collection_name, &conn).await?;
+        result = Collection::create_default_user_collections(&members, collection_name, &conn).await;
     }
+
+    // Upstream does this right after saving the policy, but then the members may sync before these steps are done
+    User::try_update_uuid_revisions(user_ids.clone(), &conn).await?;
+    nt.send_policy_update(&policy, user_ids, &conn).await;
+    result?;
 
     Ok(Json(policy.to_json()))
 }
@@ -4471,6 +4486,7 @@ mod tests {
                         }),
                         headers,
                         db.conn(),
+                        (&*crate::api::WS_USERS).into(),
                     )
                     .await
                     .unwrap();

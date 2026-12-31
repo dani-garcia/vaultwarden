@@ -15,7 +15,7 @@ use crate::{
     api::{ApiResult, EmptyResult, LogOutReason, UpdateType},
     db::{
         DbConn,
-        models::{AuthRequestId, Cipher, Device, Folder, PushId, Send, User, UserId},
+        models::{AuthRequestId, Cipher, Device, Folder, OrgPolicy, PushId, Send, User, UserId},
     },
     http_client::make_http_request,
     util::{format_date, get_uuid},
@@ -271,6 +271,41 @@ pub async fn push_send_update(ut: UpdateType, send: &Send, device: &Device, conn
             "installationId": null
         })));
     }
+}
+
+// Upstream sends one notification to the organization. Vaultwarden doesn't register the organizations of a device with
+// the push relay (see `register_push_device`), so its members are notified one after the other.
+pub async fn push_policy_update(policy: &OrgPolicy, user_ids: Vec<UserId>, conn: &DbConn) {
+    let mut notifications = Vec::new();
+    for user_id in user_ids {
+        if Device::check_user_has_push_device(&user_id, conn).await {
+            notifications.push(json!({
+                "userId": user_id,
+                "organizationId": null,
+                "deviceId": null,
+                "identifier": null,
+                "type": UpdateType::SyncPolicy as i32,
+                "payload": {
+                    "organizationId": policy.org_uuid,
+                    "policy": {
+                        "id": policy.uuid,
+                        "organizationId": policy.org_uuid,
+                        "type": policy.atype,
+                        "data": policy.data_or_none(),
+                        "enabled": policy.enabled,
+                        "revisionDate": format_date(&policy.revision_date)
+                    }
+                },
+                "clientType": null,
+                "installationId": null
+            }));
+        }
+    }
+    tokio::task::spawn(async move {
+        for notification in notifications {
+            send_to_push_relay(notification).await;
+        }
+    });
 }
 
 async fn send_to_push_relay(notification_data: Value) {

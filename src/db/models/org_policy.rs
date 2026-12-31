@@ -129,6 +129,11 @@ impl OrgPolicy {
         self.atype == policy_type as i32
     }
 
+    /// Upstream stores no data when it is empty
+    pub fn data_or_none(&self) -> Option<&str> {
+        Some(self.data.as_str()).filter(|data| !matches!(*data, "null" | "{}"))
+    }
+
     pub fn to_json(&self) -> Value {
         let data_json: Value = serde_json::from_str(&self.data).unwrap_or(Value::Null);
         let mut policy = json!({
