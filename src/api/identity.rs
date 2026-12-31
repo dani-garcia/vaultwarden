@@ -35,7 +35,7 @@ use crate::{
             TwoFactorType, User, UserId,
         },
     },
-    error::MapResult,
+    error::{ErrorEvent, ErrorKind, InvalidCredentials, MapResult},
     mail, sso,
     sso::{OIDCCode, OIDCCodeChallenge, OIDCCodeVerifier, OIDCState},
     util,
@@ -401,6 +401,12 @@ async fn sso_login(
     authenticated_response(&user, &mut device, auth_tokens, twofactor_token, conn, ip, true).await
 }
 
+fn invalid_credentials(usr_msg: &str, ip: &ClientIp, username: &str) -> crate::error::Error {
+    let log_value = format!("IP: {}. Username: {}.", ip.ip, username.escape_debug());
+    error!("{usr_msg}. {log_value}");
+    crate::error::Error::new_msg(usr_msg).with_kind(ErrorKind::InvalidCredentials(InvalidCredentials {}))
+}
+
 async fn password_login(
     data: ConnectData,
     user_id: &mut Option<UserId>,
@@ -418,7 +424,7 @@ async fn password_login(
     let username = data.username.as_ref().unwrap().trim();
     let log_username = username.escape_debug();
     let Some(mut user) = User::find_by_mail(username, conn).await else {
-        err!("Username or password is incorrect. Try again", format!("IP: {}. Username: {log_username}.", ip.ip))
+        return Err(invalid_credentials("Username or password is incorrect. Try again", ip, username));
     };
 
     // Set the user_id here to be passed back used for event logging.
@@ -429,13 +435,11 @@ async fn password_login(
     // If we get an auth request, we don't check the user's password, but the access code of the auth request
     if let Some(ref auth_request_id) = data.auth_request {
         let Some(auth_request) = AuthRequest::find_by_uuid_and_user(auth_request_id, &user.uuid, conn).await else {
-            err!(
-                "Auth request not found. Try again.",
-                format!("IP: {}. Username: {log_username}.", ip.ip),
+            return Err(invalid_credentials("Auth request not found. Try again.", ip, username).with_event(
                 ErrorEvent {
                     event: EventType::UserFailedLogIn,
-                }
-            )
+                },
+            ));
         };
 
         let expiration_time = auth_request.creation_date + chrono::Duration::minutes(5);
@@ -448,22 +452,17 @@ async fn password_login(
             || ip.ip.to_string() != auth_request.request_ip
             || !auth_request.check_access_code(password)
         {
-            err!(
-                "Username or access code is incorrect. Try again",
-                format!("IP: {}. Username: {log_username}.", ip.ip),
-                ErrorEvent {
+            return Err(invalid_credentials("Username or access code is incorrect. Try again", ip, username)
+                .with_event(ErrorEvent {
                     event: EventType::UserFailedLogIn,
-                }
-            )
+                }));
         }
     } else if !user.check_valid_password(password) {
-        err!(
-            "Username or password is incorrect. Try again",
-            format!("IP: {}. Username: {log_username}.", ip.ip),
+        return Err(invalid_credentials("Username or password is incorrect. Try again", ip, username).with_event(
             ErrorEvent {
                 event: EventType::UserFailedLogIn,
-            }
-        )
+            },
+        ));
     }
 
     // Check if the user is disabled
@@ -505,13 +504,11 @@ async fn password_login(
     if let Some(ref auth_request_id) = data.auth_request
         && !AuthRequest::set_authentication_date(auth_request_id, conn).await?
     {
-        err!(
-            "Username or access code is incorrect. Try again",
-            format!("IP: {}. Username: {log_username}.", ip.ip),
+        return Err(invalid_credentials("Username or access code is incorrect. Try again", ip, username).with_event(
             ErrorEvent {
                 event: EventType::UserFailedLogIn,
-            }
-        )
+            },
+        ));
     }
 
     let auth_tokens = auth::AuthTokens::new(&device, &user, AuthMethod::Password, data.client_id);
@@ -632,7 +629,7 @@ fn check_client_version(user: &User, client_header: &ClientHeaders) -> EmptyResu
             "ErrorModel": { "Message": description, "Object": "error" },
         }),
     ))
-    .with_event(crate::error::ErrorEvent {
+    .with_event(ErrorEvent {
         event: EventType::UserFailedLogIn,
     }))
 }
@@ -1543,5 +1540,20 @@ mod tests {
         let rejected = refresh_failed(&crate::error::Error::new_msg("provider detail")).err().unwrap();
         assert_eq!(rejected.get_code(), 400);
         assert!(rejected.to_string().contains("invalid_grant"));
+    }
+
+    #[test]
+    fn test_invalid_credentials() {
+        let ip = ClientIp {
+            ip: "127.0.0.1".parse().unwrap(),
+        };
+        let error = invalid_credentials("Username or password is incorrect. Try again", &ip, "user@example.com");
+        assert_eq!(error.get_code(), 400);
+
+        let body: Value = serde_json::from_str(&error.to_string()).unwrap();
+        assert_eq!(body["error"], "invalid_grant");
+        assert_eq!(body["error_description"], "invalid_username_or_password");
+        assert_eq!(body["message"], "Username or password is incorrect. Try again");
+        assert_eq!(body["errorModel"]["message"], "Username or password is incorrect. Try again");
     }
 }

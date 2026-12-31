@@ -64,6 +64,8 @@ pub struct Empty {}
 
 pub struct Compact {}
 
+pub struct InvalidCredentials {}
+
 // Error struct
 // Contains a String error message, meant for the user and an enum variant, with an error of different types.
 //
@@ -75,6 +77,9 @@ make_error! {
     // Used to represent err! calls
     Simple(String):  no_source,  api_error,
     Compact(Compact):  no_source,  compact_api_error,
+
+    // Used for a login with a wrong username, password or access code
+    InvalidCredentials(InvalidCredentials): no_source, invalid_credentials_error,
 
     // Used in our custom http client to handle non-global IPs and blocked domains
     CustomHttpClient(CustomHttpClientError): has_source, api_error,
@@ -124,7 +129,7 @@ impl std::fmt::Debug for Error {
                         write!(f, "{}. {}", self.message, s)
                     }
                 }
-                ErrorKind::Json(_) => write!(f, "{}", self.message),
+                ErrorKind::Json(_) | ErrorKind::InvalidCredentials(_) => write!(f, "{}", self.message),
                 _ => unreachable!(),
             },
         }
@@ -259,8 +264,8 @@ impl Serialize for ApiErrorResponse<'_> {
         };
         state.serialize_field("errorModel", &error_model)?;
 
-        state.serialize_field("error", "")?;
-        state.serialize_field("error_description", "")?;
+        state.serialize_field("error", self.0.error)?;
+        state.serialize_field("error_description", self.0.error_description)?;
         state.serialize_field("exceptionMessage", &None::<()>)?;
         state.serialize_field("exceptionStackTrace", &None::<()>)?;
         state.serialize_field("innerExceptionMessage", &None::<()>)?;
@@ -295,8 +300,11 @@ impl Serialize for CompactApiErrorResponse<'_> {
 /// Main API Error struct template
 /// This struct which we can be used by both ApiErrorResponse and CompactApiErrorResponse
 /// is small and doesn't contain unneeded empty fields. This is more memory efficient, but also less code to compile
+#[derive(Default)]
 struct ApiErrorMsg<'a> {
     message: &'a str,
+    error: &'static str,
+    error_description: &'static str,
 }
 /// Default API Error response struct
 /// The custom serialization adds all other needed fields
@@ -308,6 +316,17 @@ struct CompactApiErrorResponse<'a>(ApiErrorMsg<'a>);
 fn api_error(_: &impl std::any::Any, msg: &str) -> String {
     let response = ApiErrorMsg {
         message: msg,
+        ..Default::default()
+    };
+    serde_json::to_string(&ApiErrorResponse(response)).unwrap()
+}
+
+/// Clients recognize wrong credentials by these two values, which are the same as upstream
+fn invalid_credentials_error(_: &impl std::any::Any, msg: &str) -> String {
+    let response = ApiErrorMsg {
+        message: msg,
+        error: "invalid_grant",
+        error_description: "invalid_username_or_password",
     };
     serde_json::to_string(&ApiErrorResponse(response)).unwrap()
 }
@@ -315,6 +334,7 @@ fn api_error(_: &impl std::any::Any, msg: &str) -> String {
 fn compact_api_error(_: &impl std::any::Any, msg: &str) -> String {
     let response = ApiErrorMsg {
         message: msg,
+        ..Default::default()
     };
     serde_json::to_string(&CompactApiErrorResponse(response)).unwrap()
 }
@@ -334,7 +354,11 @@ impl Responder<'_, 'static> for Error {
     fn respond_to(self, _: &Request<'_>) -> response::Result<'static> {
         if !self.silent {
             match self.kind {
-                ErrorKind::Empty(_) | ErrorKind::Simple(_) | ErrorKind::Compact(_) => {} // Don't print the error in this situation
+                // Don't print the error in this situation
+                ErrorKind::Empty(_)
+                | ErrorKind::Simple(_)
+                | ErrorKind::Compact(_)
+                | ErrorKind::InvalidCredentials(_) => {}
                 _ => error!(target: "error", "{self:#?}"),
             }
         }
