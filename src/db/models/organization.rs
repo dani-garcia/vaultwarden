@@ -1566,21 +1566,25 @@ impl Membership {
 
     pub async fn find_by_cipher_and_org(cipher_uuid: &CipherId, org_uuid: &OrganizationId, conn: &DbConn) -> Vec<Self> {
         conn.run(move |conn| {
+            // Look up the few collections of the cipher first, joining all the members' collections is much slower
+            let cipher_collections = ciphers_collections::table
+                .filter(ciphers_collections::cipher_uuid.eq(cipher_uuid))
+                .select(ciphers_collections::collection_uuid);
             users_organizations::table
                 .filter(users_organizations::org_uuid.eq(org_uuid))
                 .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                .left_join(users_collections::table.on(users_collections::user_uuid.eq(users_organizations::user_uuid)))
-                .left_join(
-                    ciphers_collections::table.on(ciphers_collections::collection_uuid
-                        .eq(users_collections::collection_uuid)
-                        .and(ciphers_collections::cipher_uuid.eq(&cipher_uuid))),
-                )
-                .filter(users_organizations::access_all.eq(true).or(
+                .filter(
                     // AccessAll..
-                    ciphers_collections::cipher_uuid.eq(&cipher_uuid), // ..or access to collection with cipher
-                ))
+                    users_organizations::access_all.eq(true).or(
+                        // ..or access to collection with cipher
+                        diesel::dsl::exists(
+                            users_collections::table
+                                .filter(users_collections::user_uuid.eq(users_organizations::user_uuid))
+                                .filter(users_collections::collection_uuid.eq_any(cipher_collections)),
+                        ),
+                    ),
+                )
                 .select(users_organizations::all_columns)
-                .distinct()
                 .load::<Self>(conn)
                 .expect("Error loading user organizations")
         })
@@ -1593,29 +1597,34 @@ impl Membership {
         conn: &DbConn,
     ) -> Vec<Self> {
         conn.run(move |conn| {
+            // Look up the few collections of the cipher first, joining all the members' collections is much slower
+            let cipher_collections = ciphers_collections::table
+                .filter(ciphers_collections::cipher_uuid.eq(cipher_uuid))
+                .select(ciphers_collections::collection_uuid);
+            let collection_groups = collections_groups::table
+                .filter(collections_groups::collections_uuid.eq_any(cipher_collections))
+                .select(collections_groups::groups_uuid);
+            let full_access_groups = groups::table
+                .filter(groups::organizations_uuid.eq(org_uuid))
+                .filter(groups::access_all.eq(true))
+                .select(groups::uuid);
             users_organizations::table
                 .filter(users_organizations::org_uuid.eq(org_uuid))
                 .filter(users_organizations::status.eq(MembershipStatus::Confirmed as i32))
-                .inner_join(
-                    groups_users::table.on(groups_users::users_organizations_uuid.eq(users_organizations::uuid)),
+                .filter(
+                    users_organizations::uuid.eq_any(
+                        groups_users::table
+                            .filter(
+                                // AccessAll via groups
+                                groups_users::groups_uuid.eq_any(full_access_groups).or(
+                                    // ..or access to collection via group
+                                    groups_users::groups_uuid.eq_any(collection_groups),
+                                ),
+                            )
+                            .select(groups_users::users_organizations_uuid),
+                    ),
                 )
-                .left_join(collections_groups::table.on(collections_groups::groups_uuid.eq(groups_users::groups_uuid)))
-                .left_join(
-                    groups::table.on(groups::uuid
-                        .eq(groups_users::groups_uuid)
-                        .and(groups::organizations_uuid.eq(users_organizations::org_uuid))),
-                )
-                .left_join(
-                    ciphers_collections::table.on(ciphers_collections::collection_uuid
-                        .eq(collections_groups::collections_uuid)
-                        .and(ciphers_collections::cipher_uuid.eq(&cipher_uuid))),
-                )
-                .filter(groups::access_all.eq(true).or(
-                    // AccessAll via groups
-                    ciphers_collections::cipher_uuid.eq(&cipher_uuid), // ..or access to collection via group
-                ))
                 .select(users_organizations::all_columns)
-                .distinct()
                 .load::<Self>(conn)
                 .expect("Error loading user organizations with groups")
         })
@@ -2015,5 +2024,56 @@ mod tests {
         assert!(empty.shown_custom_permissions().is_empty());
         assert!(!empty.can_list_all_collections() && !empty.can_list_all_ciphers());
         test_flag::CUSTOM_ROLES_ENABLED.set(None);
+    }
+
+    #[cfg(sqlite)]
+    #[test]
+    fn finds_the_members_with_access_to_a_cipher() {
+        crate::db::test_db::run(async |db| {
+            use diesel::connection::SimpleConnection;
+
+            let conn = db.conn();
+            // The members are named after their access. The cipher `c` is in the collections `a` and `b`.
+            conn.run(|c| {
+                c.batch_execute(
+                    "PRAGMA foreign_keys=OFF;
+                    INSERT INTO ciphers_collections (cipher_uuid,collection_uuid) VALUES
+                    ('c','a'), ('c','b'), ('unrelated','x');
+                    INSERT INTO users_organizations (uuid,user_uuid,org_uuid,access_all,akey,status,atype) VALUES
+                    ('all','u1','org',TRUE,'',2,2), ('direct','u2','org',FALSE,'',2,2),
+                    ('group','u3','org',FALSE,'',2,2), ('group-all','u4','org',FALSE,'',2,2),
+                    ('none','u5','org',FALSE,'',2,2), ('unconfirmed','u6','org',TRUE,'',1,2),
+                    ('other-org','u2','other',TRUE,'',2,2);
+                    INSERT INTO users_collections (user_uuid,collection_uuid) VALUES
+                    ('u1','a'), ('u2','a'), ('u2','b'), ('u2','x'), ('u5','x'), ('u6','a');
+                    INSERT INTO groups (uuid,organizations_uuid,name,access_all,creation_date,revision_date) VALUES
+                    ('g1','org','',FALSE,'',''), ('g2','org','',FALSE,'',''), ('g3','org','',TRUE,'',''),
+                    ('g4','org','',FALSE,'',''), ('g5','other','',TRUE,'','');
+                    INSERT INTO collections_groups (collections_uuid,groups_uuid,read_only,hide_passwords) VALUES
+                    ('a','g1',FALSE,FALSE), ('b','g1',FALSE,FALSE), ('b','g2',FALSE,FALSE), ('x','g4',FALSE,FALSE);
+                    INSERT INTO groups_users (groups_uuid,users_organizations_uuid) VALUES
+                    ('g1','group'), ('g2','group'), ('g3','group-all'), ('g4','none'), ('g5','other-org'),
+                    ('g1','unconfirmed'), ('g3','unconfirmed');",
+                )
+            })
+            .await
+            .unwrap();
+
+            let ids = |members: Vec<Membership>| {
+                let mut ids: Vec<String> = members.into_iter().map(|m| m.uuid.to_string()).collect();
+                ids.sort_unstable();
+                ids
+            };
+            // Every member once, however many collections or groups give the access
+            for (cipher, direct, group) in [
+                ("c", vec!["all", "direct"], vec!["group", "group-all"]),
+                ("unrelated", vec!["all", "direct", "none"], vec!["group-all", "none"]),
+                ("unassigned", vec!["all"], vec!["group-all"]),
+            ] {
+                let (cipher, org) = (cipher.to_owned().into(), "org".to_owned().into());
+                assert_eq!(ids(Membership::find_by_cipher_and_org(&cipher, &org, &conn).await), direct);
+                assert_eq!(ids(Membership::find_by_cipher_and_org_with_group(&cipher, &org, &conn).await), group);
+            }
+        });
     }
 }
