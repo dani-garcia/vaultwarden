@@ -79,19 +79,24 @@ function backupDatabase(event) {
     );
 }
 
+function getFieldValue(el) {
+    // The value of a checkbox stays the same when it is toggled
+    return el.type === "checkbox" ? `${el.checked}` : el.value;
+}
+
 // Two functions to help check if there were changes to the form fields
 // Useful for example during the smtp test to prevent people from clicking save before testing there new settings
 function initChangeDetection(form) {
     const ignore_fields = ["smtp-test-email"];
     Array.from(form).forEach((el) => {
         if (! ignore_fields.includes(el.id)) {
-            el.dataset.origValue = el.value;
+            el.dataset.origValue = getFieldValue(el);
         }
     });
 }
 
 function formHasChanges(form) {
-    return Array.from(form).some(el => "origValue" in el.dataset && ( el.dataset.origValue !== el.value));
+    return Array.from(form).some(el => "origValue" in el.dataset && el.dataset.origValue !== getFieldValue(el));
 }
 
 // This function will prevent submitting a from when someone presses enter.
