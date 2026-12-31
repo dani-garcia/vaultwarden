@@ -1,6 +1,9 @@
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use derive_more::{AsRef, Deref, Display, From};
-use diesel::prelude::*;
+use diesel::{
+    dsl::{exists, not},
+    prelude::*,
+};
 use serde_json::Value;
 use std::cmp;
 
@@ -12,7 +15,7 @@ use crate::{
     db::{
         DbConn,
         models::DeviceId,
-        schema::{invitations, sso_users, twofactor_incomplete, users},
+        schema::{devices, emergency_access, invitations, sso_users, twofactor_incomplete, users, users_organizations},
     },
     error::MapResult,
     sso::OIDCIdentifier,
@@ -535,6 +538,31 @@ impl User {
 
         conn.run(move |conn| {
             diesel::delete(users::table.filter(users::uuid.eq(&self.uuid))).execute(conn).map_res("Error deleting user")
+        })
+        .await
+    }
+
+    /// A membership needs a user, so staging creates one for a person without an account. As nobody invited them, it must
+    /// not outlive the membership: they could sign up with it.
+    pub async fn delete_uninvited(uuid: UserId, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::delete(
+                users::table
+                    .filter(users::uuid.eq(&uuid))
+                    .filter(users::password_hash.eq(Vec::<u8>::new()))
+                    .filter(users::private_key.is_null())
+                    .filter(not(exists(sso_users::table.filter(sso_users::user_uuid.eq(users::uuid)))))
+                    .filter(not(exists(devices::table.filter(devices::user_uuid.eq(users::uuid)))))
+                    .filter(not(exists(
+                        users_organizations::table.filter(users_organizations::user_uuid.eq(users::uuid)),
+                    )))
+                    .filter(not(exists(invitations::table.filter(invitations::email.eq(users::email)))))
+                    .filter(not(exists(
+                        emergency_access::table.filter(emergency_access::email.eq(users::email.nullable())),
+                    ))),
+            )
+            .execute(conn)
+            .map_res("Error deleting user")
         })
         .await
     }

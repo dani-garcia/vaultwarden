@@ -119,6 +119,7 @@ pub enum EventType {
     OrganizationUserRevokedTwoFactorNonCompliance = 1520,
     OrganizationUserRevokedSingleOrganizationNonCompliance = 1521,
     OrganizationUserNotificationBannerActionClicked = 1522,
+    OrganizationUserStaged = 1523,
 
     // Organization
     OrganizationUpdated = 1600,
@@ -217,6 +218,8 @@ impl Event {
             "providerUserId": self.provider_user_uuid,
             "providerOrganizationId": self.provider_org_uuid,
             "sendId": self.send_uuid,
+            // Only the directory import logs events of members without an acting user. Upstream's PublicApi.
+            "systemUser": (self.act_user_uuid.is_none() && self.org_user_uuid.is_some()).then_some(3),
             // "installationId": null, // Not supported
         })
     }

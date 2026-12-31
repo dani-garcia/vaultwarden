@@ -58,6 +58,7 @@ pub fn routes() -> Vec<Route> {
         get_org_domain_sso_verified,
         get_members,
         send_invite,
+        send_invite_to_staged_members,
         reinvite_member,
         bulk_reinvite_members,
         confirm_invite,
@@ -1356,6 +1357,7 @@ async fn send_invite(
     let mut user_created: bool;
     for email in &data.emails {
         let mut member_status = MembershipStatus::Invited as i32;
+        let mut staged_member = None;
         let user = match User::find_by_mail(email, &conn).await {
             None => {
                 if !CONFIG.invitations_allowed() {
@@ -1376,8 +1378,12 @@ async fn send_invite(
                 new_user
             }
             Some(user) => {
-                if Membership::find_by_user_and_org(&user.uuid, &org_id, &conn).await.is_some() {
+                staged_member = Membership::find_by_user_and_org(&user.uuid, &org_id, &conn).await;
+                if staged_member.as_ref().is_some_and(|member| !member.has_status(MembershipStatus::Staged)) {
                     err!(format!("User already in organization: {}", email.escape_debug()))
+                }
+                if staged_member.is_some() && !CONFIG.invitations_allowed() && user.password_hash.is_empty() {
+                    err!("Invitations are not allowed.")
                 }
 
                 if !CONFIG.mail_enabled() {
@@ -1393,7 +1399,9 @@ async fn send_invite(
             }
         };
 
-        let mut new_member = Membership::new(user.uuid.clone(), org_id.clone(), Some(headers.user.email.clone()));
+        let was_staged = staged_member.is_some();
+        let mut new_member = staged_member.unwrap_or_else(|| Membership::new(user.uuid.clone(), org_id.clone(), None));
+        new_member.invited_by_email = Some(headers.user.email.clone());
         new_member.set_type(new_type);
         new_member.access_all = access_all;
         if let Some(permissions) = &custom_permissions {
@@ -1402,20 +1410,33 @@ async fn send_invite(
         new_member.status = member_status;
         // The membership and the access it was invited with are saved together, before the invitation mail, like
         // upstream: a failure must not leave the member with part of their collections and groups
-        conn.transaction(async || {
-            new_member.save(&conn).await?;
-            if !access_all {
-                for col in &posted_collections {
-                    CollectionUser::save(&user.uuid, &col.id, col.read_only, col.hide_passwords, col.manage, &conn)
-                        .await?;
+        let save_member = async || {
+            conn.transaction(async || {
+                new_member.save(&conn).await?;
+                // A staged member keeps the access from the directory, unless the invitation contains any
+                if was_staged && !posted_collections.is_empty() {
+                    CollectionUser::delete_all_by_user_and_org(&user.uuid, &org_id, &conn).await?;
                 }
-            }
-            for group_id in &data.groups {
-                GroupUser::new(group_id.clone(), new_member.uuid.clone()).save(&conn).await?;
-            }
-            Ok(())
-        })
-        .await?;
+                if was_staged && !data.groups.is_empty() {
+                    GroupUser::delete_all_by_member(&new_member.uuid, &conn).await?;
+                }
+                if !access_all {
+                    for col in &posted_collections {
+                        CollectionUser::save(&user.uuid, &col.id, col.read_only, col.hide_passwords, col.manage, &conn)
+                            .await?;
+                    }
+                }
+                for group_id in &data.groups {
+                    GroupUser::new(group_id.clone(), new_member.uuid.clone()).save(&conn).await?;
+                }
+                Ok(())
+            })
+            .await
+        };
+        // Also like upstream, a staged member is only saved after the mail, so they stay as they are if it fails
+        if !was_staged {
+            save_member().await?;
+        }
 
         if CONFIG.mail_enabled() {
             let org_name = if let Some(org) = Organization::find_by_uuid(&org_id, &conn).await {
@@ -1436,12 +1457,15 @@ async fn send_invite(
                 // Upon error delete the user, invite and org member records when needed
                 if user_created {
                     user.delete(&conn).await?;
-                } else {
+                } else if !was_staged {
                     new_member.delete(&conn).await?;
                 }
 
                 err!(format!("Error sending invite: {e:?} "));
             }
+        }
+        if was_staged {
+            save_member().await?;
         }
 
         log_event(
@@ -1457,6 +1481,82 @@ async fn send_invite(
     }
 
     Ok(())
+}
+
+#[post("/organizations/<org_id>/users/send-invite", data = "<data>")]
+async fn send_invite_to_staged_members(
+    org_id: OrganizationId,
+    data: Json<BulkMembershipIds>,
+    headers: ManageUsersHeaders,
+    conn: DbConn,
+) -> JsonResult {
+    if org_id != headers.org_id {
+        err!("Organization not found", "Organization id's do not match");
+    }
+    let member_ids: HashSet<MembershipId> = data.into_inner().ids.into_iter().collect();
+
+    let mut bulk_response = Vec::new();
+    let mut members = Vec::new();
+    for member_id in member_ids {
+        let err_msg = match Membership::find_by_uuid_and_org(&member_id, &org_id, &conn).await {
+            None => "Member not found.",
+            Some(member) if !member.has_status(MembershipStatus::Staged) => {
+                "Only staged members can be sent an invitation."
+            }
+            Some(member) => {
+                members.push(member);
+                ""
+            }
+        };
+
+        bulk_response.push(json!(
+            {
+                "object": "OrganizationBulkConfirmResponseModel",
+                "id": member_id,
+                "error": err_msg
+            }
+        ));
+    }
+
+    for member in &mut members {
+        member.status = MembershipStatus::Invited as i32;
+        member.invited_by_email = Some(headers.user.email.clone());
+        member.save(&conn).await?;
+    }
+    let sent: EmptyResult = async {
+        for member in &members {
+            reinvite_member_impl(&org_id, &member.uuid, &headers.user.email, &conn).await?;
+        }
+        Ok(())
+    }
+    .await;
+    // Like upstream, all of them go back to staged if one invitation can't be sent
+    if let Err(e) = sent {
+        for member in &mut members {
+            member.status = MembershipStatus::Staged as i32;
+            member.save(&conn).await?;
+        }
+        return Err(e);
+    }
+
+    for member in &members {
+        log_event(
+            EventType::OrganizationUserInvited,
+            &member.uuid,
+            &org_id,
+            &headers.user.uuid,
+            headers.device.atype,
+            &headers.ip.ip,
+            &conn,
+        )
+        .await;
+    }
+
+    Ok(Json(json!({
+        "data": bulk_response,
+        "object": "list",
+        "continuationToken": null
+    })))
 }
 
 #[post("/organizations/<org_id>/users/reinvite", data = "<data>")]
@@ -2070,6 +2170,8 @@ async fn bulk_public_keys(
     // The web-vault will then ignore that user for the following steps.
     for member_id in data.ids {
         match Membership::find_by_uuid_and_org(&member_id, &org_id, &conn).await {
+            // Like upstream only for members to confirm. It would tell whether a staged person has an account.
+            Some(member) if !member.has_status(MembershipStatus::Accepted) => debug!("Membership isn't accepted"),
             Some(member) => match User::find_by_uuid(&member.user_uuid, &conn).await {
                 Some(user) => bulk_response.push(json!(
                     {
