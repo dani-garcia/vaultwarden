@@ -601,10 +601,8 @@ pub async fn register(data: Json<RegisterData>, conn: DbConn) -> JsonResult {
 
     // Check if the length of the username exceeds 50 characters (Same is Upstream Bitwarden)
     // This also prevents issues with very long usernames causing to large JWT's. See #2419
-    if let Some(ref name) = name
-        && name.len() > 50
-    {
-        err!("The field Name must be a string with a maximum length of 50.");
+    if let Some(ref name) = name {
+        validate_max_length(name, 50, "Name")?;
     }
 
     // Check against the password hint setting and the keys here so if they fail,
@@ -884,9 +882,7 @@ async fn post_profile(data: Json<ProfileData>, headers: Headers, conn: DbConn) -
 
     // Check if the length of the username exceeds 50 characters (Same is Upstream Bitwarden)
     // This also prevents issues with very long usernames causing to large JWT's. See #2419
-    if data.name.len() > 50 {
-        err!("The field Name must be a string with a maximum length of 50.");
-    }
+    validate_max_length(&data.name, 50, "Name")?;
 
     let mut user = headers.user;
     user.name = data.name;
