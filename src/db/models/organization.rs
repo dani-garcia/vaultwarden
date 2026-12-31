@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::{
     CONFIG,
-    api::EmptyResult,
+    api::{ApiResult, EmptyResult},
     db::{
         DbConn,
         schema::{
@@ -90,6 +90,11 @@ pub struct Membership {
 
     /// The user's v2 upgrade token, for the org to unwrap the v2 user key after an upgrade. Opaque to us.
     pub v2_upgrade_token: Option<String>,
+
+    /// The invited address, like Bitwarden's `OrganizationUser.Email`, until the user has proven that it is theirs: by
+    /// accepting from the invitation mail, or with an identity provider that vouches for it. Empty if unknown, as for
+    /// older memberships.
+    pub invited_email: Option<String>,
 }
 
 impl Membership {
@@ -501,6 +506,8 @@ impl Membership {
             manage_reset_password: false,
 
             v2_upgrade_token: None,
+
+            invited_email: Some(String::new()),
         }
     }
 
@@ -700,6 +707,13 @@ impl Membership {
         ACCEPTED_INVITATION_STATUSES.contains(&self.status)
     }
 
+    /// Every other role has to be confirmed by hand, like in Bitwarden.
+    pub fn can_be_auto_confirmed(&self) -> bool {
+        self.has_status(MembershipStatus::Accepted)
+            && self.has_type(MembershipType::User)
+            && self.invited_email.is_none()
+    }
+
     pub fn set_external_id(&mut self, external_id: Option<String>) -> bool {
         // Check if external id is empty. We don't want to have empty strings in the database
         let external_id = external_id.filter(|e| !e.trim().is_empty());
@@ -826,6 +840,8 @@ impl Membership {
         // A Manager is shown with the 3 Collection permissions set, when they have the access_all permission
         let permissions = self.custom_permissions_json();
 
+        let can_use_auto_confirm = OrgPolicy::can_use_auto_confirm(&self.org_uuid, conn).await;
+
         // https://github.com/bitwarden/server/blob/9ebe16587175b1c0e9208f84397bb75d0d595510/src/Api/AdminConsole/Models/Response/ProfileOrganizationResponseModel.cs
         json!({
             "id": self.org_uuid,
@@ -863,7 +879,7 @@ impl Membership {
             "useOrganizationDomains": false, // Not supported (Linked to SSO)
             "usePam": false, // Not supported
             "usePhishingBlocker": false,
-            "useAutomaticUserConfirmation": false,
+            "useAutomaticUserConfirmation": can_use_auto_confirm,
 
             "organizationUserId": self.uuid,
             "providerId": null,
@@ -1299,14 +1315,131 @@ impl Membership {
         .await
     }
 
+    /// An identity provider vouched for the address of this user's account. That proves the invitations sent there, as
+    /// accepting them from the mail does.
+    pub async fn prove_invited_email(user: &User, conn: &DbConn) -> EmptyResult {
+        conn.run(move |conn| {
+            diesel::update(users_organizations::table)
+                .filter(users_organizations::user_uuid.eq(&user.uuid))
+                .filter(users_organizations::status.eq(MembershipStatus::Invited as i32))
+                .filter(users_organizations::invited_email.eq(&user.email))
+                .set(users_organizations::invited_email.eq(None::<String>))
+                .execute(conn)
+                .map_res("Error updating invitations")
+        })
+        .await
+    }
+
     pub async fn find_any_state_by_user(user_uuid: &UserId, conn: &DbConn) -> Vec<Self> {
+        Self::try_find_any_state_by_user(user_uuid, conn).await.unwrap_or_default()
+    }
+
+    async fn try_find_any_state_by_user(user_uuid: &UserId, conn: &DbConn) -> ApiResult<Vec<Self>> {
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::user_uuid.eq(user_uuid))
                 .load::<Self>(conn)
-                .unwrap_or_default()
+                .map_res("Error loading memberships")
         })
         .await
+    }
+
+    /// Whether the user accepted the invitation of another organization, even if revoked there. A failed query is an
+    /// error: only PostgreSQL would refuse to go on with the transaction.
+    pub async fn has_joined_another_org(
+        user_uuid: &UserId,
+        org_uuid: &OrganizationId,
+        conn: &DbConn,
+    ) -> ApiResult<bool> {
+        let memberships = Self::try_find_any_state_by_user(user_uuid, conn).await?;
+        Ok(memberships.iter().any(|m| m.org_uuid != *org_uuid && m.has_accepted_invitation()))
+    }
+
+    /// `has_joined_another_org()` for everyone who accepted the invitation of this organization, even if revoked here
+    pub async fn any_joined_another_org(org_uuid: &OrganizationId, conn: &DbConn) -> ApiResult<bool> {
+        let others = diesel::alias!(users_organizations as others);
+        conn.run(move |conn| {
+            diesel::select(diesel::dsl::exists(
+                users_organizations::table
+                    .inner_join(
+                        others.on(others.field(users_organizations::user_uuid).eq(users_organizations::user_uuid)),
+                    )
+                    .filter(users_organizations::org_uuid.eq(org_uuid))
+                    .filter(users_organizations::status.eq_any(ACCEPTED_INVITATION_STATUSES))
+                    .filter(others.field(users_organizations::org_uuid).ne(org_uuid))
+                    .filter(others.field(users_organizations::status).eq_any(ACCEPTED_INVITATION_STATUSES)),
+            ))
+            .get_result(conn)
+            .map_res("Error loading memberships")
+        })
+        .await
+    }
+
+    /// The user's memberships in organizations that have enabled automatic user confirmation. No role or status is
+    /// exempt from it, except for a revoked invitation. Like in Bitwarden, the policy also stays in force while
+    /// `ORG_AUTO_CONFIRM_ENABLED` is off.
+    /// https://github.com/bitwarden/server/blob/416c90ae0a4025ac4ce9b209c9d78beabebfe60c/src/Core/AdminConsole/OrganizationFeatures/Policies/PolicyRequirements/AutomaticUserConfirmationPolicyRequirement.cs
+    pub async fn find_by_user_with_auto_confirm(user_uuid: &UserId, conn: &DbConn) -> ApiResult<Vec<Self>> {
+        conn.run(move |conn| {
+            users_organizations::table
+                .inner_join(org_policies::table.on(org_policies::org_uuid.eq(users_organizations::org_uuid)))
+                .filter(users_organizations::user_uuid.eq(user_uuid))
+                .filter(users_organizations::status.ne(MembershipStatus::Invited as i32 - ACTIVATE_REVOKE_DIFF))
+                .filter(org_policies::atype.eq(OrgPolicyType::AutomaticUserConfirmation as i32))
+                .filter(org_policies::enabled.eq(true))
+                .select(users_organizations::all_columns)
+                .load::<Self>(conn)
+                .map_res("Error loading memberships by org_policy")
+        })
+        .await
+    }
+
+    /// `DbConn::transaction()` with the user and their organizations locked. Whether somebody may join an organization or
+    /// have emergency access depends on all their memberships and on the policies there. So whatever changes one of
+    /// these runs in here, and none of them misses another.
+    pub async fn locked_transaction<F, Fut, T>(user_uuid: &UserId, conn: &DbConn, operation: F) -> Result<T, Error>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<T, Error>>,
+    {
+        let mut orgs = Vec::new();
+        // The policy can't be enabled while the option is off
+        if CONFIG.org_auto_confirm_enabled() {
+            orgs.extend(Self::try_find_any_state_by_user(user_uuid, conn).await?.into_iter().map(|m| m.org_uuid));
+            orgs.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
+        }
+        conn.transaction(async || {
+            // Writing a row unchanged locks it on every database. One by one and always in the same order, so that two of
+            // these can't deadlock, and before the first read: on MySQL, everything read later is as old as that one.
+            // The user comes last, as the foreign keys of what other requests store lock an organization before its
+            // members.
+            conn.run(|conn| {
+                for org_uuid in &orgs {
+                    diesel::update(organizations::table.filter(organizations::uuid.eq(org_uuid)))
+                        .set(organizations::name.eq(organizations::name))
+                        .execute(conn)?;
+                }
+                diesel::update(users::table.filter(users::uuid.eq(user_uuid)))
+                    .set(users::updated_at.eq(users::updated_at))
+                    .execute(conn)?;
+                QueryResult::Ok(())
+            })
+            .await
+            .map_res("Error locking the user's organizations")?;
+            operation().await
+        })
+        .await
+    }
+
+    /// Locks this membership until the transaction ends and returns it as it is stored now
+    pub async fn lock(&self, conn: &DbConn) -> ApiResult<Option<Self>> {
+        conn.run(move |conn| {
+            let stored = || users_organizations::table.filter(users_organizations::uuid.eq(&self.uuid));
+            diesel::update(stored()).set(users_organizations::status.eq(users_organizations::status)).execute(conn)?;
+            stored().first::<Self>(conn).optional()
+        })
+        .await
+        .map_res("Error locking the membership")
     }
 
     pub async fn count_accepted_and_confirmed_by_user(

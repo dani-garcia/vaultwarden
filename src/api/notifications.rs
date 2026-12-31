@@ -19,7 +19,10 @@ use crate::{
     auth::{ClientIp, WsAccessTokenHeader},
     db::{
         DbConn,
-        models::{AuthRequestId, Cipher, CollectionId, Device, DeviceId, Folder, PushId, Send as DbSend, User, UserId},
+        models::{
+            AuthRequestId, Cipher, CollectionId, Device, DeviceId, Folder, Membership, PushId, Send as DbSend, User,
+            UserId,
+        },
     },
 };
 
@@ -529,6 +532,24 @@ impl WebSocketUsers {
         }
     }
 
+    /// Asks `user_id` to confirm the member. Only connected clients can, so there is no push to the mobile apps.
+    pub fn send_auto_confirm_member(&self, user_id: &UserId, member: &Membership) {
+        if !CONFIG.enable_websocket() {
+            return;
+        }
+        let data = create_update(
+            vec![
+                ("UserId".into(), user_id.to_string().into()),
+                ("OrganizationId".into(), member.org_uuid.to_string().into()),
+                ("TargetUserId".into(), member.user_uuid.to_string().into()),
+                ("TargetOrganizationUserId".into(), member.uuid.to_string().into()),
+            ],
+            UpdateType::AutoConfirmMember,
+            None,
+        );
+        self.send_update(user_id, &data);
+    }
+
     pub async fn send_auth_request(&self, user_id: &UserId, auth_request_uuid: &str, device: &Device, conn: &DbConn) {
         // Skip any processing if both WebSockets and Push are not active
         if *NOTIFICATIONS_DISABLED {
@@ -725,6 +746,7 @@ pub enum UpdateType {
     // NotificationStatus = 21, // Not supported
 
     // RefreshSecurityTasks = 22, // Not supported
+    AutoConfirmMember = 26,
     None = 100,
 }
 
