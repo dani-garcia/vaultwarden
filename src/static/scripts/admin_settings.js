@@ -1,5 +1,5 @@
 "use strict";
-/* global _post:readable, BASE_URL:readable */
+/* global _post:readable, BASE_URL:readable, QRious:readable, bootstrap:readable */
 
 function smtpTest(event) {
     event.preventDefault();
@@ -42,8 +42,41 @@ function getFormData() {
     return data;
 }
 
+// The same steps as in Bitwarden: add the key to an app, then confirm it with a code
+function showAdminTotpDialog(secret) {
+    const key = secret.replace(/[\s=]/g, "").toUpperCase();
+    document.getElementById("adminTotpKey").textContent = key;
+
+    // The library comes with the web vault, which may be disabled
+    const canvas = document.getElementById("adminTotpQr");
+    canvas.hidden = !window.QRious;
+    document.getElementById("adminTotpQrError").hidden = !canvas.hidden;
+    if (!canvas.hidden) {
+        const account = encodeURIComponent(`admin@${window.location.hostname}`);
+        const value = `otpauth://totp/Vaultwarden:${account}?secret=${encodeURIComponent(key)}&issuer=Vaultwarden`;
+        new QRious({ element: canvas, value: value, size: 160 });
+    }
+    bootstrap.Modal.getOrCreateInstance("#adminTotpDialog").show();
+}
+
+function setupAdminTotp() {
+    // 32 characters of 5 bits are 20 bytes, as in Bitwarden
+    const bytes = window.crypto.getRandomValues(new Uint8Array(32));
+    const secret = document.getElementById("input_admin_totp_secret");
+    secret.value = Array.from(bytes, byte => "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[byte % 32]).join("");
+    showAdminTotpDialog(secret.value);
+}
+
 function saveConfig(event) {
-    const data = JSON.stringify(getFormData());
+    const secret = document.getElementById("input_admin_totp_secret");
+    const code = document.getElementById("adminTotpCode").value;
+    if (secret.value && secret.value !== secret.defaultValue && !code) {
+        event.preventDefault();
+        showAdminTotpDialog(secret.value);
+        return;
+    }
+
+    const data = JSON.stringify({ ...getFormData(), "admin_totp_code": code });
     // Don't reload on an error, that would discard all the unsaved changes
     _post(`${BASE_URL}/admin/config`,
         "Config saved correctly",
@@ -227,6 +260,15 @@ document.addEventListener("DOMContentLoaded", (/*event*/) => {
     }
 
     config_form.addEventListener("submit", saveConfig);
+
+    document.getElementById("adminTotpSetup").addEventListener("click", setupAdminTotp);
+    document.getElementById("adminTotpForm").addEventListener("submit", saveConfig);
+    document.getElementById("adminTotpDialog").addEventListener("hidden.bs.modal", () => {
+        // Without a code, the new secret isn't saved
+        const secret = document.getElementById("input_admin_totp_secret");
+        secret.value = secret.defaultValue;
+        document.getElementById("adminTotpForm").reset();
+    });
 
     showWarnings();
 });

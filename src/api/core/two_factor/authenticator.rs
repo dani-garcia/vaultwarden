@@ -103,6 +103,38 @@ pub async fn validate_totp_code_str(
     validate_totp_code(user_id, totp_code, secret, ip, conn).await
 }
 
+/// Checks a TOTP code for the decoded secret. Returns its time step, which has to be saved as the last used one.
+pub fn verify_totp(secret: &[u8], totp_code: &str, current_timestamp: i64, last_used: i64) -> Option<i64> {
+    use totp_lite::{Sha1, totp_custom};
+
+    // The amount of steps back and forward in time
+    // Also check if we need to disable time drifted TOTP codes.
+    // If that is the case, we set the steps to 0 so only the current TOTP is valid.
+    let steps = i64::from(!CONFIG.authenticator_disable_time_drift());
+
+    for step in -steps..=steps {
+        let time_step = current_timestamp / 30i64 + step;
+
+        // We need to calculate the time offsite and cast it as an u64.
+        // Since we only have times into the future and the totp generator needs an u64 instead of the default i64.
+        let time: u64 = (current_timestamp + step * 30i64).cast_unsigned();
+        let is_valid = crypto::ct_eq(totp_custom::<Sha1>(30, 6, secret, time), totp_code);
+
+        // Check the given code equals the generated and if the time_step is larger then the one last used.
+        if is_valid && time_step > last_used {
+            // If the step does not equals 0 the time is drifted either server or client side.
+            if step != 0 {
+                warn!("TOTP Time drift detected. The step offset is {step}");
+            }
+            return Some(time_step);
+        } else if is_valid {
+            warn!("This TOTP or a TOTP code within {steps} steps back or forward has already been used!");
+            return None;
+        }
+    }
+    None
+}
+
 pub async fn validate_totp_code(
     user_id: &UserId,
     totp_code: &str,
@@ -110,8 +142,6 @@ pub async fn validate_totp_code(
     ip: &ClientIp,
     conn: &DbConn,
 ) -> EmptyResult {
-    use totp_lite::{Sha1, totp_custom};
-
     let Ok(decoded_secret) = BASE32.decode(secret.as_bytes()) else {
         err!("Invalid TOTP secret")
     };
@@ -120,44 +150,15 @@ pub async fn validate_totp_code(
         .await
         .unwrap_or_else(|| TwoFactor::new(user_id.clone(), TwoFactorType::Authenticator, secret.to_owned()));
 
-    // The amount of steps back and forward in time
-    // Also check if we need to disable time drifted TOTP codes.
-    // If that is the case, we set the steps to 0 so only the current TOTP is valid.
-    let steps = i64::from(!CONFIG.authenticator_disable_time_drift());
-
     // Get the current system time in UNIX Epoch (UTC)
     let current_time = chrono::Utc::now();
-    let current_timestamp = current_time.timestamp();
 
-    for step in -steps..=steps {
-        let time_step = current_timestamp / 30i64 + step;
-
-        // We need to calculate the time offsite and cast it as an u64.
-        // Since we only have times into the future and the totp generator needs an u64 instead of the default i64.
-        let time: u64 = (current_timestamp + step * 30i64).cast_unsigned();
-        let generated = totp_custom::<Sha1>(30, 6, &decoded_secret, time);
-
-        // Check the given code equals the generated and if the time_step is larger then the one last used.
-        if generated == totp_code && time_step > twofactor.last_used {
-            // If the step does not equals 0 the time is drifted either server or client side.
-            if step != 0 {
-                warn!("TOTP Time drift detected. The step offset is {step}");
-            }
-
-            // Save the last used time step so only totp time steps higher then this one are allowed.
-            // This will also save a newly created twofactor if the code is correct.
-            twofactor.last_used = time_step;
-            twofactor.save(conn).await?;
-            return Ok(());
-        } else if generated == totp_code && time_step <= twofactor.last_used {
-            warn!("This TOTP or a TOTP code within {steps} steps back or forward has already been used!");
-            err!(
-                format!("Invalid TOTP code! Server time: {} IP: {}", current_time.format("%F %T UTC"), ip.ip),
-                ErrorEvent {
-                    event: EventType::UserFailedLogIn2fa
-                }
-            );
-        }
+    if let Some(time_step) = verify_totp(&decoded_secret, totp_code, current_time.timestamp(), twofactor.last_used) {
+        // Save the last used time step so only totp time steps higher then this one are allowed.
+        // This will also save a newly created twofactor if the code is correct.
+        twofactor.last_used = time_step;
+        twofactor.save(conn).await?;
+        return Ok(());
     }
 
     // Else no valid code received, deny access

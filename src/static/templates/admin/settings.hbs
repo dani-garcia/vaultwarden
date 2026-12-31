@@ -32,6 +32,9 @@
                                 {{#case type "password"}}
                                     <button class="btn btn-outline-secondary input-group-text" type="button" data-vw-pw-toggle="input_{{name}}">Show/hide</button>
                                 {{/case}}
+                                {{#case name "admin_totp_secret"}}
+                                    <button class="btn btn-outline-primary input-group-text" type="button" id="adminTotpSetup">Set up</button>
+                                {{/case}}
                                 </div>
                             </div>
                             {{/case}}
@@ -140,6 +143,32 @@
             </form>
         </div>
     </div>
+
+    <div id="adminTotpDialog" class="modal fade" tabindex="-1" role="dialog" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <form class="modal-content" id="adminTotpForm">
+                <div class="modal-header">
+                    <h5 class="modal-title">Two-step login <small class="text-body-secondary">Authenticator app</small></h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <p>Scan the QR code below with your authenticator app or enter the key.</p>
+                    <div class="text-center mb-3">
+                        <canvas class="bg-white p-2" id="adminTotpQr"></canvas>
+                        <p id="adminTotpQrError">Could not load QR code. Use the key below.</p>
+                        <code class="d-block text-break" id="adminTotpKey"></code>
+                    </div>
+                    <label class="form-label" for="adminTotpCode">Verification code</label>
+                    <input type="text" inputmode="numeric" autocomplete="one-time-code" class="form-control" id="adminTotpCode" required>
+                    <div class="form-text">This also saves all other changes on this page.</div>
+                </div>
+                <div class="modal-footer">
+                    <button type="submit" class="btn btn-primary">Turn on</button>
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+                </div>
+            </form>
+        </div>
+    </div>
 </main>
 <style>
     #config-block ::placeholder {
@@ -153,4 +182,5 @@
         --bs-alert-border-color: #ffecb5;
     }
 </style>
+<script src="{{urlpath}}/scripts/qrious.min.js"></script>
 <script src="{{urlpath}}/vw_static/admin_settings.js"></script>

@@ -1,4 +1,8 @@
-use std::{collections::HashMap, env, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    env,
+    sync::{LazyLock, Mutex},
+};
 
 use reqwest::Method;
 use rocket::{
@@ -20,7 +24,7 @@ use crate::{
         push_logout_to_relay, unregister_push_device,
     },
     auth::{ClientIp, Secure, decode_admin, encode_jwt, generate_admin_claims},
-    config::ConfigBuilder,
+    config::{ConfigBuilder, decode_admin_totp_secret},
     db::{
         ACTIVE_DB_TYPE, DbConn, DbConnType, backup_sqlite, get_sql_server_version,
         models::{
@@ -166,6 +170,7 @@ fn render_admin_login(msg: Option<&str>, redirect: Option<&str>) -> ApiResult<Ht
     let json = json!({
         "page_content": "admin/login",
         "error": msg,
+        "totp_enabled": CONFIG.admin_totp_secret().is_some(),
         "redirect": redirect,
         "urlpath": CONFIG.domain_path()
     });
@@ -178,6 +183,7 @@ fn render_admin_login(msg: Option<&str>, redirect: Option<&str>) -> ApiResult<Ht
 #[derive(FromForm)]
 struct LoginForm {
     token: String,
+    totp: Option<String>,
     redirect: Option<String>,
 }
 
@@ -200,6 +206,16 @@ fn post_admin_login(
 
     // If the token is invalid, redirect to login page
     if validate_token(&data.token) {
+        // Only checked with the right token, so that nobody else can use up a code
+        if let Some(secret) = CONFIG.admin_totp_secret()
+            && validate_totp(&secret, data.totp.as_deref(), &ip).is_err()
+        {
+            return Err(AdminResponse::Unauthorized(render_admin_login(
+                Some("Two-step token is invalid. Try again."),
+                redirect.as_deref(),
+            )));
+        }
+
         // If the token received is valid, generate JWT and save it as a cookie
         let claims = match generate_admin_claims() {
             Ok(claims) => claims,
@@ -247,6 +263,31 @@ fn validate_token(token: &str) -> bool {
         }
         Some(t) => crate::crypto::ct_eq(t.trim(), token.trim()),
     }
+}
+
+/// The secret and time step of the last accepted code, which is only valid once. Bitwarden only caches this as well.
+static LAST_ADMIN_TOTP: Mutex<(String, i64)> = Mutex::new((String::new(), 0));
+
+fn validate_totp(secret: &str, code: Option<&str>, ip: &ClientIp) -> EmptyResult {
+    let decoded_secret = decode_admin_totp_secret(secret)?;
+    // The apps show the code in two groups
+    let code = code.unwrap_or_default().replace(char::is_whitespace, "");
+    let current_time = chrono::Utc::now();
+
+    let mut last_totp = LAST_ADMIN_TOTP.lock().unwrap();
+    let last_used = if last_totp.0 == secret {
+        last_totp.1
+    } else {
+        0
+    };
+    let Some(time_step) =
+        two_factor::authenticator::verify_totp(&decoded_secret, &code, current_time.timestamp(), last_used)
+    else {
+        // The same message as for a user, which Fail2Ban filters look for
+        err!(format!("Invalid TOTP code! Server time: {} IP: {}", current_time.format("%F %T UTC"), ip.ip))
+    };
+    *last_totp = (secret.to_owned(), time_step);
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -885,10 +926,21 @@ fn get_diagnostics_http(code: u16, _token: AdminToken) -> EmptyResult {
     err_code!(format!("Testing error {code} response"), code);
 }
 
+#[derive(Deserialize)]
+struct ConfigData {
+    #[serde(flatten)]
+    config: ConfigBuilder,
+    admin_totp_code: Option<String>,
+}
+
 #[post("/config", format = "application/json", data = "<data>")]
-async fn post_config(data: Json<ConfigBuilder>, _token: AdminToken) -> EmptyResult {
-    let data: ConfigBuilder = data.into_inner();
-    if let Err(e) = CONFIG.update_config(data, true).await {
+async fn post_config(data: Json<ConfigData>, token: AdminToken) -> EmptyResult {
+    let data = data.into_inner();
+    // Like in Bitwarden, an authenticator is only set up with a valid code
+    if let Some(secret) = data.config.new_admin_totp_secret() {
+        validate_totp(&secret, data.admin_totp_code.as_deref(), &token.ip)?;
+    }
+    if let Err(e) = CONFIG.update_config(data.config, true).await {
         err!(format!("Unable to save config: {e:?}"))
     }
     Ok(())

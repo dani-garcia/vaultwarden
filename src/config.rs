@@ -55,6 +55,9 @@ pub static CONFIG: LazyLock<Config> = LazyLock::new(|| {
 
 pub type Pass = String;
 
+/// The settings page gets this instead of a saved `admin_totp_secret`. Sending it back keeps the secret.
+const HIDDEN_TOTP_SECRET: &str = "***";
+
 macro_rules! make_config {
     // Support string print
     ( @supportstr $name:ident, $value:expr, Pass, option ) => { serde_json::to_value(&$value.as_ref().map(|_| String::from("***"))).unwrap() }; // Optional pass, we map to an Option<String> with "***"
@@ -346,6 +349,8 @@ macro_rules! make_config {
                 config.signups_domains_whitelist = config.signups_domains_whitelist.trim().to_lowercase();
                 config.org_creation_users = config.org_creation_users.trim().to_lowercase();
 
+                config.admin_totp_secret =
+                    config.admin_totp_secret.map(|s| normalize_totp_secret(&s)).filter(|s| !s.is_empty());
 
                 // Copy the values from the deprecated flags to the new ones
                 if config.http_request_block_regex.is_none() {
@@ -447,6 +452,13 @@ macro_rules! make_config {
                     .into_iter()
                     .map(|mut group| {
                         group.elements.retain(|e| !e.test_only || cfg!(feature = "unsafe_test_mode"));
+                        for element in group.elements.iter_mut().filter(|e| e.name == "admin_totp_secret") {
+                            for value in [&mut element.value, &mut element.default] {
+                                if !value.is_null() {
+                                    *value = HIDDEN_TOTP_SECRET.into();
+                                }
+                            }
+                        }
                         group
                     })
                     .collect();
@@ -711,6 +723,9 @@ make_config! {
 
         /// Admin token/Argon2 PHC |> The plain text token or Argon2 PHC string used to authenticate in this very same page. Changing it here will not deauthorize the current session!
         admin_token:            Pass,   true,   option;
+
+        /// Admin TOTP secret |> Base32 secret of an authenticator app. The login to this page then also requires its code. A new secret has to be confirmed with a code, a saved one is not shown again. Has no effect with DISABLE_ADMIN_TOKEN!
+        admin_totp_secret:      Pass,   true,   option;
 
         /// Invitation organization name |> Name shown in the invitation emails that don't come from a specific organization
         invitation_org_name:    String, true,   def,    "Vaultwarden".to_owned();
@@ -1013,6 +1028,33 @@ make_config! {
         /// Auto-enable 2FA (Know the risks!) |> Automatically setup email 2FA as fallback provider when needed
         email_2fa_auto_fallback: bool,  true,   def,      false;
     },
+}
+
+/// Authenticator apps show a secret in groups and mostly without padding
+fn normalize_totp_secret(secret: &str) -> String {
+    secret.to_uppercase().replace(|c: char| c.is_whitespace() || c == '=', "")
+}
+
+/// Expects a normalized secret, as from `CONFIG` or `new_admin_totp_secret()`
+pub fn decode_admin_totp_secret(secret: &str) -> Result<Vec<u8>, Error> {
+    let Ok(decoded_secret) = data_encoding::BASE32_NOPAD.decode(secret.as_bytes()) else {
+        err!("`ADMIN_TOTP_SECRET` is not a valid Base32 string")
+    };
+    // The minimum of https://datatracker.ietf.org/doc/html/rfc4226#section-4
+    if decoded_secret.len() < 16 {
+        err!("`ADMIN_TOTP_SECRET` needs at least 16 bytes, which are 26 characters")
+    }
+    Ok(decoded_secret)
+}
+
+impl ConfigBuilder {
+    /// The `admin_totp_secret`, if it isn't the one in use
+    pub fn new_admin_totp_secret(&self) -> Option<String> {
+        let secret = normalize_totp_secret(self.admin_totp_secret.as_deref()?);
+        let is_new =
+            !secret.is_empty() && secret != HIDDEN_TOTP_SECRET && CONFIG.admin_totp_secret().as_ref() != Some(&secret);
+        is_new.then_some(secret)
+    }
 }
 
 fn check_iterations(iterations: i32, key: &str) -> Result<(), Error> {
@@ -1447,6 +1489,10 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
             }
             _ => {}
         }
+
+        if let Some(secret) = &cfg.admin_totp_secret {
+            decode_admin_totp_secret(secret)?;
+        }
     }
 
     if cfg.increase_note_size_limit {
@@ -1678,6 +1724,9 @@ impl Config {
 
         // Remove values that are not editable
         if ignore_non_editable {
+            if builder.admin_totp_secret.as_deref() == Some(HIDDEN_TOTP_SECRET) {
+                builder.admin_totp_secret.clone_from(&self.inner.read().unwrap()._usr.admin_totp_secret);
+            }
             builder.clear_non_editable();
         }
 
