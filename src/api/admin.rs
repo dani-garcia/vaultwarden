@@ -68,6 +68,7 @@ pub fn routes() -> Vec<Route> {
         organizations_overview,
         delete_organization,
         diagnostics,
+        check_smtp,
         get_diagnostics_config,
         resend_user_invite,
         get_diagnostics_http,
@@ -802,6 +803,18 @@ fn folder_has_hbs_files(dir: &std::path::Path) -> bool {
     })
 }
 
+fn smtp_enabled() -> bool {
+    CONFIG.mail_enabled() && !CONFIG.use_sendmail()
+}
+
+#[post("/diagnostics/smtp", format = "application/json")]
+async fn check_smtp(_token: AdminToken) -> EmptyResult {
+    if !smtp_enabled() {
+        err!("SMTP is not enabled")
+    }
+    mail::check_smtp_connection().await
+}
+
 #[get("/diagnostics")]
 async fn diagnostics(_token: AdminToken, ip_header: IpHeader, conn: DbConn) -> ApiResult<Html<String>> {
     use chrono::prelude::*;
@@ -853,6 +866,7 @@ async fn diagnostics(_token: AdminToken, ip_header: IpHeader, conn: DbConn) -> A
         "ip_header_name": ip_header_name,
         "ip_header_config": &CONFIG.ip_header(),
         "uses_proxy": uses_proxy,
+        "smtp_enabled": smtp_enabled(),
         "enable_websocket": &CONFIG.enable_websocket(),
         "db_type": *DB_TYPE,
         "db_version": get_sql_server_version(&conn).await,

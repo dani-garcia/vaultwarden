@@ -633,6 +633,14 @@ pub async fn send_sso_change_email(address: &str) -> EmptyResult {
     send_email(address, &subject, body_html, body_text).await
 }
 
+pub async fn check_smtp_connection() -> EmptyResult {
+    if smtp_transport().test_connection().await.unwrap_or(false) {
+        Ok(())
+    } else {
+        err!("Could not connect to the configured SMTP server")
+    }
+}
+
 pub async fn send_test(address: &str) -> EmptyResult {
     let (subject, body_html, body_text) = get_text(
         "email/smtp_test",
