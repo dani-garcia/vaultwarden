@@ -1,4 +1,4 @@
-use std::{sync::LazyLock, time::Duration};
+use std::{net::IpAddr, sync::LazyLock, time::Duration};
 
 use chrono::Utc;
 use derive_more::{AsRef, Deref, Display, From, Into};
@@ -6,12 +6,15 @@ use url::Url;
 
 use crate::{
     CONFIG,
-    api::ApiResult,
+    api::{ApiResult, EmptyResult, core::log_event},
     auth,
     auth::{AuthMethod, AuthTokens, BW_EXPIRATION, DEFAULT_REFRESH_VALIDITY, TokenWrapper},
     db::{
         DbConn,
-        models::{Device, OIDCAuthenticatedUser, SsoAuth, SsoUser, User},
+        models::{
+            Device, EventType, Membership, MembershipStatus, OIDCAuthenticatedUser, Organization, OrganizationId,
+            SsoAuth, SsoUser, User,
+        },
     },
     sso_client::Client,
 };
@@ -320,6 +323,38 @@ pub async fn exchange_code(
     sso_auth.save(conn).await?;
 
     Ok((sso_auth, authenticated_user))
+}
+
+/// Invites a new user to the organization of `SSO_DEFAULT_ORGANIZATION_UUID`, as Bitwarden does for the organization whose
+/// SSO was used. Setting the master password accepts the invitation.
+pub async fn invite_user_to_default_organization(
+    user: &User,
+    device: &Device,
+    ip: &IpAddr,
+    conn: &DbConn,
+) -> EmptyResult {
+    let Some(org_id) = CONFIG.sso_default_organization_uuid().map(OrganizationId::from) else {
+        return Ok(());
+    };
+    // Existing accounts are not added, and an existing membership stays as it is
+    if user.private_key.is_some()
+        || !user.password_hash.is_empty()
+        || Membership::find_by_user_and_org(&user.uuid, &org_id, conn).await.is_some()
+    {
+        return Ok(());
+    }
+    if Organization::find_by_uuid(&org_id, conn).await.is_none() {
+        err!("The organization configured in `SSO_DEFAULT_ORGANIZATION_UUID` does not exist")
+    }
+
+    let mut member = Membership::new(user.uuid.clone(), org_id, None);
+    member.status = MembershipStatus::Invited as i32;
+    member.save(conn).await?;
+
+    let event_type = EventType::OrganizationUserInvited;
+    log_event(event_type, &member.uuid, &member.org_uuid, &user.uuid, device.atype, ip, conn).await;
+
+    Ok(())
 }
 
 // User has passed 2FA flow we can delete auth info from database

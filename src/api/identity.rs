@@ -395,6 +395,10 @@ async fn sso_login(
     // Set the user_uuid here to be passed back used for event logging.
     *user_id = Some(user.uuid.clone());
 
+    if sso_user.is_none() {
+        sso::invite_user_to_default_organization(&user, &device, &ip.ip, conn).await?;
+    }
+
     // We passed 2FA get auth tokens
     let auth_tokens = sso::redeem(&device, &user, data.client_id, sso_user, sso_auth, user_infos, conn).await?;
 

@@ -1654,11 +1654,13 @@ impl Membership {
     }
 
     pub async fn find_main_user_org(user_uuid: &str, conn: &DbConn) -> Option<Self> {
+        // The default organization comes first, if the user is a member or invited
+        let default_org = CONFIG.sso_default_organization_uuid().unwrap_or_default();
         conn.run(move |conn| {
             users_organizations::table
                 .filter(users_organizations::user_uuid.eq(user_uuid))
                 .filter(users_organizations::status.ge(MembershipStatus::Invited as i32))
-                .order(users_organizations::atype.asc())
+                .order((users_organizations::org_uuid.eq(default_org).desc(), users_organizations::atype.asc()))
                 .first::<Self>(conn)
                 .ok()
         })

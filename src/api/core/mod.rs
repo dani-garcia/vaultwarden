@@ -288,8 +288,10 @@ async fn accept_org_invite(
             err!("Organization not found.")
         };
         // User was invited to an organization, so they must be confirmed manually after acceptance
-        mail::send_invite_accepted(&user.email, &member.invited_by_email.unwrap_or(org.billing_email), &org.name)
-            .await?;
+        let address = member.invited_by_email.unwrap_or(org.billing_email);
+        if let Err(e) = mail::send_invite_accepted(&user.email, &address, &org.name).await {
+            error!("Error sending invite accepted email: {e:#?}");
+        }
     }
 
     Ok(())
