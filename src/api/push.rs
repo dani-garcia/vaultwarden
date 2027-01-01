@@ -172,7 +172,7 @@ pub async fn push_cipher_update(ut: UpdateType, cipher: &Cipher, device: &Device
     };
 
     if Device::check_user_has_push_device(user_id, conn).await {
-        send_to_push_relay(json!({
+        tokio::task::spawn(send_to_push_relay(json!({
             "userId": user_id,
             "organizationId": null,
             "deviceId": device.push_uuid, // Should be the records unique uuid of the acting device (unique uuid per user/device)
@@ -187,8 +187,7 @@ pub async fn push_cipher_update(ut: UpdateType, cipher: &Cipher, device: &Device
             },
             "clientType": null,
             "installationId": null
-        }))
-        .await;
+        })));
     }
 }
 
