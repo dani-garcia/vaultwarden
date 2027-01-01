@@ -1090,12 +1090,7 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
         err!("Unable to write to log file", log_file);
     }
 
-    let dom = cfg.domain.to_lowercase();
-    if !dom.starts_with("http://") && !dom.starts_with("https://") {
-        err!(
-            "DOMAIN variable needs to contain the protocol (http, https). Use 'http[s]://bw.example.com' instead of 'bw.example.com'"
-        );
-    }
+    validate_domain(&cfg.domain)?;
 
     let valid_fill_assist_rules_url = Url::parse(&cfg.fill_assist_rules_url).is_ok_and(|url| {
         url.scheme() == "https"
@@ -1485,6 +1480,21 @@ fn validate_sso_master_password_policy(
     }
 }
 
+/// DOMAIN must be a full http(s) URL: the web vault origin, WebAuthn, e-mail links and the admin panel are all
+/// derived from it, and a value that does not parse breaks them at request time instead of at startup or save.
+fn validate_domain(domain: &str) -> Result<(), Error> {
+    let dom = domain.to_lowercase();
+    if !dom.starts_with("http://") && !dom.starts_with("https://") {
+        err!(
+            "DOMAIN variable needs to contain the protocol (http, https). Use 'http[s]://bw.example.com' instead of 'bw.example.com'"
+        );
+    }
+    if let Err(e) = Url::parse(domain) {
+        err!(format!("DOMAIN variable is not a valid URL: {e}"));
+    }
+    Ok(())
+}
+
 /// Extracts an RFC 6454 web origin from a URL.
 fn extract_url_origin(url: &str) -> String {
     match Url::parse(url) {
@@ -1810,7 +1820,8 @@ impl Config {
     }
 
     pub fn is_webauthn_2fa_supported(&self) -> bool {
-        Url::parse(&self.domain()).expect("DOMAIN not a valid URL").domain().is_some()
+        // validate_domain refuses a DOMAIN that does not parse; should one get through, WebAuthn stays off.
+        Url::parse(&self.domain()).is_ok_and(|url| url.domain().is_some())
     }
 
     /// Tests whether the admin token is set to a non-empty value.
