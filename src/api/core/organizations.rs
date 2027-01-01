@@ -1754,17 +1754,6 @@ async fn confirm_invite_impl(
 
     OrgPolicy::check_user_allowed(&member_to_confirm, "confirm", conn).await?;
 
-    log_event(
-        EventType::OrganizationUserConfirmed,
-        &member_to_confirm.uuid,
-        org_id,
-        &headers.user.uuid,
-        headers.device.atype,
-        &headers.ip.ip,
-        conn,
-    )
-    .await;
-
     if CONFIG.mail_enabled() {
         let org_name = if let Some(org) = Organization::find_by_uuid(org_id, conn).await {
             org.name
@@ -1780,6 +1769,18 @@ async fn confirm_invite_impl(
     }
 
     let mut result = member_to_confirm.save(conn).await;
+    if result.is_ok() {
+        log_event(
+            EventType::OrganizationUserConfirmed,
+            &member_to_confirm.uuid,
+            org_id,
+            &headers.user.uuid,
+            headers.device.atype,
+            &headers.ip.ip,
+            conn,
+        )
+        .await;
+    }
     // Only once the membership is stored as confirmed, like upstream: a concurrent policy update then either
     // finds this member confirmed or this check finds the policy enabled, so the member always gets one.
     if result.is_ok() {

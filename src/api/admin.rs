@@ -461,19 +461,19 @@ async fn delete_user(user_id: UserId, token: AdminToken, conn: DbConn, nt: Notif
         if has_push_device {
             push_logout_to_relay(&user, None, None);
         }
-    }
 
-    for membership in memberships {
-        log_event(
-            EventType::OrganizationUserDeleted,
-            &membership.uuid,
-            &membership.org_uuid,
-            &ACTING_ADMIN_USER.into(),
-            14, // Use UnknownBrowser type
-            &token.ip.ip,
-            &conn,
-        )
-        .await;
+        for membership in memberships {
+            log_event(
+                EventType::OrganizationUserDeleted,
+                &membership.uuid,
+                &membership.org_uuid,
+                &ACTING_ADMIN_USER.into(),
+                14, // Use UnknownBrowser type
+                &token.ip.ip,
+                &conn,
+            )
+            .await;
+        }
     }
 
     res

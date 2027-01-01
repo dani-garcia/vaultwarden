@@ -1045,8 +1045,6 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
         err!("Invalid password")
     }
 
-    log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
-
     let (new_master_password_hash, new_key) =
         if let (Some(unlock_data), Some(authentication_data)) = (data.unlock_data, data.authentication_data) {
             if authentication_data.kdf != unlock_data.kdf {
@@ -1087,6 +1085,9 @@ async fn post_password(data: Json<ChangePassData>, headers: Headers, conn: DbCon
     .await?;
 
     let save_result = user.save(&conn).await;
+    if save_result.is_ok() {
+        log_user_event(EventType::UserChangedPassword, &user.uuid, headers.device.atype, &headers.ip.ip, &conn).await;
+    }
 
     // Prevent logging out the client where the user requested this endpoint from.
     // If you do logout the user it will causes issues at the client side.
