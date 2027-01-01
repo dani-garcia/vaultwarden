@@ -5,6 +5,9 @@ vault_image_digest: "sha256:a13b0237bd87c1bc141f4e6e13d9edd9cd228dc055fb3ffc6fd2
 # We use the linux/amd64 platform shell scripts since there is no difference between the different platform scripts
 # https://github.com/tonistiigi/xx | https://hub.docker.com/r/tonistiigi/xx/tags
 xx_image_digest: "sha256:40fe21f44bb8cddf1eb1226db190d0a984118f62ee02a91b77d99448d28264a6"
+# Cargo tools
+cargo_auditable_version: "0.7.8" # https://github.com/rust-secure-code/cargo-auditable/releases
+cargo_edit_version: "0.13.14" # https://github.com/killercup/cargo-edit/releases
 # The `rust_version` variable is extracted from `rust-toolchain.toml`
 # rust_version: x.yy.z # Rust version to be used
 debian_version: trixie # Debian release name to be used

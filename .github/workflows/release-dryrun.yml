@@ -69,7 +69,7 @@ jobs:
         uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
         env:
           # The bake file's labels need a version, any value does for a build that isn't published
-          SOURCE_VERSION: dryrun
+          SOURCE_VERSION: 1.0.0+dryrun
         with:
           pull: true
           source: .

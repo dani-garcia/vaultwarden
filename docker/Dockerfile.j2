@@ -45,8 +45,9 @@ ARG BUILDKIT_SBOM_SCAN_STAGE=true
         XX_RUSTFLAGS="${XX_RUSTFLAGS} -Clink-arg=-Wl,--fix-cortex-a53-843419"; \
     fi && \
     export XX_RUSTFLAGS && \
-    PKG_CONFIG="$(command -v "$(xx-info)-pkg-config")" xx-cargo build --locked --features ${DB} --profile "${CARGO_PROFILE}"
+    PKG_CONFIG="$(command -v "$(xx-info)-pkg-config")" xx-cargo auditable build --locked --features ${DB} --profile "${CARGO_PROFILE}"
 {%- endmacro %}
+
 FROM --platform=linux/amd64 docker.io/vaultwarden/web-vault@{{ vault_image_digest }} AS vault
 
 {% if base == "debian" %}
@@ -63,16 +64,27 @@ FROM --platform=$BUILDPLATFORM {{ build_stage_image[base].arch_image[arch] }} AS
 {% endfor %}
 {% endif %}
 
+########################## NATIVE BUILD TOOLS ##########################
+# Both commands run on the builder, even when Vaultwarden is cross-compiled for both Debian and Alpine.
+FROM --platform=$BUILDPLATFORM {{ build_stage_image.debian.image }} AS cargo-base
+
+# Install cargo-auditable and cargo-set-version
+# Only install cargo-set-version provided by cargo-edit
+RUN cargo install --locked --root /usr/local cargo-auditable@{{ cargo_auditable_version }} && \
+    cargo install --locked --root /usr/local --bin cargo-set-version cargo-edit@{{ cargo_edit_version }} && \
+    # Create the dummy project
+    cargo new --bin --vcs none /app
+
 ########################## BUILD IMAGE ##########################
+{% if base == "debian" %}
+FROM cargo-base AS debian-base
+{% elif base == "alpine" %}
+# The musl toolchain is specific to the target, but both Cargo tools are native.
 # hadolint ignore=DL3006
 FROM --platform=$BUILDPLATFORM {{ build_stage_image[base].image }} AS build
-{% if base == "debian" %}
-# hadolint ignore=DL3067
-COPY --from=xx / /
+COPY --from=cargo-base /usr/local/bin/cargo-auditable /usr/local/bin/cargo-set-version /usr/local/bin/
+COPY --from=cargo-base /app/ /app/
 {% endif %}
-ARG TARGETARCH
-ARG TARGETVARIANT
-ARG TARGETPLATFORM
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -87,13 +99,14 @@ ENV DEBIAN_FRONTEND=noninteractive \
     # Use PostgreSQL v17 during Alpine/MUSL builds instead of the default v16
     # Debian Trixie uses libpq v17
     PQ_LIB_DIR="/usr/local/musl/pq17/lib"
-{%- endif %}
+{% endif %}
+
+# Create CARGO_HOME folder and don't download rust docs
+RUN mkdir -pv "${CARGO_HOME}" && \
+    rustup set profile minimal
 
 {% if base == "debian" %}
-# Install clang && xx-c-essentials to get `xx-cargo` working
-# Install pkg-config to allow amd64 builds to find all libraries
-# Install git so build.rs can determine the correct version
-# Install the libc cross packages based upon the debian-arch
+# These packages are the same for every target on this builder.
 RUN apt-get update && \
     apt-get install -y \
         --no-install-recommends \
@@ -101,6 +114,21 @@ RUN apt-get update && \
         cmake \
         git \
         make && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=xx /usr/bin /usr/bin
+
+# Everything from here is target platform dependant again for Debian builds
+FROM debian-base AS build
+{% endif %}
+
+ARG TARGETARCH
+ARG TARGETVARIANT
+ARG TARGETPLATFORM
+
+{% if base == "debian" %}
+# Install the cross packages for the Debian target.
+RUN apt-get update && \
     xx-apt-get install -y \
         --no-install-recommends \
         libpq-dev \
@@ -110,29 +138,21 @@ RUN apt-get update && \
         pkg-config \
         zlib1g-dev \
         xx-c-essentials && \
+    rm -rf /var/lib/apt/lists/* && \
     # Run xx-cargo early, since it sometimes seems to break when run at a later stage
-    echo "export CARGO_TARGET=$(xx-cargo --print-target-triple)" >> /env-cargo
-{% endif %}
-
-# Create CARGO_HOME folder and don't download rust docs
-RUN mkdir -pv "${CARGO_HOME}" && \
-    rustup set profile minimal
-
-# Creates a dummy project used to grab dependencies
-RUN USER=root cargo new --bin /app
-WORKDIR /app
-
-{% if base == "alpine" %}
+    echo "export CARGO_TARGET=$(xx-cargo --print-target-triple)" >> /env-cargo && \
+{% elif base == "alpine" %}
 # Environment variables for Cargo on Alpine based builds
-# mimalloc's secure mode refuses to start when the kernel's page size is larger than 4KB by default.
 RUN echo "export CARGO_TARGET=${CARGO_BUILD_TARGET}" >> /env-cargo && \
+{% endif %}
+    # mimalloc's secure mode refuses to start when the kernel's page size is larger than 4KB by default.
     if [ "${CARGO_BUILD_TARGET}" = "aarch64-unknown-linux-musl" ] ; then \
         echo 'export MIMALLOC_DEFINES="MI_OS_PROBABLE_PAGE_SIZE=16384"' >> /env-cargo ; \
     fi && \
     # Output the current contents of the file
     cat /env-cargo
 
-{% endif %}
+WORKDIR /app
 RUN . /env-cargo && \
     rustup target add "${CARGO_TARGET}"
 
@@ -157,7 +177,7 @@ RUN . /env-cargo && \
 {% if base == "debian" %}
     {{ xx_cargo_config() }} && \
 {% elif base == "alpine" %}
-    cargo build --locked --features ${DB} --profile "${CARGO_PROFILE}" --target="${CARGO_TARGET}" && \
+    cargo auditable build --locked --features ${DB} --profile "${CARGO_PROFILE}" --target="${CARGO_TARGET}" && \
 {% endif %}
     find . -not -path "./target*" -delete
 
@@ -169,6 +189,10 @@ ARG VW_VERSION
 
 # Builds again, this time it will be the actual source files being build
 RUN . /env-cargo && \
+    # If the version is supplied, set it here to let cargo auditable use this
+    if [ -n "${VW_VERSION:-}" ]; then \
+        cargo set-version -p vaultwarden "${VW_VERSION%% *}"; \
+    fi && \
     # Make sure that we actually build the project by updating the src/main.rs timestamp
     # Also do this for build.rs to ensure the version is rechecked
     touch build.rs src/main.rs && \
@@ -176,7 +200,7 @@ RUN . /env-cargo && \
 {% if base == "debian" %}
     {{ xx_cargo_config() }} && \
 {% elif base == "alpine" %}
-    cargo build --locked --features ${DB} --profile "${CARGO_PROFILE}" --target="${CARGO_TARGET}" && \
+    cargo auditable build --locked --features ${DB} --profile "${CARGO_PROFILE}" --target="${CARGO_TARGET}" && \
 {% endif %}
     if [ "${CARGO_PROFILE}" = "dev" ] ; then \
         ln -vfsr "/app/target/${CARGO_TARGET}/debug" /app/target/final ; \
