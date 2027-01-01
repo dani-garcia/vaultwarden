@@ -29,6 +29,7 @@ ARG BUILDKIT_SBOM_SCAN_STAGE=true
 #     $ docker image inspect --format "{{.RepoTags}}" docker.io/vaultwarden/web-vault@sha256:a13b0237bd87c1bc141f4e6e13d9edd9cd228dc055fb3ffc6fd2bfaad15ebbd7
 #     [docker.io/vaultwarden/web-vault:v2026.11.5]
 #
+
 FROM --platform=linux/amd64 docker.io/vaultwarden/web-vault@sha256:a13b0237bd87c1bc141f4e6e13d9edd9cd228dc055fb3ffc6fd2bfaad15ebbd7 AS vault
 
 ########################## Cross Compile Docker Helper Scripts ##########################
@@ -36,14 +37,19 @@ FROM --platform=linux/amd64 docker.io/vaultwarden/web-vault@sha256:a13b0237bd87c
 ## And these bash scripts do not have any significant difference if at all
 FROM --platform=linux/amd64 docker.io/tonistiigi/xx@sha256:40fe21f44bb8cddf1eb1226db190d0a984118f62ee02a91b77d99448d28264a6 AS xx
 
+########################## NATIVE BUILD TOOLS ##########################
+# Both commands run on the builder, even when Vaultwarden is cross-compiled for both Debian and Alpine.
+FROM --platform=$BUILDPLATFORM docker.io/library/rust:1.100.1-slim-trixie AS cargo-base
+
+# Install cargo-auditable and cargo-set-version
+# Only install cargo-set-version provided by cargo-edit
+RUN cargo install --locked --root /usr/local cargo-auditable@0.7.8 && \
+    cargo install --locked --root /usr/local --bin cargo-set-version cargo-edit@0.13.14 && \
+    # Create the dummy project
+    cargo new --bin --vcs none /app
+
 ########################## BUILD IMAGE ##########################
-# hadolint ignore=DL3006
-FROM --platform=$BUILDPLATFORM docker.io/library/rust:1.100.1-slim-trixie AS build
-# hadolint ignore=DL3067
-COPY --from=xx / /
-ARG TARGETARCH
-ARG TARGETVARIANT
-ARG TARGETPLATFORM
+FROM cargo-base AS debian-base
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -54,10 +60,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TERM=xterm-256color \
     CARGO_HOME="/root/.cargo" \
     USER="root"
-# Install clang && xx-c-essentials to get `xx-cargo` working
-# Install pkg-config to allow amd64 builds to find all libraries
-# Install git so build.rs can determine the correct version
-# Install the libc cross packages based upon the debian-arch
+# Create CARGO_HOME folder and don't download rust docs
+RUN mkdir -pv "${CARGO_HOME}" && \
+    rustup set profile minimal
+
+# These packages are the same for every target on this builder.
 RUN apt-get update && \
     apt-get install -y \
         --no-install-recommends \
@@ -65,6 +72,19 @@ RUN apt-get update && \
         cmake \
         git \
         make && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=xx /usr/bin /usr/bin
+
+# Everything from here is target platform dependant again for Debian builds
+FROM debian-base AS build
+
+ARG TARGETARCH
+ARG TARGETVARIANT
+ARG TARGETPLATFORM
+
+# Install the cross packages for the Debian target.
+RUN apt-get update && \
     xx-apt-get install -y \
         --no-install-recommends \
         libpq-dev \
@@ -74,17 +94,17 @@ RUN apt-get update && \
         pkg-config \
         zlib1g-dev \
         xx-c-essentials && \
+    rm -rf /var/lib/apt/lists/* && \
     # Run xx-cargo early, since it sometimes seems to break when run at a later stage
-    echo "export CARGO_TARGET=$(xx-cargo --print-target-triple)" >> /env-cargo
+    echo "export CARGO_TARGET=$(xx-cargo --print-target-triple)" >> /env-cargo && \
+    # mimalloc's secure mode refuses to start when the kernel's page size is larger than 4KB by default.
+    if [ "${CARGO_BUILD_TARGET}" = "aarch64-unknown-linux-musl" ] ; then \
+        echo 'export MIMALLOC_DEFINES="MI_OS_PROBABLE_PAGE_SIZE=16384"' >> /env-cargo ; \
+    fi && \
+    # Output the current contents of the file
+    cat /env-cargo
 
-# Create CARGO_HOME folder and don't download rust docs
-RUN mkdir -pv "${CARGO_HOME}" && \
-    rustup set profile minimal
-
-# Creates a dummy project used to grab dependencies
-RUN USER=root cargo new --bin /app
 WORKDIR /app
-
 RUN . /env-cargo && \
     rustup target add "${CARGO_TARGET}"
 
@@ -116,7 +136,7 @@ RUN . /env-cargo && \
         XX_RUSTFLAGS="${XX_RUSTFLAGS} -Clink-arg=-Wl,--fix-cortex-a53-843419"; \
     fi && \
     export XX_RUSTFLAGS && \
-    PKG_CONFIG="$(command -v "$(xx-info)-pkg-config")" xx-cargo build --locked --features ${DB} --profile "${CARGO_PROFILE}" && \
+    PKG_CONFIG="$(command -v "$(xx-info)-pkg-config")" xx-cargo auditable build --locked --features ${DB} --profile "${CARGO_PROFILE}" && \
     find . -not -path "./target*" -delete
 
 # Copies the complete project
@@ -127,6 +147,10 @@ ARG VW_VERSION
 
 # Builds again, this time it will be the actual source files being build
 RUN . /env-cargo && \
+    # If the version is supplied, set it here to let cargo auditable use this
+    if [ -n "${VW_VERSION:-}" ]; then \
+        cargo set-version -p vaultwarden "${VW_VERSION%% *}"; \
+    fi && \
     # Make sure that we actually build the project by updating the src/main.rs timestamp
     # Also do this for build.rs to ensure the version is rechecked
     touch build.rs src/main.rs && \
@@ -146,7 +170,7 @@ RUN . /env-cargo && \
         XX_RUSTFLAGS="${XX_RUSTFLAGS} -Clink-arg=-Wl,--fix-cortex-a53-843419"; \
     fi && \
     export XX_RUSTFLAGS && \
-    PKG_CONFIG="$(command -v "$(xx-info)-pkg-config")" xx-cargo build --locked --features ${DB} --profile "${CARGO_PROFILE}" && \
+    PKG_CONFIG="$(command -v "$(xx-info)-pkg-config")" xx-cargo auditable build --locked --features ${DB} --profile "${CARGO_PROFILE}" && \
     if [ "${CARGO_PROFILE}" = "dev" ] ; then \
         ln -vfsr "/app/target/${CARGO_TARGET}/debug" /app/target/final ; \
     else \

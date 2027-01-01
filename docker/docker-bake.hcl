@@ -76,10 +76,9 @@ target "_default_attributes" {
   args = {
     DB = "${DB}"
     CARGO_PROFILE = "${CARGO_PROFILE}"
-    VW_VERSION = "${VW_VERSION}"
+    VW_VERSION = VW_VERSION != null ? "${VW_VERSION}" : "${SOURCE_VERSION}"
   }
 }
-
 
 // ==== Debian Baking ====
 

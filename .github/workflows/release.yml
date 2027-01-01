@@ -35,9 +35,69 @@ defaults:
 #   GITHUB_TOKEN is provided automatically
 
 jobs:
+  docker-base:
+    name: Build shared docker cache (${{ matrix.runner }})
+    if: ${{ github.repository == 'dani-garcia/vaultwarden' }}
+    environment:
+      name: release
+      deployment: false
+    permissions:
+      contents: read
+      packages: write # Needed to upload docker build cache
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      # Start Docker Buildx
+      - name: Setup Docker Buildx
+        if: ${{ vars.GHCR_REPO != '' }}
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        # https://github.com/moby/buildkit/issues/3969
+        # Also set max parallelism to 2, the default of 4 breaks GitHub Actions and causes OOMKills
+        with:
+          cache-binary: false
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 2
+          driver-opts: |
+            network=host
+
+      # Login to GitHub Container Registry
+      - name: Login to GitHub Container Registry
+        if: ${{ vars.GHCR_REPO != '' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Checkout the repo
+      - name: Checkout
+        if: ${{ vars.GHCR_REPO != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Build the cached tools and Debian base, the tools are shared between Debian and Alpine builds
+      - name: Cache the cargo install tools and Debian base
+        if: ${{ vars.GHCR_REPO != '' }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          outputs: type=cacheonly
+          context: .
+          pull: true
+          # Only build the debian-base target for caching, no pushing needed
+          push: false
+          target: debian-base
+          file: docker/Dockerfile.debian
+          cache-from: type=registry,ref=${{ vars.GHCR_REPO }}-buildcache:base-${{ runner.arch }}
+          cache-to: type=registry,ref=${{ vars.GHCR_REPO }}-buildcache:base-${{ runner.arch }},compression=zstd,mode=max
+
   docker-build:
     name: Build Vaultwarden containers
     if: ${{ github.repository == 'dani-garcia/vaultwarden' }}
+    needs: docker-base
     environment:
       name: release
       deployment: false
@@ -156,15 +216,18 @@ jobs:
           GHCR_REPO: ${{ vars.GHCR_REPO }}
           BASE_IMAGE: ${{ matrix.base_image }}
           NORMALIZED_ARCH: ${{ env.NORMALIZED_ARCH }}
+          RUNNER_ARCH: ${{ runner.arch }}
         run: |
           #
           # Check if there is a GitHub Container Registry Login and use it for caching
           if [[ -n "${GHCR_REPO}" ]]; then
-            echo "BAKE_CACHE_FROM=type=registry,ref=${GHCR_REPO}-buildcache:${BASE_IMAGE}-${NORMALIZED_ARCH}" | tee -a "${GITHUB_ENV}"
-            echo "BAKE_CACHE_TO=type=registry,ref=${GHCR_REPO}-buildcache:${BASE_IMAGE}-${NORMALIZED_ARCH},compression=zstd,mode=max" | tee -a "${GITHUB_ENV}"
+            echo "BASE_CACHE_FROM=*.cache-from=type=registry,ref=${GHCR_REPO}-buildcache:base-${RUNNER_ARCH}" | tee -a "${GITHUB_ENV}"
+            echo "BAKE_CACHE_FROM=*.cache-from=type=registry,ref=${GHCR_REPO}-buildcache:${BASE_IMAGE}-${NORMALIZED_ARCH}" | tee -a "${GITHUB_ENV}"
+            echo "BAKE_CACHE_TO=*.cache-to=type=registry,ref=${GHCR_REPO}-buildcache:${BASE_IMAGE}-${NORMALIZED_ARCH},compression=zstd,mode=max" | tee -a "${GITHUB_ENV}"
           else
-            echo "BAKE_CACHE_FROM="
-            echo "BAKE_CACHE_TO="
+            echo "BASE_CACHE_FROM=" | tee -a "${GITHUB_ENV}"
+            echo "BAKE_CACHE_FROM=" | tee -a "${GITHUB_ENV}"
+            echo "BAKE_CACHE_TO=" | tee -a "${GITHUB_ENV}"
           fi
           #
 
@@ -198,8 +261,9 @@ jobs:
           files: docker/docker-bake.hcl
           targets: "${{ matrix.base_image }}-multi"
           set: |
-            *.cache-from=${{ env.BAKE_CACHE_FROM }}
-            *.cache-to=${{ env.BAKE_CACHE_TO }}
+            ${{ env.BASE_CACHE_FROM }}
+            ${{ env.BAKE_CACHE_FROM }}
+            ${{ env.BAKE_CACHE_TO }}
             *.platform=linux/${{ matrix.arch }}
             ${{ env.TAGS }}
             *.output=type=local,dest=./output

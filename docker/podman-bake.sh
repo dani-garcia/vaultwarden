@@ -26,6 +26,7 @@ LABEL_ARGS=(
     --label org.opencontainers.image.url="https://github.com/dani-garcia/vaultwarden"
     --label org.opencontainers.image.created="$(date --utc --iso-8601=seconds)"
 )
+
 if [[ -n "${SOURCE_REPOSITORY_URL}" ]]; then
     LABEL_ARGS+=(--label org.opencontainers.image.source="${SOURCE_REPOSITORY_URL}")
 fi
@@ -44,8 +45,11 @@ fi
 if [[ -n "${CARGO_PROFILE}" ]]; then
     BUILD_ARGS+=(--build-arg CARGO_PROFILE="${CARGO_PROFILE}")
 fi
+
 if [[ -n "${VW_VERSION}" ]]; then
     BUILD_ARGS+=(--build-arg VW_VERSION="${VW_VERSION}")
+elif [[ -n "${SOURCE_VERSION}"  ]]; then
+    BUILD_ARGS+=(--build-arg VW_VERSION="${SOURCE_VERSION}")
 fi
 
 # Set the default BASE_TAGS if non are provided

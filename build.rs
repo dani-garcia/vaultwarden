@@ -22,6 +22,8 @@ fn main() {
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=.git/index");
     println!("cargo:rerun-if-changed=.git/refs/tags");
+    println!("cargo:rerun-if-env-changed=VW_VERSION");
+    println!("cargo:rerun-if-env-changed=BWRS_VERSION");
 
     // Support $BWRS_VERSION for legacy compatibility, but default to $VW_VERSION.
     // If neither exist, read from git.
