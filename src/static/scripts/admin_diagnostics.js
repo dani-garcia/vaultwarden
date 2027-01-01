@@ -88,7 +88,7 @@ async function generateSupportString(event, dj) {
     let supportString = "### Your environment (Generated via diagnostics page)\n\n";
 
     supportString += `* Vaultwarden version: v${dj.current_release}\n`;
-    supportString += `* Web-vault version: v${dj.active_web_release}\n`;
+    supportString += `* Web-vault version: ${dj.web_vault_enabled ? "v" + dj.active_web_release : "disabled"}\n`;
     supportString += `* OS/Arch: ${dj.host_os}/${dj.host_arch}\n`;
     supportString += `* Running within a container: ${yn(dj.running_within_container)} (Base: ${dj.container_base_image})\n`;
     supportString += `* Database type: ${dj.db_type}\n`;
@@ -108,7 +108,7 @@ async function generateSupportString(event, dj) {
         supportString += `* TZ environment: ${dj.tz_env}\n`;
     }
     supportString += `* Browser/Server Time Check: ${chk(timeCheck)}\n`;
-    supportString += `* Server/NTP Time Check: ${chk(ntpTimeCheck)}\n`;
+    supportString += `* Server/NTP Time Check: ${ntpTimeCheck === "n/a" ? "n/a" : chk(ntpTimeCheck)}\n`;
     supportString += `* Domain Configuration Check: ${chk(domainCheck)}\n`;
     supportString += `* HTTPS Check: ${chk(httpsCheck)}\n`;
     if (dj.enable_websocket) {
@@ -228,9 +228,9 @@ function initVersionCheck(dj) {
     }
     checkVersions("server", serverInstalled, serverLatest, serverLatestCommit);
 
-    const webInstalled = dj.active_web_release;
-    const webLatest = dj.latest_web_release;
-    checkVersions("web", webInstalled, webLatest, null, dj.web_vault_compare);
+    if (dj.web_vault_enabled) {
+        checkVersions("web", dj.active_web_release, dj.latest_web_release, null, dj.web_vault_compare);
+    }
 }
 
 function checkDns(dns_resolved) {
@@ -298,7 +298,7 @@ function checkSecurityHeaders(headers, omit) {
     return messages;
 }
 
-async function checkHttpResponse() {
+async function checkHttpResponse(webVaultEnabled) {
     const [apiConfig, webauthnConnector, notFound, notFoundApi, badRequest, unauthorized, forbidden] = await Promise.all([
         fetchCheckUrl(`${BASE_URL}/api/config`),
         fetchCheckUrl(`${BASE_URL}/webauthn-connector.html`),
@@ -337,7 +337,8 @@ async function checkHttpResponse() {
 
     // Check specific error code responses if they are not re-written by a reverse proxy
     let responseErrors = [];
-    if (notFound.status !== 404 || notFound.text.indexOf("return to the web-vault") === -1) {
+    const notFoundText = webVaultEnabled ? "return to the web-vault" : "<p>The requested resource could not be found.</p>";
+    if (notFound.status !== 404 || notFound.text.indexOf(notFoundText) === -1) {
         responseErrors.push("404 (Not Found) HTML is invalid");
     }
 
@@ -428,7 +429,7 @@ function init(dj) {
     // DNS Check
     checkDns(dj.dns_resolved);
 
-    checkHttpResponse();
+    checkHttpResponse(dj.web_vault_enabled);
 
     if (dj.enable_websocket) {
         checkWebsocketConnection();
